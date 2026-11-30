@@ -10,7 +10,8 @@ import {
   Users2, 
   History,
   FileCheck,
-  Scale
+  Scale,
+  Landmark
 } from "lucide-react";
 
 export type NavTab = 
@@ -21,6 +22,7 @@ export type NavTab =
   | "divergences" 
   | "manual" 
   | "suppliers" 
+  | "bank"
   | "history";
 
 interface SidebarProps {
@@ -45,6 +47,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, count
     { id: "open", label: isReceivable ? "Faturamento em Aberto" : "Notas em Aberto", icon: Clock, badge: counts.open, badgeColor: "bg-amber-100 text-amber-800" },
     { id: "divergences", label: "Divergências & Centavos", icon: AlertOctagon, badge: counts.divergences, badgeColor: "bg-rose-100 text-rose-800" },
     { id: "manual", label: "Conciliação Assistida", icon: GitMerge },
+    { id: "bank", label: "Conciliação Bancária", icon: Landmark },
     { id: "suppliers", label: isReceivable ? "Resumo por Cliente" : "Resumo por Fornecedor", icon: Users2, badge: counts.suppliers, badgeColor: "bg-slate-100 text-slate-700" },
     { id: "history", label: "Histórico de Arquivos", icon: History },
   ];

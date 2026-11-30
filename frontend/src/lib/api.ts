@@ -77,6 +77,12 @@ async function readSafeResponseV5(
   try {
     data = JSON.parse(raw);
   } catch {
+    if (response.status === 504 || response.status === 499 || response.status === 502) {
+      throw new Error(
+        `${operation}: O processamento da planilha excedeu o tempo limite do gateway (HTTP ${response.status}). ` +
+        "Por favor, tente novamente. O motor foi otimizado para alta velocidade em arquivos extensos."
+      );
+    }
     throw new Error(
       `${operation}: resposta invalida do servidor ` +
       `(HTTP ${response.status}).`
@@ -882,4 +888,124 @@ export interface ImportConfirmationV5 {
   summary: unknown;
   math_audit: unknown;
 }
+
+// ==============================================================================
+// CONCILIAÇÃO BANCÁRIA & CONVERSÃO DE EXTRATO BANCÁRIO (API CLIENT)
+// ==============================================================================
+
+export interface BankSaldoRow {
+  bank: string;
+  ledger: string;
+  difference: string;
+  status: string;
+}
+
+export interface BankMovementRow {
+  date: string;
+  movement: string;
+  bank_history: string;
+  ledger_history: string;
+  amount: string;
+  signed_amount: string;
+  type: "ENTRADA" | "SAIDA";
+  result: "OK" | "OK*" | "PENDENTE";
+  notes?: string;
+  matched_type?: string;
+}
+
+export interface BankReconciliationReport {
+  id: string;
+  company_name: string;
+  account_code: string;
+  period: string;
+  bank_name: string;
+  saldos: {
+    initial: BankSaldoRow;
+    final: BankSaldoRow;
+    difference_total: string;
+    status: string;
+  };
+  movements_summary: {
+    total_items: number;
+    conciliated_items: number;
+    pending_items: number;
+    rate_pct: number;
+  };
+  movements: BankMovementRow[];
+  attention_points: string[];
+  final_position: {
+    date: string;
+    bank_final: string;
+    ledger_final: string;
+    difference: string;
+    status: string;
+    conclusion: string;
+  };
+}
+
+export async function convertBankPdfToExcel(file: File): Promise<Blob> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch(`${API_BASE}/bank/convert-pdf-to-excel`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Erro ao converter extrato: ${errText || res.statusText}`);
+  }
+  return res.blob();
+}
+
+export async function runBankReconciliation(params: {
+  statementFile: File;
+  ledgerFile?: File | null;
+  jobId?: string;
+  accountCode?: string;
+  companyName?: string;
+}): Promise<BankReconciliationReport> {
+  const form = new FormData();
+  form.append("statement_file", params.statementFile);
+  if (params.ledgerFile) {
+    form.append("ledger_file", params.ledgerFile);
+  }
+  if (params.jobId) {
+    form.append("job_id", params.jobId);
+  }
+  if (params.accountCode) {
+    form.append("account_code", params.accountCode);
+  }
+  if (params.companyName) {
+    form.append("company_name", params.companyName);
+  }
+
+  const res = await fetch(`${API_BASE}/bank/reconcile`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Erro na conciliação bancária: ${errText || res.statusText}`);
+  }
+  return res.json();
+}
+
+export async function listBankReconciliations(): Promise<any[]> {
+  const res = await fetch(`${API_BASE}/bank/reconciliations`);
+  if (!res.ok) throw new Error("Erro ao listar conciliações bancárias.");
+  return res.json();
+}
+
+export async function getBankReconciliation(id: string): Promise<BankReconciliationReport> {
+  const res = await fetch(`${API_BASE}/bank/reconcile/${id}`);
+  if (!res.ok) throw new Error("Erro ao buscar conciliação bancária.");
+  return res.json();
+}
+
+export async function downloadBankReconciliationExcel(id: string): Promise<Blob> {
+  const res = await fetch(`${API_BASE}/bank/export-excel/${id}`);
+  if (!res.ok) throw new Error("Erro ao exportar conciliação bancária.");
+  return res.blob();
+}
+
 

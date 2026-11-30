@@ -388,15 +388,14 @@ def v5_has_reversal_marker(transaction):
 
 
 def v5_reversal_candidates(transactions):
-
-    forward = {}
-    reverse = {}
     marked = set()
-
     for t in transactions:
-
         if v5_has_reversal_marker(t):
             marked.add(t["id"])
+
+    # Fast path: if no reversal markers, exit immediately
+    if not marked:
+        return set(), set()
 
     credits = [
         t for t in transactions
@@ -414,43 +413,41 @@ def v5_reversal_candidates(transactions):
         and not t.get("is_reversal")
     ]
 
+    # Index debits by amount for O(1) lookup
+    debits_by_amount = {}
+    for d in debits:
+        debits_by_amount.setdefault(d["amount"], []).append(d)
+
+    forward = {}
+    reverse = {}
+
     for c in credits:
+        matching_debits = debits_by_amount.get(c["amount"], ())
+        if not matching_debits:
+            continue
 
-        for d in debits:
+        c_is_marked = c["id"] in marked
 
-            if (
-                c["id"] not in marked
-                and d["id"] not in marked
-            ):
-                continue
-
-            if c["amount"] != d["amount"]:
+        for d in matching_debits:
+            if not c_is_marked and d["id"] not in marked:
                 continue
 
             nf1 = v5_reference(c)
             nf2 = v5_reference(d)
 
             if nf1 and nf2:
-
                 if nf1 != nf2:
                     continue
-
             elif not v5_supplier_match(c, d):
                 continue
 
-            forward.setdefault(
-                c["id"], []
-            ).append(d["id"])
-
-            reverse.setdefault(
-                d["id"], []
-            ).append(c["id"])
+            forward.setdefault(c["id"], []).append(d["id"])
+            reverse.setdefault(d["id"], []).append(c["id"])
 
     safe = set()
     reserved = set(marked)
 
     for cid, payment_ids in forward.items():
-
         reserved.add(cid)
         reserved.update(payment_ids)
 
@@ -542,8 +539,9 @@ def v5_reserve_duplicates(transactions):
 
     # Index counterparts by NF, fiscal alias, and amount to avoid O(N^2) scan
     by_nf = {}
-    by_amount_no_nf = {}
+    by_amount = {}
     for other in transactions:
+        by_amount.setdefault(other["amount"], []).append(other)
         nf2 = v5_reference(other)
         if nf2:
             by_nf.setdefault(nf2, []).append(other)
@@ -551,8 +549,6 @@ def v5_reserve_duplicates(transactions):
             alias2 = v5_extended_alias(nf2, year2)
             if alias2:
                 by_nf.setdefault(alias2, []).append(other)
-        else:
-            by_amount_no_nf.setdefault(other["amount"], []).append(other)
 
     for duplicate in duplicate_rows:
         nf1 = v5_reference(duplicate)
@@ -564,13 +560,7 @@ def v5_reserve_duplicates(transactions):
             candidate_others.extend(by_nf.get(nf1, ()))
         if alias1:
             candidate_others.extend(by_nf.get(alias1, ()))
-        if not nf1:
-            candidate_others.extend(by_amount_no_nf.get(duplicate["amount"], ()))
-            for other in transactions:
-                if other["amount"] == duplicate["amount"]:
-                    candidate_others.append(other)
-        else:
-            candidate_others.extend(by_amount_no_nf.get(duplicate["amount"], ()))
+        candidate_others.extend(by_amount.get(duplicate["amount"], ()))
 
         for other in candidate_others:
             if duplicate["trans_type"] == other["trans_type"]:
@@ -856,55 +846,52 @@ def run_reconciliation(
 
     v5_reversal_reserved.update(v5_duplicate_reserved)
 
-    # 2. PASS 0: Detect Estornos / Reversals & Duplicates
-    if enable_reversals or enable_duplicates:
-        for i, t1 in enumerate(transactions):
-            if t1["remaining_amount"] == 0:
+    # 2. PASS 0: Detect Estornos / Reversals
+    if enable_reversals and v5_safe_reversals:
+        trans_by_id = {t["id"]: t for t in transactions}
+        for (cid, did) in v5_safe_reversals:
+            t1 = trans_by_id.get(cid)
+            t2 = trans_by_id.get(did)
+            if not t1 or not t2:
                 continue
-            for j, t2 in enumerate(transactions):
-                if i >= j or t2["remaining_amount"] == 0:
-                    continue
-                # Duplicate detection within same type
-                if t1["trans_type"] == t2["trans_type"]:
-                    pass
-                # Reversal detection between Credit and Debit
-                elif enable_reversals and t1["trans_type"] != t2["trans_type"]:
-                    hist_rev = v5_safe_reversal_pair(
-                        t1, t2, v5_safe_reversals
-                    )
-                    if hist_rev and t1["amount"] == t2["amount"]:
-                        if (
-                            (v5_reference(t1) and v5_reference(t1) == v5_reference(t2))
-                            or (
-                                not (v5_reference(t1) and v5_reference(t2))
-                                and v5_supplier_match(t1, t2)
-                            )
-                        ):
-                            t1["is_reversal"] = 1
-                            t2["is_reversal"] = 1
-                            t1["status"] = "ESTORNO"
-                            t2["status"] = "ESTORNO"
-                            t1["matched_amount"] = t1["amount"]
-                            t1["remaining_amount"] = Decimal('0.00')
-                            t2["matched_amount"] = t2["amount"]
-                            t2["remaining_amount"] = Decimal('0.00')
-                            reconciliations.append({
-                                "id": str(uuid.uuid4()),
-                                "job_id": job_id,
-                                "match_type": "REVERSAL",
-                                "invoice_trans_id": t1["id"] if t1["trans_type"] == "CREDIT" else t2["id"],
-                                "payment_trans_id": t2["id"] if t1["trans_type"] == "CREDIT" else t1["id"],
-                                "nf": t1["extracted_nf"] or t2["extracted_nf"],
-                                "supplier": t1["extracted_supplier"] or t2["extracted_supplier"],
-                                "invoice_amount": str(t1["amount"] if t1["trans_type"] == "CREDIT" else t2["amount"]),
-                                "payment_amount": str(t2["amount"] if t1["trans_type"] == "CREDIT" else t1["amount"]),
-                                "reconciled_amount": str(t1["amount"]),
-                                "difference": "0.00",
-                                "confidence_score": 1.0,
-                                "status": "CONFIRMED",
-                                "match_notes": "Estorno identificado e compensado mutuamente.",
-                                "created_at": t1["trans_date"]
-                            })
+            if t1["remaining_amount"] == 0 or t2["remaining_amount"] == 0:
+                continue
+            if t1["amount"] != t2["amount"]:
+                continue
+            if t1["trans_type"] == t2["trans_type"]:
+                continue
+            if (
+                (v5_reference(t1) and v5_reference(t1) == v5_reference(t2))
+                or (
+                    not (v5_reference(t1) and v5_reference(t2))
+                    and v5_supplier_match(t1, t2)
+                )
+            ):
+                t1["is_reversal"] = 1
+                t2["is_reversal"] = 1
+                t1["status"] = "ESTORNO"
+                t2["status"] = "ESTORNO"
+                t1["matched_amount"] = t1["amount"]
+                t1["remaining_amount"] = Decimal('0.00')
+                t2["matched_amount"] = t2["amount"]
+                t2["remaining_amount"] = Decimal('0.00')
+                reconciliations.append({
+                    "id": str(uuid.uuid4()),
+                    "job_id": job_id,
+                    "match_type": "REVERSAL",
+                    "invoice_trans_id": t1["id"] if t1["trans_type"] == "CREDIT" else t2["id"],
+                    "payment_trans_id": t2["id"] if t1["trans_type"] == "CREDIT" else t1["id"],
+                    "nf": t1["extracted_nf"] or t2["extracted_nf"],
+                    "supplier": t1["extracted_supplier"] or t2["extracted_supplier"],
+                    "invoice_amount": str(t1["amount"] if t1["trans_type"] == "CREDIT" else t2["amount"]),
+                    "payment_amount": str(t2["amount"] if t1["trans_type"] == "CREDIT" else t1["amount"]),
+                    "reconciled_amount": str(t1["amount"]),
+                    "difference": "0.00",
+                    "confidence_score": 1.0,
+                    "status": "CONFIRMED",
+                    "match_notes": "Estorno identificado e compensado mutuamente.",
+                    "created_at": t1["trans_date"]
+                })
 
     # Group active credits and debits by NF
     credits_by_nf: Dict[str, List[Dict[str, Any]]] = {}

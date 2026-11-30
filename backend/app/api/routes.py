@@ -3362,3 +3362,222 @@ def import_validate_v5(
     finally:
         file.file.close()
 
+
+# ==============================================================================
+# CONCILIA_AI - CONCILIAÇÃO BANCÁRIA & CONVERSÃO DE EXTRATO BANCÁRIO
+# ==============================================================================
+
+@router.post("/bank/convert-pdf-to-excel")
+async def convert_bank_pdf_to_excel_endpoint(
+    file: UploadFile = File(...)
+):
+    """
+    Converte um extrato bancário em PDF ou Excel para a planilha estruturada:
+    Data | Lançamento | Razão Social | CNPJ/CPF | Valor (R$) | Saldo (R$)
+    """
+    from app.engine.bank_extractor import parse_bank_statement_file, convert_bank_statement_to_excel
+    import tempfile
+
+    suffix = Path(file.filename or "extrato.pdf").suffix.lower()
+    if suffix not in (".pdf", ".xls", ".xlsx", ".csv"):
+        raise HTTPException(400, "Formato não suportado. Envie um extrato em PDF, Excel (.xlsx, .xls) ou CSV.")
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_in:
+        content = await file.read()
+        tmp_in.write(content)
+        tmp_in_path = tmp_in.name
+
+    try:
+        parsed = parse_bank_statement_file(tmp_in_path)
+        base_name = Path(file.filename or "extrato").stem
+        safe_base = re.sub(r"[^A-Za-z0-9_-]", "_", base_name)[:50]
+        out_filename = f"Extrato_{safe_base}_Estruturado.xlsx"
+        out_path = EXPORT_DIR / f"{uuid.uuid4()}_{out_filename}"
+
+        convert_bank_statement_to_excel(parsed, str(out_path))
+
+        return FileResponse(
+            path=str(out_path),
+            filename=out_filename,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"Erro ao processar extrato bancário: {str(exc)}")
+    finally:
+        try:
+            os.remove(tmp_in_path)
+        except OSError:
+            pass
+
+
+@router.post("/bank/reconcile")
+async def bank_reconcile_endpoint(
+    statement_file: UploadFile = File(...),
+    ledger_file: Optional[UploadFile] = File(None),
+    job_id: Optional[str] = Form(None),
+    account_code: Optional[str] = Form("1.1.1.02.000003 – Banco"),
+    company_name: Optional[str] = Form(None)
+):
+    """
+    Realiza a conferência do extrato bancário com o razão contábil da conta bancária:
+    1. Conferência dos saldos (Inicial, Final, Diferença)
+    2. Conferência das movimentações (1:1, N:1, 1:N)
+    3. Pontos de atenção contábil e recomendações
+    4. Posição final e laudo de conciliação
+    """
+    from app.engine.bank_extractor import parse_bank_statement_file
+    from app.engine.bank_reconciler import run_bank_reconciliation
+    import tempfile
+
+    # 1. Process Bank Statement
+    st_suffix = Path(statement_file.filename or "statement.pdf").suffix.lower()
+    if st_suffix not in (".pdf", ".xls", ".xlsx", ".csv"):
+        raise HTTPException(400, "Formato do extrato não suportado. Envie PDF, Excel ou CSV.")
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=st_suffix) as tmp_st:
+        tmp_st.write(await statement_file.read())
+        tmp_st_path = tmp_st.name
+
+    try:
+        parsed_statement = parse_bank_statement_file(tmp_st_path)
+    finally:
+        try:
+            os.remove(tmp_st_path)
+        except OSError:
+            pass
+
+    # 2. Process or Load Ledger
+    conn = get_connection()
+    ledger_txs = []
+    led_init = Decimal("0.00")
+    led_final = Decimal("0.00")
+    comp_name = company_name or parsed_statement.get("company_name") or "EMPRESA"
+    acc_code = account_code or "1.1.1.02.000003"
+    led_filename = ""
+
+    if job_id:
+        job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if not job:
+            raise HTTPException(404, "Razão contábil informado não encontrado.")
+        led_init = Decimal(str(job["initial_balance"] or "0.00"))
+        led_final = Decimal(str(job["final_reported_balance"] or "0.00"))
+        comp_name = company_name or job["company_name"] or comp_name
+        acc_code = account_code or job["account_code"] or acc_code
+        led_filename = job["filename"]
+
+        tx_rows = conn.execute("SELECT * FROM transactions WHERE job_id = ? ORDER BY row_index", (job_id,)).fetchall()
+        for r in tx_rows:
+            ledger_txs.append({
+                "id": r["id"],
+                "trans_date": r["trans_date"],
+                "history": r["history"],
+                "trans_type": r["trans_type"],
+                "amount": Decimal(str(r["amount"])),
+                "extracted_supplier": r["extracted_supplier"],
+                "extracted_nf": r["extracted_nf"]
+            })
+    elif ledger_file and ledger_file.filename:
+        led_suffix = Path(ledger_file.filename).suffix.lower()
+        with tempfile.NamedTemporaryFile(delete=False, suffix=led_suffix) as tmp_led:
+            tmp_led.write(await ledger_file.read())
+            tmp_led_path = tmp_led.name
+
+        try:
+            from app.engine.parser import parse_accounting_ledger
+            parsed_ledger = parse_accounting_ledger(tmp_led_path)
+            meta = parsed_ledger["metadata"]
+            comp_name = company_name or meta.get("company_name") or comp_name
+            acc_code = account_code or meta.get("account_code") or acc_code
+            led_init = Decimal(str(meta.get("initial_balance") or "0.00"))
+            led_final = Decimal(str(meta.get("final_reported_balance") or "0.00"))
+            ledger_txs = parsed_ledger["transactions"]
+            led_filename = ledger_file.filename
+        finally:
+            try:
+                os.remove(tmp_led_path)
+            except OSError:
+                pass
+    else:
+        # Fallback: calculate ledger position directly from statement if comparing internal consistency
+        led_init = parsed_statement.get("initial_balance", Decimal("0.00"))
+        led_final = parsed_statement.get("final_balance", Decimal("0.00"))
+
+    # 3. Run Bank Reconciliation Engine
+    result = run_bank_reconciliation(
+        bank_statement=parsed_statement,
+        ledger_transactions=ledger_txs,
+        ledger_initial_balance=led_init,
+        ledger_final_balance=led_final,
+        account_code=acc_code,
+        company_name=comp_name
+    )
+
+    # 4. Save into Database
+    reconcile_id = result["id"]
+    now_iso = datetime.now().isoformat()
+    with conn:
+        conn.execute("""
+            INSERT INTO bank_reconciliations (
+                id, job_id, company_name, bank_name, account_code, period,
+                statement_filename, ledger_filename, status, result_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            reconcile_id,
+            job_id,
+            result["company_name"],
+            result["bank_name"],
+            result["account_code"],
+            result["period"],
+            statement_file.filename or "extrato.pdf",
+            led_filename or "razao.xlsx",
+            result["final_position"]["status"],
+            json.dumps(result, ensure_ascii=False),
+            now_iso
+        ))
+
+    return result
+
+
+@router.get("/bank/reconciliations")
+def list_bank_reconciliations():
+    conn = get_connection()
+    rows = conn.execute("""
+        SELECT id, job_id, company_name, bank_name, account_code, period,
+               statement_filename, ledger_filename, status, created_at
+        FROM bank_reconciliations
+        ORDER BY created_at DESC
+        LIMIT 50
+    """).fetchall()
+    return [dict(r) for r in rows]
+
+
+@router.get("/bank/reconcile/{reconcile_id}")
+def get_bank_reconciliation(reconcile_id: str):
+    conn = get_connection()
+    row = conn.execute("SELECT * FROM bank_reconciliations WHERE id = ?", (reconcile_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Conciliação bancária não encontrada.")
+    return json.loads(row["result_json"])
+
+
+@router.get("/bank/export-excel/{reconcile_id}")
+def export_bank_reconciliation_excel_endpoint(reconcile_id: str):
+    conn = get_connection()
+    row = conn.execute("SELECT * FROM bank_reconciliations WHERE id = ?", (reconcile_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Conciliação bancária não encontrada.")
+
+    from app.engine.bank_reconciler import export_bank_reconciliation_to_excel
+    data = json.loads(row["result_json"])
+    out_filename = f"Conciliacao_Bancaria_{data.get('company_name', 'Empresa')[:30]}_{reconcile_id[:8]}.xlsx"
+    out_filename = re.sub(r"[^A-Za-z0-9_.-]", "_", out_filename)
+    out_path = EXPORT_DIR / out_filename
+
+    export_bank_reconciliation_to_excel(data, str(out_path))
+
+    return FileResponse(
+        path=str(out_path),
+        filename=out_filename,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+

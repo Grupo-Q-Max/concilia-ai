@@ -8,6 +8,7 @@ import {
 } from "@/lib/refresh-v5";
 
 
+import BankReconciliationView from "@/components/BankReconciliationView";
 import SmartSuggestions from "@/components/SmartSuggestions";
 import React, { useState, useEffect } from "react";
 import { Header } from "@/components/Header";
@@ -451,6 +452,14 @@ export default function Home() {
 
               {currentTab === "suppliers" && (
                 <SupplierSummaryTable items={supplierSummary} />
+              )}
+
+              {currentTab === "bank" && (
+                <BankReconciliationView
+                  activeJobId={activeJobId || undefined}
+                  activeJobFilename={jobSummary?.job?.filename}
+                  activeJobCompanyName={jobSummary?.job?.company_name}
+                />
               )}
 
               {currentTab === "history" && (

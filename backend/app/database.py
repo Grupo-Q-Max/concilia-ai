@@ -90,6 +90,22 @@ def init_db():
             timestamp TEXT NOT NULL,
             FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
         );
+
+        CREATE TABLE IF NOT EXISTS bank_reconciliations (
+            id TEXT PRIMARY KEY,
+            job_id TEXT,
+            company_name TEXT,
+            bank_name TEXT,
+            account_code TEXT,
+            period TEXT,
+            statement_filename TEXT,
+            statement_file_path TEXT,
+            ledger_filename TEXT,
+            ledger_file_path TEXT,
+            status TEXT NOT NULL DEFAULT 'CONCILIADO',
+            result_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
         """)
     # Safe migration for existing DB
     try:
