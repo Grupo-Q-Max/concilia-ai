@@ -79,6 +79,14 @@ const labels: Record<string, string> = {
     BAIXA_EVIDENCIA: "Evidencia insuficiente"
 };
 
+const STAGES = [
+    { stage: 1, label: "Cruzamento Exato (NF e Valor idênticos)", pct: 20 },
+    { stage: 2, label: "Equivalências Fiscais e Aliases", pct: 40 },
+    { stage: 3, label: "Baixas Parciais da Mesma NF", pct: 60 },
+    { stage: 4, label: "Mesmo Fornecedor e Mesmo Valor", pct: 80 },
+    { stage: 5, label: "Varredura Completa e Cruzamentos Finais", pct: 100 },
+];
+
 export const displayNf = (nf?: string, history?: string): string => {
     const raw = String(nf || "").trim();
     const cleanRaw = raw.toUpperCase().replace(/^NF[-:\s]*/i, "").trim();
@@ -137,6 +145,12 @@ export default function SmartSuggestions({
     const [search, setSearch] = useState("");
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
     const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+    const [stageProgress, setStageProgress] = useState<{
+        stage: number;
+        label: string;
+        pct: number;
+        isStreaming?: boolean;
+    } | null>(null);
     const lock = useRef(false);
 
     // CONCILIA_V5_SAFE_SUGGESTIONS_23E
@@ -145,33 +159,75 @@ export default function SmartSuggestions({
     async function load() {
         const seq = ++requestV5.current;
         setLoading(true);
+        setError("");
+        setStageProgress({ stage: 1, label: STAGES[0].label, pct: STAGES[0].pct, isStreaming: true });
 
         try {
-            const data = await getSmartSuggestions(jobId);
+            // Etapa 1 (20%): Carregamento quase instantâneo de cruzamentos exatos
+            const stage1Data = await getSmartSuggestions(jobId, { stage: 1 });
             if (seq !== requestV5.current) return;
 
-            if (!Array.isArray(data.items)) {
-                throw new Error("Resposta de sugestoes invalida.");
-            }
+            const stage1Items: Suggestion[] = Array.isArray(stage1Data.items) ? stage1Data.items : [];
+            setItems(stage1Items);
+            // Libera a tela imediatamente para o usuário trabalhar com a etapa 1!
+            setLoading(false);
 
-            setItems(data.items);
-            // Retain selected items that still exist
             setSelectedIds(prev => {
-                const available = new Set(data.items.map((i: Suggestion) => i.id));
+                const available = new Set(stage1Items.map((i: Suggestion) => i.id));
                 const filtered = new Set<string>();
                 prev.forEach(id => {
                     if (available.has(id)) filtered.add(id);
                 });
                 return filtered;
             });
+
+            // Carrega progressivamente as etapas seguintes (2 a 5: 40%, 60%, 80%, 100%)
+            for (let st = 2; st <= 5; st++) {
+                if (seq !== requestV5.current) return;
+                const meta = STAGES[st - 1];
+                setStageProgress({ stage: st, label: meta.label, pct: meta.pct, isStreaming: true });
+
+                try {
+                    const stData = await getSmartSuggestions(jobId, { stage: st });
+                    if (seq !== requestV5.current) return;
+
+                    if (Array.isArray(stData.items) && stData.items.length > 0) {
+                        setItems(prev => {
+                            const seen = new Set(prev.map(p => p.id));
+                            const next = [...prev];
+                            for (const item of stData.items) {
+                                if (!seen.has(item.id)) {
+                                    seen.add(item.id);
+                                    next.push(item);
+                                }
+                            }
+                            return next;
+                        });
+                    }
+                } catch (stErr) {
+                    console.warn(`Etapa ${st} de sugestoes:`, stErr);
+                }
+            }
+
+            if (seq === requestV5.current) {
+                setStageProgress({
+                    stage: 5,
+                    label: "Todas as etapas concluídas (100%)",
+                    pct: 100,
+                    isStreaming: false
+                });
+                setTimeout(() => {
+                    if (seq === requestV5.current) {
+                        setStageProgress(null);
+                    }
+                }, 3500);
+            }
         } catch (e) {
             if (seq !== requestV5.current) return;
             setItems([]);
             setError(e instanceof Error ? e.message : String(e));
-        } finally {
-            if (seq === requestV5.current) {
-                setLoading(false);
-            }
+            setStageProgress(null);
+            setLoading(false);
         }
     }
 
@@ -513,6 +569,35 @@ export default function SmartSuggestions({
                 ))}
             </div>
 
+            {/* PROGRESSO EM ETAPAS (20% a 100%) */}
+            {stageProgress && (
+                <div className="rounded-xl border border-sky-200 bg-sky-50/90 p-3.5 shadow-xs transition-all duration-300">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                        <div className="flex items-center gap-2">
+                            {stageProgress.isStreaming ? (
+                                <Loader2 className="h-4 w-4 animate-spin text-sky-600 shrink-0" />
+                            ) : (
+                                <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                            )}
+                            <span className="text-xs font-bold text-sky-950">
+                                {stageProgress.isStreaming
+                                    ? `Carregamento por etapas (${stageProgress.pct}%): ${stageProgress.label}`
+                                    : stageProgress.label}
+                            </span>
+                        </div>
+                        <span className="text-xs font-mono font-bold text-sky-800 bg-white border border-sky-200 px-2 py-0.5 rounded shadow-2xs">
+                            {stageProgress.pct}% • {items.length} {items.length === 1 ? "sugestão pronta" : "sugestões prontas"}
+                        </span>
+                    </div>
+                    <div className="w-full bg-sky-200 rounded-full h-1.5 overflow-hidden">
+                        <div
+                            className="bg-sky-600 h-1.5 rounded-full transition-all duration-500 ease-out"
+                            style={{ width: `${stageProgress.pct}%` }}
+                        />
+                    </div>
+                </div>
+            )}
+
             {/* FILTER & ACTIONS TOOLBAR */}
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3">
                 <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[280px]">
@@ -747,9 +832,22 @@ export default function SmartSuggestions({
             )}
 
             {/* EMPTY STATE */}
-            {!loading && !visible.length && !error && (
+            {!loading && !visible.length && !error && !stageProgress?.isStreaming && (
                 <div className="rounded-2xl border bg-white p-10 text-center text-slate-500">
                     Nenhuma sugestao encontrada para este filtro.
+                </div>
+            )}
+
+            {/* ESTADO INTERMEDIÁRIO SE AINDA NÃO ACHOU NADA MAS CONTINUA PROCESSANDO ETAPAS */}
+            {!loading && !visible.length && !error && stageProgress?.isStreaming && (
+                <div className="rounded-2xl border border-sky-200 bg-sky-50/50 p-8 text-center text-slate-600 space-y-2">
+                    <Loader2 className="h-6 w-6 animate-spin text-sky-600 mx-auto" />
+                    <p className="text-sm font-semibold text-slate-800">
+                        {stageProgress.label} ({stageProgress.pct}%)
+                    </p>
+                    <p className="text-xs text-slate-500">
+                        Processando lançamentos desta etapa em segundo plano...
+                    </p>
                 </div>
             )}
 

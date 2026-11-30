@@ -10,7 +10,7 @@ import shutil
 from datetime import datetime
 from decimal import Decimal
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException, BackgroundTasks
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, BackgroundTasks, Query
 from fastapi.responses import FileResponse, JSONResponse
 
 from app.config import UPLOAD_DIR, EXPORT_DIR, load_settings, save_settings
@@ -2641,16 +2641,16 @@ def export_tab(job_id: str, tab: str):
 
 # CONCILIA_V5_SUGGESTIONS
 
-def build_suggestions_v5(transactions, account_type="PAYABLE"):
+def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit=None, offset=0):
     from app.engine.reconciler import (
         v5_reference,
         v5_supplier_match,
-        v5_fiscal_equivalent
+        v5_fiscal_equivalent,
+        v5_has_reversal_marker,
+        v5_extended_alias
     )
+    from app.engine.extractor import extract_fallback_number
     from collections import Counter
-
-    # CONCILIA_V5_SERVER_APPROVAL_30A3C3A
-    from app.engine.reconciler import v5_has_reversal_marker
 
     active = [
         t for t in transactions
@@ -2678,9 +2678,6 @@ def build_suggestions_v5(transactions, account_type="PAYABLE"):
     ]
 
     # Pre-computa metadados de notas/faturamentos
-    from app.engine.extractor import extract_fallback_number
-    from app.engine.reconciler import v5_extended_alias
-
     invoice_meta = []
     for inv in invoices:
         a = money(inv["remaining_amount"])
@@ -2717,29 +2714,76 @@ def build_suggestions_v5(transactions, account_type="PAYABLE"):
     counterparty_txt = "cliente" if account_type == "RECEIVABLE" else "fornecedor"
 
     for inv, a, nf1, alias1 in invoice_meta:
-        # Busca apenas pagamentos candidatos relevantes (mesmo valor, mesma NF ou alias fiscal)
         candidates_seen = set()
         candidates = []
 
-        for entry in payments_by_amount.get(a, []):
-            p = entry[0]
-            if p["id"] not in candidates_seen:
-                candidates_seen.add(p["id"])
-                candidates.append(entry)
+        # Target candidate pool by stage for maximum responsiveness and speed
+        if stage == 1:
+            # Stage 1: Exact matches only (same NF and same amount, or same supplier if NF absent)
+            if nf1 and nf1 not in ("S/N", "0"):
+                for entry in payments_by_nf.get(nf1, []):
+                    if entry[1] == a and entry[0]["id"] not in candidates_seen:
+                        candidates_seen.add(entry[0]["id"])
+                        candidates.append(entry)
+            else:
+                for entry in payments_by_amount.get(a, []):
+                    if entry[0]["id"] not in candidates_seen and v5_supplier_match(inv, entry[0]):
+                        candidates_seen.add(entry[0]["id"])
+                        candidates.append(entry)
 
-        if nf1 and nf1 not in ("S/N", "0"):
-            for entry in payments_by_nf.get(nf1, []):
+        elif stage == 2:
+            # Stage 2: Fiscal equivalent aliases only
+            if alias1:
+                for entry in payments_by_nf.get(alias1, []):
+                    if entry[0]["id"] not in candidates_seen:
+                        candidates_seen.add(entry[0]["id"])
+                        candidates.append(entry)
+
+        elif stage == 3:
+            # Stage 3: Partial payments on same NF (different amounts)
+            if nf1 and nf1 not in ("S/N", "0"):
+                for entry in payments_by_nf.get(nf1, []):
+                    if entry[1] != a and entry[0]["id"] not in candidates_seen:
+                        candidates_seen.add(entry[0]["id"])
+                        candidates.append(entry)
+
+        elif stage == 4:
+            # Stage 4: Same supplier and same amount, but different NFs
+            for entry in payments_by_amount.get(a, []):
+                nf2 = entry[2]
+                if entry[0]["id"] not in candidates_seen and nf1 and nf2 and nf1 != nf2:
+                    if v5_supplier_match(inv, entry[0]):
+                        candidates_seen.add(entry[0]["id"])
+                        candidates.append(entry)
+
+        elif stage == 5:
+            # Stage 5: Same amount without supplier match (low evidence)
+            for entry in payments_by_amount.get(a, []):
+                if entry[0]["id"] not in candidates_seen and not v5_supplier_match(inv, entry[0]):
+                    candidates_seen.add(entry[0]["id"])
+                    candidates.append(entry)
+
+        else:
+            # Stage None (All): search all candidates
+            for entry in payments_by_amount.get(a, []):
                 p = entry[0]
                 if p["id"] not in candidates_seen:
                     candidates_seen.add(p["id"])
                     candidates.append(entry)
 
-        if alias1:
-            for entry in payments_by_nf.get(alias1, []):
-                p = entry[0]
-                if p["id"] not in candidates_seen:
-                    candidates_seen.add(p["id"])
-                    candidates.append(entry)
+            if nf1 and nf1 not in ("S/N", "0"):
+                for entry in payments_by_nf.get(nf1, []):
+                    p = entry[0]
+                    if p["id"] not in candidates_seen:
+                        candidates_seen.add(p["id"])
+                        candidates.append(entry)
+
+            if alias1:
+                for entry in payments_by_nf.get(alias1, []):
+                    p = entry[0]
+                    if p["id"] not in candidates_seen:
+                        candidates_seen.add(p["id"])
+                        candidates.append(entry)
 
         for pay, b, nf2, alias2 in candidates:
             same_nf = bool(nf1 and nf2 and nf1 == nf2)
@@ -2798,6 +2842,18 @@ def build_suggestions_v5(transactions, account_type="PAYABLE"):
             else:
                 continue
 
+            # Stage-based post filtering to guarantee purity per stage
+            if stage == 1 and (category != "COMPATIVEL" or score < 95):
+                continue
+            if stage == 2 and not fiscal_equivalent:
+                continue
+            if stage == 3 and category != "PARCIAL":
+                continue
+            if stage == 4 and (category != "DIVERGENCIA_NF" or not same_supplier):
+                continue
+            if stage == 5 and (category != "BAIXA_EVIDENCIA" and same_supplier):
+                continue
+
             suggestions.append({
                 "id": inv["id"] + ":" + pay["id"],
                 "invoice_trans_id": inv["id"],
@@ -2850,7 +2906,7 @@ def build_suggestions_v5(transactions, account_type="PAYABLE"):
         if s["ambiguous"]:
             s["requires_individual_review"] = True
 
-    return sorted(
+    sorted_s = sorted(
         suggestions,
         key=lambda s: (
             -s["score"],
@@ -2860,30 +2916,76 @@ def build_suggestions_v5(transactions, account_type="PAYABLE"):
         )
     )
 
+    if limit is not None:
+        return sorted_s[offset : offset + limit]
+    return sorted_s
+
 
 @router.get("/reconciliation/{job_id}/suggestions")
-def get_suggestions_v5(job_id: str):
+def get_suggestions_v5(
+    job_id: str,
+    stage: Optional[int] = Query(None),
+    limit: Optional[int] = Query(None),
+    offset: int = Query(0)
+):
     conn = get_connection()
 
     try:
         job = conn.execute(
-            "SELECT id FROM jobs WHERE id=?",
+            "SELECT id, account_type FROM jobs WHERE id=?",
             (job_id,)
         ).fetchone()
 
         if not job:
             raise HTTPException(404, "Documento inexistente.")
 
+        acc_type = job["account_type"] if "account_type" in job.keys() and job["account_type"] else "PAYABLE"
+
+        # Carrega apenas transações com saldo em aberto para performance máxima
         transactions = [
             dict(r) for r in conn.execute(
-                "SELECT * FROM transactions WHERE job_id=?",
+                """
+                SELECT * FROM transactions 
+                WHERE job_id=? 
+                  AND CAST(remaining_amount AS REAL) > 0
+                  AND is_duplicate = 0 
+                  AND is_reversal = 0
+                  AND status NOT IN ('DIVERGENCIA_CENTAVOS', 'CENT_DIFFERENCE', 'CONCILIADO', 'ESTORNO')
+                """,
                 (job_id,)
             )
         ]
 
-        items = build_suggestions_v5(transactions, account_type=dict(job).get("account_type", "PAYABLE"))
+        items = build_suggestions_v5(
+            transactions,
+            account_type=acc_type,
+            stage=stage,
+            limit=limit,
+            offset=offset
+        )
+
+        stage_labels = {
+            1: "Compatíveis Exatos (Mesma NF e Valor)",
+            2: "Equivalência Fiscal (Mesma Raiz/Ano Fiscal)",
+            3: "Baixas Parciais (Mesma NF com Saldo Residual)",
+            4: "Mesmo Fornecedor/Cliente e Valor (NFs Diferentes)",
+            5: "Outras Divergências e Baixa Evidência"
+        }
+
+        progress_pct = (
+            20 if stage == 1 else
+            40 if stage == 2 else
+            60 if stage == 3 else
+            80 if stage == 4 else
+            100 if stage == 5 else
+            100
+        )
 
         return {
+            "stage": stage,
+            "stage_label": stage_labels.get(stage, "Todas as sugestões"),
+            "progress_pct": progress_pct,
+            "is_complete": stage is None or stage >= 5,
             "items": items,
             "total": len(items),
             "compatible": sum(

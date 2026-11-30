@@ -652,9 +652,18 @@ export async function attachOpening(
 }
 
 
-export async function getSmartSuggestions(jobId: string) {
+export async function getSmartSuggestions(
+    jobId: string,
+    params?: { stage?: number; limit?: number; offset?: number }
+) {
+    const q = new URLSearchParams();
+    if (params?.stage !== undefined) q.append("stage", String(params.stage));
+    if (params?.limit !== undefined) q.append("limit", String(params.limit));
+    if (params?.offset !== undefined) q.append("offset", String(params.offset));
+
+    const qs = q.toString() ? `?${q.toString()}` : "";
     const res = await fetch(
-        `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/suggestions`,
+        `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/suggestions${qs}`,
         { cache: "no-store" }
     );
 
