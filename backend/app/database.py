@@ -1,13 +1,22 @@
 """
-CONCILIA AI - Database Module (SQLite with Decimal precision & JSON support)
+CONCILIA AI - Database Module
+Supports both SQLite (local default) and PostgreSQL (via DATABASE_URL in .env).
+Automatic schema creation, Decimal precision & user isolation.
 """
 import sqlite3
 import json
 from decimal import Decimal
 from typing import List, Dict, Any, Optional
-from app.config import DB_PATH
+from app.config import DB_PATH, DATABASE_URL
 
-def ensure_schema(conn: sqlite3.Connection):
+_schema_initialized = False
+
+def ensure_schema(conn, force: bool = False):
+    global _schema_initialized
+    if _schema_initialized and not force:
+        return
+
+    # 1. Users table
     conn.execute("""
         CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY,
@@ -19,56 +28,9 @@ def ensure_schema(conn: sqlite3.Connection):
             created_at TEXT NOT NULL
         )
     """)
+
+    # 2. Jobs table
     conn.execute("""
-        CREATE TABLE IF NOT EXISTS bank_reconciliations (
-            id TEXT PRIMARY KEY,
-            job_id TEXT,
-            user_id TEXT,
-            company_name TEXT,
-            bank_name TEXT,
-            account_code TEXT,
-            period TEXT,
-            statement_filename TEXT,
-            statement_file_path TEXT,
-            ledger_filename TEXT,
-            ledger_file_path TEXT,
-            status TEXT NOT NULL DEFAULT 'CONCILIADO',
-            result_json TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-    """)
-    try:
-        conn.execute("ALTER TABLE jobs ADD COLUMN account_type TEXT DEFAULT 'PAYABLE'")
-    except Exception:
-        pass
-    try:
-        conn.execute("ALTER TABLE jobs ADD COLUMN user_id TEXT")
-    except Exception:
-        pass
-    try:
-        conn.execute("ALTER TABLE bank_reconciliations ADD COLUMN user_id TEXT")
-    except Exception:
-        pass
-
-    # Ensure default admin accounts exist
-    try:
-        from app.auth import seed_default_users
-        seed_default_users(conn)
-    except Exception:
-        pass
-
-def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row
-    # Enable foreign keys
-    conn.execute("PRAGMA foreign_keys = ON")
-    ensure_schema(conn)
-    return conn
-
-def init_db():
-    conn = get_connection()
-    with conn:
-        conn.executescript("""
         CREATE TABLE IF NOT EXISTS jobs (
             id TEXT PRIMARY KEY,
             filename TEXT NOT NULL,
@@ -87,17 +49,21 @@ def init_db():
             account_type TEXT DEFAULT 'PAYABLE',
             math_validation_status TEXT DEFAULT 'VALID',
             math_explanation TEXT,
-            metadata_json TEXT
-        );
+            metadata_json TEXT,
+            user_id TEXT
+        )
+    """)
 
+    # 3. Transactions table
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS transactions (
             id TEXT PRIMARY KEY,
             job_id TEXT NOT NULL,
             row_index INTEGER NOT NULL,
             trans_date TEXT NOT NULL,
             history TEXT NOT NULL,
-            trans_type TEXT NOT NULL, -- CREDIT or DEBIT
-            amount TEXT NOT NULL, -- Decimal as string
+            trans_type TEXT NOT NULL,
+            amount TEXT NOT NULL,
             reported_balance TEXT,
             extracted_nf TEXT,
             extracted_supplier TEXT,
@@ -109,12 +75,15 @@ def init_db():
             is_reversal INTEGER DEFAULT 0,
             is_duplicate INTEGER DEFAULT 0,
             FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-        );
+        )
+    """)
 
+    # 4. Reconciliations table
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS reconciliations (
             id TEXT PRIMARY KEY,
             job_id TEXT NOT NULL,
-            match_type TEXT NOT NULL, -- EXACT_1_TO_1, CENT_DIFFERENCE, PARTIAL, GROUPED, MANUAL, REVERSAL
+            match_type TEXT NOT NULL,
             invoice_trans_id TEXT,
             payment_trans_id TEXT,
             nf TEXT,
@@ -124,15 +93,25 @@ def init_db():
             reconciled_amount TEXT NOT NULL,
             difference TEXT DEFAULT '0.00',
             confidence_score REAL DEFAULT 1.0,
-            status TEXT NOT NULL DEFAULT 'CONFIRMED', -- CONFIRMED, PENDING_REVIEW, REJECTED
+            status TEXT NOT NULL DEFAULT 'CONFIRMED',
             match_notes TEXT,
             created_at TEXT NOT NULL,
             FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE,
             FOREIGN KEY (invoice_trans_id) REFERENCES transactions(id) ON DELETE SET NULL,
             FOREIGN KEY (payment_trans_id) REFERENCES transactions(id) ON DELETE SET NULL
-        );
+        )
+    """)
 
-        CREATE TABLE IF NOT EXISTS opening_compositions (job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, payload TEXT NOT NULL);
+    # 5. Opening compositions
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS opening_compositions (
+            job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+            payload TEXT NOT NULL
+        )
+    """)
+
+    # 6. Audit logs
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS audit_logs (
             id TEXT PRIMARY KEY,
             job_id TEXT NOT NULL,
@@ -140,11 +119,15 @@ def init_db():
             details TEXT,
             timestamp TEXT NOT NULL,
             FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
-        );
+        )
+    """)
 
+    # 7. Bank reconciliations
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS bank_reconciliations (
             id TEXT PRIMARY KEY,
             job_id TEXT,
+            user_id TEXT,
             company_name TEXT,
             bank_name TEXT,
             account_code TEXT,
@@ -156,21 +139,64 @@ def init_db():
             status TEXT NOT NULL DEFAULT 'CONCILIADO',
             result_json TEXT NOT NULL,
             created_at TEXT NOT NULL
-        );
-        """)
-    # Safe migration for existing DB
+        )
+    """)
+
+    # 8. Opening matches v5
     try:
-        conn.execute("ALTER TABLE jobs ADD COLUMN account_type TEXT DEFAULT 'PAYABLE'")
+        from app.engine.opening_storage_v5 import ensure_opening_storage
+        ensure_opening_storage(conn)
     except Exception:
         pass
 
-    # CONCILIA_V5_OPENING_MIGRATION
-    from app.engine.opening_storage_v5 import (
-        ensure_opening_storage
-    )
+    # Safe migration for existing DB
+    for migration in [
+        "ALTER TABLE jobs ADD COLUMN account_type TEXT DEFAULT 'PAYABLE'",
+        "ALTER TABLE jobs ADD COLUMN user_id TEXT",
+        "ALTER TABLE bank_reconciliations ADD COLUMN user_id TEXT"
+    ]:
+        try:
+            conn.execute(migration)
+        except Exception:
+            pass
 
+    # Ensure default admin accounts exist
     try:
-        with conn:
-            ensure_opening_storage(conn)
+        from app.auth import seed_default_users
+        seed_default_users(conn)
+    except Exception:
+        pass
+
+    if hasattr(conn, "commit"):
+        try:
+            conn.commit()
+        except Exception:
+            pass
+
+    _schema_initialized = True
+
+
+def get_connection():
+    if DATABASE_URL and (DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("postgres://")):
+        import psycopg2
+        from app.pg_adapter import PostgresConnection
+        raw_conn = psycopg2.connect(DATABASE_URL)
+        conn = PostgresConnection(raw_conn)
+        ensure_schema(conn)
+        return conn
+    else:
+        conn = sqlite3.connect(str(DB_PATH))
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        ensure_schema(conn)
+        return conn
+
+
+def init_db():
+    conn = get_connection()
+    try:
+        ensure_schema(conn, force=True)
+        if hasattr(conn, "commit"):
+            conn.commit()
     finally:
         conn.close()
