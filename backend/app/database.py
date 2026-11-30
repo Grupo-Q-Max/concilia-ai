@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import List, Dict, Any, Optional
 from app.config import DB_PATH
 
-def ensure_bank_storage(conn: sqlite3.Connection):
+def ensure_schema(conn: sqlite3.Connection):
     conn.execute("""
         CREATE TABLE IF NOT EXISTS bank_reconciliations (
             id TEXT PRIMARY KEY,
@@ -25,13 +25,17 @@ def ensure_bank_storage(conn: sqlite3.Connection):
             created_at TEXT NOT NULL
         )
     """)
+    try:
+        conn.execute("ALTER TABLE jobs ADD COLUMN account_type TEXT DEFAULT 'PAYABLE'")
+    except Exception:
+        pass
 
 def get_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
     # Enable foreign keys
     conn.execute("PRAGMA foreign_keys = ON")
-    ensure_bank_storage(conn)
+    ensure_schema(conn)
     return conn
 
 def init_db():

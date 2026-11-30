@@ -2917,7 +2917,12 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
     )
 
     if limit is not None:
-        return sorted_s[offset : offset + limit]
+        try:
+            limit_val = int(limit)
+            offset_val = int(offset) if offset is not None else 0
+            return sorted_s[offset_val : offset_val + limit_val]
+        except (ValueError, TypeError):
+            pass
     return sorted_s
 
 
@@ -2932,7 +2937,7 @@ def get_suggestions_v5(
 
     try:
         job = conn.execute(
-            "SELECT id, account_type FROM jobs WHERE id=?",
+            "SELECT * FROM jobs WHERE id=?",
             (job_id,)
         ).fetchone()
 

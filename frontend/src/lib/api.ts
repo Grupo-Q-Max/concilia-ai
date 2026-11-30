@@ -667,10 +667,31 @@ export async function getSmartSuggestions(
         { cache: "no-store" }
     );
 
-    const data = await res.json();
+    const raw = await res.text();
+    let data: any;
+
+    try {
+        data = JSON.parse(raw);
+    } catch {
+        if (res.status === 504 || res.status === 499 || res.status === 502) {
+            throw new Error(
+                `Tempo limite excedido no servidor (HTTP ${res.status}). Por favor, clique em Atualizar.`
+            );
+        }
+        if (res.status === 500) {
+            throw new Error(
+                "Instabilidade temporária no servidor (HTTP 500). Por favor, aguarde alguns segundos e clique em Atualizar."
+            );
+        }
+        throw new Error(
+            `Resposta inválida do servidor (HTTP ${res.status}).`
+        );
+    }
 
     if (!res.ok) {
-        throw new Error(data.detail || "Erro ao carregar sugestoes.");
+        throw new Error(
+            data?.detail || `Falha ao carregar sugestões (HTTP ${res.status}).`
+        );
     }
 
     return data;
