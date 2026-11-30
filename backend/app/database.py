@@ -215,11 +215,11 @@ def get_connection():
             db = url.path.lstrip("/")
 
         connect_kwargs = {
-            "host": host,
-            "port": port,
-            "user": user,
-            "password": password,
-            "database": db,
+            "host": str(host).strip().strip("'\""),
+            "port": int(port),
+            "user": str(user).strip().strip("'\""),
+            "password": str(password).strip().strip("'\""),
+            "database": str(db).strip().strip("'\""),
             "charset": "utf8mb4",
             "autocommit": True,
             "connect_timeout": 15

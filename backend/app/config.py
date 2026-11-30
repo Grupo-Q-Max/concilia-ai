@@ -32,13 +32,17 @@ def _load_env_file():
 
 _load_env_file()
 
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-DB_TYPE = os.getenv("DB_TYPE", "").strip().lower()
-DB_HOST = os.getenv("DB_HOST", "").strip()
-DB_PORT = int(os.getenv("DB_PORT", "3306").strip() or "3306")
-DB_USER = os.getenv("DB_USER", "").strip()
-DB_PASSWORD = os.getenv("DB_PASSWORD", "").strip()
-DB_NAME = os.getenv("DB_NAME", "").strip()
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip("'\"")
+DB_TYPE = os.getenv("DB_TYPE", "").strip().strip("'\"").lower()
+DB_HOST = os.getenv("DB_HOST", "").strip().strip("'\"")
+try:
+    DB_PORT = int((os.getenv("DB_PORT", "3306") or "3306").strip().strip("'\""))
+except Exception:
+    DB_PORT = 3306
+DB_USER = os.getenv("DB_USER", "").strip().strip("'\"")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "").strip().strip("'\"")
+DB_NAME = os.getenv("DB_NAME", "").strip().strip("'\"")
+SECRET_KEY = os.getenv("SECRET_KEY", "concilia-ai-secret-key-grupo-qmax-2026").strip().strip("'\"")
 
 # Determine base directory:
 # If running in Azure App Service, use persistent storage in /home/data to preserve history across deployments
