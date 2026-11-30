@@ -14,14 +14,14 @@ def ensure_opening_storage(conn):
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS opening_matches_v5 (
-            id TEXT PRIMARY KEY,
-            job_id TEXT NOT NULL,
+            id VARCHAR(255) PRIMARY KEY,
+            job_id VARCHAR(255) NOT NULL,
             opening_index INTEGER NOT NULL,
-            opening_hash TEXT NOT NULL,
-            payment_trans_id TEXT NOT NULL,
-            amount TEXT NOT NULL,
+            opening_hash VARCHAR(255) NOT NULL,
+            payment_trans_id VARCHAR(255) NOT NULL,
+            amount VARCHAR(50) NOT NULL,
             reason TEXT NOT NULL,
-            created_at TEXT NOT NULL,
+            created_at VARCHAR(100) NOT NULL,
             UNIQUE(job_id, opening_index, payment_trans_id),
             FOREIGN KEY(job_id)
                 REFERENCES jobs(id) ON DELETE CASCADE,
