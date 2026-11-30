@@ -1,13 +1,23 @@
 """
 CONCILIA AI - Database Module
-Supports both SQLite (local default) and PostgreSQL (via DATABASE_URL in .env).
+Supports MySQL, PostgreSQL and SQLite (local default).
 Automatic schema creation, Decimal precision & user isolation.
 """
 import sqlite3
 import json
 from decimal import Decimal
 from typing import List, Dict, Any, Optional
-from app.config import DB_PATH, DATABASE_URL
+from urllib.parse import urlparse, unquote
+from app.config import (
+    DB_PATH,
+    DATABASE_URL,
+    DB_TYPE,
+    DB_HOST,
+    DB_PORT,
+    DB_USER,
+    DB_PASSWORD,
+    DB_NAME
+)
 
 _schema_initialized = False
 
@@ -19,61 +29,61 @@ def ensure_schema(conn, force: bool = False):
     # 1. Users table
     conn.execute("""
         CREATE TABLE IF NOT EXISTS users (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            email TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            role TEXT NOT NULL DEFAULT 'ANALYST',
-            is_active INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL
+            id VARCHAR(255) PRIMARY KEY,
+            name VARCHAR(255) NOT NULL,
+            email VARCHAR(255) UNIQUE NOT NULL,
+            password_hash VARCHAR(255) NOT NULL,
+            role VARCHAR(50) NOT NULL DEFAULT 'ANALYST',
+            is_active INT NOT NULL DEFAULT 1,
+            created_at VARCHAR(100) NOT NULL
         )
     """)
 
     # 2. Jobs table
     conn.execute("""
         CREATE TABLE IF NOT EXISTS jobs (
-            id TEXT PRIMARY KEY,
-            filename TEXT NOT NULL,
+            id VARCHAR(255) PRIMARY KEY,
+            filename VARCHAR(255) NOT NULL,
             file_path TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            company_name TEXT,
-            cnpj TEXT,
-            period TEXT,
-            account_code TEXT,
-            initial_balance TEXT DEFAULT '0.00',
-            final_reported_balance TEXT DEFAULT '0.00',
-            total_credits TEXT DEFAULT '0.00',
-            total_debits TEXT DEFAULT '0.00',
-            period_net_movement TEXT DEFAULT '0.00',
-            status TEXT NOT NULL DEFAULT 'PENDING',
-            account_type TEXT DEFAULT 'PAYABLE',
-            math_validation_status TEXT DEFAULT 'VALID',
+            created_at VARCHAR(100) NOT NULL,
+            company_name VARCHAR(255),
+            cnpj VARCHAR(50),
+            period VARCHAR(100),
+            account_code VARCHAR(100),
+            initial_balance VARCHAR(50) DEFAULT '0.00',
+            final_reported_balance VARCHAR(50) DEFAULT '0.00',
+            total_credits VARCHAR(50) DEFAULT '0.00',
+            total_debits VARCHAR(50) DEFAULT '0.00',
+            period_net_movement VARCHAR(50) DEFAULT '0.00',
+            status VARCHAR(50) NOT NULL DEFAULT 'PENDING',
+            account_type VARCHAR(50) DEFAULT 'PAYABLE',
+            math_validation_status VARCHAR(50) DEFAULT 'VALID',
             math_explanation TEXT,
             metadata_json TEXT,
-            user_id TEXT
+            user_id VARCHAR(255)
         )
     """)
 
     # 3. Transactions table
     conn.execute("""
         CREATE TABLE IF NOT EXISTS transactions (
-            id TEXT PRIMARY KEY,
-            job_id TEXT NOT NULL,
-            row_index INTEGER NOT NULL,
-            trans_date TEXT NOT NULL,
+            id VARCHAR(255) PRIMARY KEY,
+            job_id VARCHAR(255) NOT NULL,
+            row_index INT NOT NULL,
+            trans_date VARCHAR(50) NOT NULL,
             history TEXT NOT NULL,
-            trans_type TEXT NOT NULL,
-            amount TEXT NOT NULL,
-            reported_balance TEXT,
-            extracted_nf TEXT,
-            extracted_supplier TEXT,
-            cleaned_supplier TEXT,
-            category TEXT,
-            status TEXT NOT NULL DEFAULT 'EM_ABERTO',
-            matched_amount TEXT DEFAULT '0.00',
-            remaining_amount TEXT NOT NULL,
-            is_reversal INTEGER DEFAULT 0,
-            is_duplicate INTEGER DEFAULT 0,
+            trans_type VARCHAR(50) NOT NULL,
+            amount VARCHAR(50) NOT NULL,
+            reported_balance VARCHAR(50),
+            extracted_nf VARCHAR(100),
+            extracted_supplier VARCHAR(255),
+            cleaned_supplier VARCHAR(255),
+            category VARCHAR(100),
+            status VARCHAR(50) NOT NULL DEFAULT 'EM_ABERTO',
+            matched_amount VARCHAR(50) DEFAULT '0.00',
+            remaining_amount VARCHAR(50) NOT NULL,
+            is_reversal INT DEFAULT 0,
+            is_duplicate INT DEFAULT 0,
             FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
         )
     """)
@@ -81,21 +91,21 @@ def ensure_schema(conn, force: bool = False):
     # 4. Reconciliations table
     conn.execute("""
         CREATE TABLE IF NOT EXISTS reconciliations (
-            id TEXT PRIMARY KEY,
-            job_id TEXT NOT NULL,
-            match_type TEXT NOT NULL,
-            invoice_trans_id TEXT,
-            payment_trans_id TEXT,
-            nf TEXT,
-            supplier TEXT,
-            invoice_amount TEXT,
-            payment_amount TEXT,
-            reconciled_amount TEXT NOT NULL,
-            difference TEXT DEFAULT '0.00',
+            id VARCHAR(255) PRIMARY KEY,
+            job_id VARCHAR(255) NOT NULL,
+            match_type VARCHAR(50) NOT NULL,
+            invoice_trans_id VARCHAR(255),
+            payment_trans_id VARCHAR(255),
+            nf VARCHAR(100),
+            supplier VARCHAR(255),
+            invoice_amount VARCHAR(50),
+            payment_amount VARCHAR(50),
+            reconciled_amount VARCHAR(50) NOT NULL,
+            difference VARCHAR(50) DEFAULT '0.00',
             confidence_score REAL DEFAULT 1.0,
-            status TEXT NOT NULL DEFAULT 'CONFIRMED',
+            status VARCHAR(50) NOT NULL DEFAULT 'CONFIRMED',
             match_notes TEXT,
-            created_at TEXT NOT NULL,
+            created_at VARCHAR(100) NOT NULL,
             FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE,
             FOREIGN KEY (invoice_trans_id) REFERENCES transactions(id) ON DELETE SET NULL,
             FOREIGN KEY (payment_trans_id) REFERENCES transactions(id) ON DELETE SET NULL
@@ -105,19 +115,20 @@ def ensure_schema(conn, force: bool = False):
     # 5. Opening compositions
     conn.execute("""
         CREATE TABLE IF NOT EXISTS opening_compositions (
-            job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
-            payload TEXT NOT NULL
+            job_id VARCHAR(255) PRIMARY KEY,
+            payload TEXT NOT NULL,
+            FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
         )
     """)
 
     # 6. Audit logs
     conn.execute("""
         CREATE TABLE IF NOT EXISTS audit_logs (
-            id TEXT PRIMARY KEY,
-            job_id TEXT NOT NULL,
-            action TEXT NOT NULL,
+            id VARCHAR(255) PRIMARY KEY,
+            job_id VARCHAR(255) NOT NULL,
+            action VARCHAR(100) NOT NULL,
             details TEXT,
-            timestamp TEXT NOT NULL,
+            timestamp VARCHAR(100) NOT NULL,
             FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
         )
     """)
@@ -125,20 +136,20 @@ def ensure_schema(conn, force: bool = False):
     # 7. Bank reconciliations
     conn.execute("""
         CREATE TABLE IF NOT EXISTS bank_reconciliations (
-            id TEXT PRIMARY KEY,
-            job_id TEXT,
-            user_id TEXT,
-            company_name TEXT,
-            bank_name TEXT,
-            account_code TEXT,
-            period TEXT,
-            statement_filename TEXT,
+            id VARCHAR(255) PRIMARY KEY,
+            job_id VARCHAR(255),
+            user_id VARCHAR(255),
+            company_name VARCHAR(255),
+            bank_name VARCHAR(255),
+            account_code VARCHAR(100),
+            period VARCHAR(100),
+            statement_filename VARCHAR(255),
             statement_file_path TEXT,
-            ledger_filename TEXT,
+            ledger_filename VARCHAR(255),
             ledger_file_path TEXT,
-            status TEXT NOT NULL DEFAULT 'CONCILIADO',
+            status VARCHAR(50) NOT NULL DEFAULT 'CONCILIADO',
             result_json TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            created_at VARCHAR(100) NOT NULL
         )
     """)
 
@@ -151,9 +162,9 @@ def ensure_schema(conn, force: bool = False):
 
     # Safe migration for existing DB
     for migration in [
-        "ALTER TABLE jobs ADD COLUMN account_type TEXT DEFAULT 'PAYABLE'",
-        "ALTER TABLE jobs ADD COLUMN user_id TEXT",
-        "ALTER TABLE bank_reconciliations ADD COLUMN user_id TEXT"
+        "ALTER TABLE jobs ADD COLUMN account_type VARCHAR(50) DEFAULT 'PAYABLE'",
+        "ALTER TABLE jobs ADD COLUMN user_id VARCHAR(255)",
+        "ALTER TABLE bank_reconciliations ADD COLUMN user_id VARCHAR(255)"
     ]:
         try:
             conn.execute(migration)
@@ -177,13 +188,53 @@ def ensure_schema(conn, force: bool = False):
 
 
 def get_connection():
-    if DATABASE_URL and (DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("postgres://")):
+    # 1. MySQL (via DB_HOST / DB_USER or mysql:// URL)
+    is_mysql = (
+        DB_TYPE == "mysql" or
+        bool(DB_HOST and DB_USER and DB_NAME) or
+        (DATABASE_URL and (DATABASE_URL.startswith("mysql://") or DATABASE_URL.startswith("mysql+pymysql://")))
+    )
+    if is_mysql:
+        import pymysql
+        from app.mysql_adapter import MySQLConnection
+        
+        if DB_HOST and DB_USER and DB_NAME:
+            host = DB_HOST
+            port = DB_PORT
+            user = DB_USER
+            password = DB_PASSWORD
+            db = DB_NAME
+        else:
+            url = urlparse(DATABASE_URL)
+            host = url.hostname or "localhost"
+            port = url.port or 3306
+            user = unquote(url.username or "")
+            password = unquote(url.password or "")
+            db = url.path.lstrip("/")
+
+        raw_conn = pymysql.connect(
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            database=db,
+            charset="utf8mb4",
+            autocommit=True
+        )
+        conn = MySQLConnection(raw_conn)
+        ensure_schema(conn)
+        return conn
+
+    # 2. PostgreSQL (via postgresql:// URL)
+    elif DATABASE_URL and (DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("postgres://")):
         import psycopg2
         from app.pg_adapter import PostgresConnection
         raw_conn = psycopg2.connect(DATABASE_URL)
         conn = PostgresConnection(raw_conn)
         ensure_schema(conn)
         return conn
+
+    # 3. Default: Local SQLite
     else:
         conn = sqlite3.connect(str(DB_PATH))
         conn.row_factory = sqlite3.Row
