@@ -40,16 +40,22 @@ interface SidebarProps {
 export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, counts, accountType = "PAYABLE" }) => {
   const [collapsed, setCollapsed] = React.useState(false);
   const isReceivable = accountType === "RECEIVABLE";
-  const menuItems = [
+
+  // Opções principais do Conciliador Contábil (Razão)
+  const conciliadorItems = [
     { id: "dashboard", label: "Dashboard Financeiro", icon: LayoutDashboard },
     { id: "composition", label: "Composição Saldo Final", icon: Scale, badge: counts.open + counts.divergences, badgeColor: "bg-blue-100 text-blue-900" },
     { id: "reconciled", label: "Notas Conciliadas", icon: CheckCircle2, badge: counts.reconciled, badgeColor: "bg-emerald-100 text-emerald-800" },
     { id: "open", label: isReceivable ? "Faturamento em Aberto" : "Notas em Aberto", icon: Clock, badge: counts.open, badgeColor: "bg-amber-100 text-amber-800" },
     { id: "divergences", label: "Divergências & Centavos", icon: AlertOctagon, badge: counts.divergences, badgeColor: "bg-rose-100 text-rose-800" },
     { id: "manual", label: "Conciliação Assistida", icon: GitMerge },
-    { id: "bank", label: "Conciliação Bancária", icon: Landmark },
     { id: "suppliers", label: isReceivable ? "Resumo por Cliente" : "Resumo por Fornecedor", icon: Users2, badge: counts.suppliers, badgeColor: "bg-slate-100 text-slate-700" },
     { id: "history", label: "Histórico de Arquivos", icon: History },
+  ];
+
+  // Opções separadas de Conciliação Bancária & Extratos
+  const bankItems = [
+    { id: "bank", label: "Conciliação Bancária", icon: Landmark },
   ];
 
   return (
@@ -57,9 +63,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, count
       <div className="space-y-1">
         <button className="sidebar-toggle" aria-label={collapsed ? "Expandir menu" : "Recolher menu"} aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>{collapsed ? "»" : "«"}</button>
         <p className="px-3 text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">
-          Navegação Principal
+          Conciliador Contábil
         </p>
-        {menuItems.map((item) => {
+        {conciliadorItems.map((item) => {
           const Icon = item.icon;
           const isActive = currentTab === item.id;
           return (
@@ -86,6 +92,35 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, count
             </button>
           );
         })}
+
+        {/* SEPARADOR: MÓDULO DE CONCILIAÇÃO BANCÁRIA APÓS AS OPÇÕES DO CONCILIADOR */}
+        <div className="pt-3 mt-3 border-t border-slate-200">
+          <p className="px-3 text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">
+            Módulo Bancário
+          </p>
+          {bankItems.map((item) => {
+            const Icon = item.icon;
+            const isActive = currentTab === item.id;
+            return (
+              <button
+                key={item.id}
+                title={item.label}
+                aria-current={isActive ? "page" : undefined}
+                onClick={() => onSelectTab(item.id as NavTab)}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+                  isActive
+                    ? "bg-navy-900 text-white shadow-sm"
+                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                }`}
+              >
+                <div className="flex items-center space-x-3">
+                  <Icon className={`w-4 h-4 ${isActive ? "text-blue-400" : "text-slate-500"}`} />
+                  <span className="nav-label">{item.label}</span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* Engine Status Footer */}
