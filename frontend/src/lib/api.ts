@@ -982,7 +982,12 @@ export async function convertBankPdfToExcel(file: File): Promise<Blob> {
   });
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Erro ao converter extrato: ${errText || res.statusText}`);
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao converter extrato (HTTP ${res.status}).`);
   }
   return res.blob();
 }
@@ -1015,7 +1020,12 @@ export async function runBankReconciliation(params: {
   });
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Erro na conciliação bancária: ${errText || res.statusText}`);
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro na conciliação bancária (HTTP ${res.status}).`);
   }
   return res.json();
 }

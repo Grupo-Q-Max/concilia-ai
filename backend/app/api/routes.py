@@ -4,9 +4,11 @@ from pydantic import StrictBool
 CONCILIA AI - FastAPI Application Routes
 """
 import os
+import re
 import json
 import uuid
 import shutil
+from pathlib import Path
 from datetime import datetime
 from decimal import Decimal
 from typing import List, Dict, Any, Optional
@@ -3523,6 +3525,7 @@ async def convert_bank_pdf_to_excel_endpoint(
         out_filename = f"Extrato_{safe_base}_Estruturado.xlsx"
         out_path = EXPORT_DIR / f"{uuid.uuid4()}_{out_filename}"
 
+        EXPORT_DIR.mkdir(parents=True, exist_ok=True)
         convert_bank_statement_to_excel(parsed, str(out_path))
 
         return FileResponse(
@@ -3530,8 +3533,10 @@ async def convert_bank_pdf_to_excel_endpoint(
             filename=out_filename,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         )
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(500, f"Erro ao processar extrato bancário: {str(exc)}")
+        raise HTTPException(400, f"Erro ao processar extrato bancário: {str(exc)}")
     finally:
         try:
             os.remove(tmp_in_path)

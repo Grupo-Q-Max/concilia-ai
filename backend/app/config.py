@@ -8,15 +8,27 @@ import json
 from pathlib import Path
 from typing import Dict, Any
 
-# Determine base directory: if running as PyInstaller bundle, save data next to the .exe
-if getattr(sys, 'frozen', False):
+# Determine base directory:
+# If running in Azure App Service, use persistent storage in /home/data to preserve history across deployments
+if os.getenv("WEBSITE_SITE_NAME") or (Path("/home").exists() and os.path.isdir("/home") and not getattr(sys, 'frozen', False) and os.name != "nt"):
+    DATA_DIR = Path("/home/data")
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    legacy_db = Path(__file__).resolve().parent.parent / "data" / "concilia_ai.db"
+    target_db = DATA_DIR / "concilia_ai.db"
+    if legacy_db.exists() and not target_db.exists():
+        try:
+            import shutil
+            shutil.copy2(str(legacy_db), str(target_db))
+        except Exception:
+            pass
+elif getattr(sys, 'frozen', False):
     EXE_DIR = Path(sys.executable).parent
     DATA_DIR = EXE_DIR / "data"
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
 else:
     BASE_DIR = Path(__file__).resolve().parent.parent
     DATA_DIR = BASE_DIR / "data"
-
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 DB_PATH = DATA_DIR / "concilia_ai.db"
 UPLOAD_DIR = DATA_DIR / "uploads"
