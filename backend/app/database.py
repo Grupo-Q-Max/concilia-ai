@@ -9,9 +9,21 @@ from app.config import DB_PATH
 
 def ensure_schema(conn: sqlite3.Connection):
     conn.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'ANALYST',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS bank_reconciliations (
             id TEXT PRIMARY KEY,
             job_id TEXT,
+            user_id TEXT,
             company_name TEXT,
             bank_name TEXT,
             account_code TEXT,
@@ -27,6 +39,21 @@ def ensure_schema(conn: sqlite3.Connection):
     """)
     try:
         conn.execute("ALTER TABLE jobs ADD COLUMN account_type TEXT DEFAULT 'PAYABLE'")
+    except Exception:
+        pass
+    try:
+        conn.execute("ALTER TABLE jobs ADD COLUMN user_id TEXT")
+    except Exception:
+        pass
+    try:
+        conn.execute("ALTER TABLE bank_reconciliations ADD COLUMN user_id TEXT")
+    except Exception:
+        pass
+
+    # Ensure default admin accounts exist
+    try:
+        from app.auth import seed_default_users
+        seed_default_users(conn)
     except Exception:
         pass
 

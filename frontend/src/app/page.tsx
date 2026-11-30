@@ -24,10 +24,16 @@ import { BalanceCompositionTable } from "@/components/BalanceCompositionTable";
 import { MathAuditModal } from "@/components/MathAuditModal";
 import { UploadModal } from "@/components/UploadModal";
 import { SettingsModal } from "@/components/SettingsModal";
-import { api, deleteHistory } from "@/lib/api";
+import LoginView from "@/components/LoginView";
+import { UserManagementModal } from "@/components/UserManagementModal";
+import { api, deleteHistory, getStoredAuthUser, clearStoredAuth, AuthUser } from "@/lib/api";
 import { Loader2, AlertCircle, FileSpreadsheet, History as HistoryIcon } from "lucide-react";
 
 export default function Home() {
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [isUsersOpen, setIsUsersOpen] = useState(false);
+
   const [currentTab, setCurrentTab] = useState<NavTab>("dashboard");
   const [jobs, setJobs] = useState<any[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
@@ -68,8 +74,21 @@ export default function Home() {
   };
 
   useEffect(() => {
-    loadJobs();
+    const user = getStoredAuthUser();
+    if (user) {
+      setCurrentUser(user);
+      loadJobs();
+    }
+    setAuthChecked(true);
   }, []);
+
+  const handleLogout = () => {
+    clearStoredAuth();
+    setCurrentUser(null);
+    setJobs([]);
+    setActiveJobId(null);
+    setJobSummary(null);
+  };
 
   const handleUploadSuccess = async (newJobId: string) => {
     await loadJobs();
@@ -266,14 +285,37 @@ export default function Home() {
     suppliers: supplierSummary.length,
   };
 
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center space-y-3">
+        <Loader2 className="w-8 h-8 animate-spin text-blue-500" />
+        <p className="text-xs text-slate-400 font-medium">Carregando sessão...</p>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <LoginView
+        onLoginSuccess={(user) => {
+          setCurrentUser(user);
+          loadJobs();
+        }}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
       {/* Top Header */}
       <Header
         job={jobSummary?.job?.id === activeJobId ? jobSummary.job : undefined}
+        currentUser={currentUser}
         onOpenUpload={() => setIsUploadOpen(true)}
         onOpenAudit={() => setIsAuditOpen(true)}
         onOpenSettings={() => setIsSettingsOpen(true)}
+        onOpenUsers={() => setIsUsersOpen(true)}
+        onLogout={handleLogout}
       />
 
 
@@ -555,6 +597,13 @@ export default function Home() {
             }
           }
         }}
+      />
+
+      {/* User Management Modal (ADMIN only) */}
+      <UserManagementModal
+        isOpen={isUsersOpen}
+        onClose={() => setIsUsersOpen(false)}
+        currentUser={currentUser}
       />
     </div>
   );

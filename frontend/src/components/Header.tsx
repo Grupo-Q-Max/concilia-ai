@@ -10,19 +10,33 @@ import {
   CheckCircle2, 
   AlertTriangle,
   Calculator,
-  Settings as SettingsIcon
+  Settings as SettingsIcon,
+  Users,
+  LogOut,
+  User
 } from "lucide-react";
 import { Appearance } from "./Appearance";
-import { api } from "@/lib/api";
+import { api, AuthUser } from "@/lib/api";
 
 interface HeaderProps {
   job: any;
+  currentUser?: AuthUser | null;
   onOpenUpload: () => void;
   onOpenAudit: () => void;
   onOpenSettings: () => void;
+  onOpenUsers?: () => void;
+  onLogout?: () => void;
 }
 
-export const Header: React.FC<HeaderProps> = ({ job, onOpenUpload, onOpenAudit, onOpenSettings }) => {
+export const Header: React.FC<HeaderProps> = ({
+  job,
+  currentUser,
+  onOpenUpload,
+  onOpenAudit,
+  onOpenSettings,
+  onOpenUsers,
+  onLogout
+}) => {
   return (
     <header className="bg-navy-900 text-white border-b border-navy-800 sticky top-0 z-30 shadow-md">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -112,6 +126,46 @@ export const Header: React.FC<HeaderProps> = ({ job, onOpenUpload, onOpenAudit, 
               <UploadCloud className="w-4 h-4" />
               <span>Importar Razão</span>
             </button>
+
+            {/* User Profile & Actions */}
+            {currentUser && (
+              <div className="flex items-center space-x-2 pl-2 border-l border-navy-700">
+                {currentUser.role === "ADMIN" && onOpenUsers && (
+                  <button
+                    onClick={onOpenUsers}
+                    title="Gerenciar Usuários e Permissões"
+                    className="inline-flex items-center space-x-1.5 px-2.5 py-1.5 text-xs font-semibold bg-purple-900/60 hover:bg-purple-800 text-purple-200 border border-purple-500/40 rounded-md transition shadow-sm"
+                  >
+                    <Users className="w-3.5 h-3.5 text-purple-400" />
+                    <span className="hidden sm:inline">Usuários</span>
+                  </button>
+                )}
+
+                <div className="hidden md:flex items-center space-x-2 bg-navy-800/80 px-2.5 py-1 rounded-md border border-navy-700">
+                  <div className="w-6 h-6 rounded-full bg-blue-600 text-white font-bold flex items-center justify-center text-[10px]">
+                    {currentUser.name.substring(0, 2).toUpperCase()}
+                  </div>
+                  <div className="text-left text-xs leading-tight">
+                    <p className="font-semibold text-slate-200 truncate max-w-[120px]" title={currentUser.name}>
+                      {currentUser.name.split(" ")[0]}
+                    </p>
+                    <span className="text-[10px] text-slate-400 font-mono">
+                      {currentUser.role === "ADMIN" ? "Admin" : "Analista"}
+                    </span>
+                  </div>
+                </div>
+
+                {onLogout && (
+                  <button
+                    onClick={onLogout}
+                    title="Sair do Sistema"
+                    className="p-1.5 text-slate-400 hover:text-rose-400 hover:bg-navy-800 rounded-md transition"
+                  >
+                    <LogOut className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>

@@ -12,7 +12,7 @@ from pathlib import Path
 from datetime import datetime
 from decimal import Decimal
 from typing import List, Dict, Any, Optional
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException, BackgroundTasks, Query
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, BackgroundTasks, Query, Header
 from fastapi.responses import FileResponse, JSONResponse
 
 from app.config import UPLOAD_DIR, EXPORT_DIR, load_settings, save_settings
@@ -1003,6 +1003,7 @@ async def upload_and_process_ledger(
     header_row: Optional[int] = Form(None),
     column_mapping: Optional[str] = Form(None),
     mapping_fingerprint: Optional[str] = Form(None),
+    authorization: Optional[str] = Header(None),
 ):
     """
     Receives one or more accounting ledgers (.xls, .xlsx, .csv), parses transactions,
@@ -1262,14 +1263,18 @@ async def upload_and_process_ledger(
         summary = reconcile_result["summary"]
         
         # 4. Save into Database
+        from app.auth import get_optional_user
+        auth_user = get_optional_user(authorization)
+        user_id = auth_user["id"] if auth_user else None
+
         conn = get_connection()
         with conn:
             conn.execute("""
             INSERT INTO jobs (
                 id, filename, file_path, created_at, company_name, cnpj, period, account_code,
                 initial_balance, final_reported_balance, total_credits, total_debits,
-                period_net_movement, status, account_type, math_validation_status, math_explanation, metadata_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                period_net_movement, status, account_type, math_validation_status, math_explanation, metadata_json, user_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 job_id,
                 filename,
@@ -1295,7 +1300,8 @@ async def upload_and_process_ledger(
                         "context_info": metadata.get("context_info"),
                     },
                     ensure_ascii=False
-                )
+                ),
+                user_id
             ))
             
             for t in transactions:
@@ -1397,9 +1403,17 @@ async def upload_and_process_ledger(
             saved_path.unlink(missing_ok=True)
 
 @router.get("/jobs")
-def list_jobs():
+def list_jobs(authorization: Optional[str] = Header(None)):
+    from app.auth import get_optional_user
+    user = get_optional_user(authorization)
     conn = get_connection()
-    rows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC").fetchall()
+    if user and user.get("role") != "ADMIN":
+        rows = conn.execute(
+            "SELECT * FROM jobs WHERE user_id = ? OR user_id IS NULL ORDER BY created_at DESC", 
+            (user["id"],)
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC").fetchall()
     jobs = [dict(r) for r in rows]
     conn.close()
     return jobs
@@ -3550,7 +3564,8 @@ async def bank_reconcile_endpoint(
     ledger_file: Optional[UploadFile] = File(None),
     job_id: Optional[str] = Form(None),
     account_code: Optional[str] = Form("1.1.1.02.000003 – Banco"),
-    company_name: Optional[str] = Form(None)
+    company_name: Optional[str] = Form(None),
+    authorization: Optional[str] = Header(None)
 ):
     """
     Realiza a conferência do extrato bancário com o razão contábil da conta bancária:
@@ -3655,15 +3670,20 @@ async def bank_reconcile_endpoint(
             or result.get("posicao_final", {}).get("status")
             or "CONCILIADO"
         )
+        from app.auth import get_optional_user
+        auth_u = get_optional_user(authorization)
+        b_user_id = auth_u["id"] if auth_u else None
+
         with conn:
             conn.execute("""
                 INSERT INTO bank_reconciliations (
-                    id, job_id, company_name, bank_name, account_code, period,
+                    id, job_id, user_id, company_name, bank_name, account_code, period,
                     statement_filename, ledger_filename, status, result_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 reconcile_id,
                 job_id,
+                b_user_id,
                 result.get("company_name", comp_name),
                 result.get("bank_name", "Banco"),
                 result.get("account_code", acc_code),
@@ -3686,15 +3706,27 @@ async def bank_reconcile_endpoint(
 
 
 @router.get("/bank/reconciliations")
-def list_bank_reconciliations():
+def list_bank_reconciliations(authorization: Optional[str] = Header(None)):
+    from app.auth import get_optional_user
+    auth_u = get_optional_user(authorization)
     conn = get_connection()
-    rows = conn.execute("""
-        SELECT id, job_id, company_name, bank_name, account_code, period,
-               statement_filename, ledger_filename, status, created_at
-        FROM bank_reconciliations
-        ORDER BY created_at DESC
-        LIMIT 50
-    """).fetchall()
+    if auth_u and auth_u.get("role") != "ADMIN":
+        rows = conn.execute("""
+            SELECT id, job_id, user_id, company_name, bank_name, account_code, period,
+                   statement_filename, ledger_filename, status, created_at
+            FROM bank_reconciliations
+            WHERE user_id = ? OR user_id IS NULL
+            ORDER BY created_at DESC
+            LIMIT 50
+        """, (auth_u["id"],)).fetchall()
+    else:
+        rows = conn.execute("""
+            SELECT id, job_id, user_id, company_name, bank_name, account_code, period,
+                   statement_filename, ledger_filename, status, created_at
+            FROM bank_reconciliations
+            ORDER BY created_at DESC
+            LIMIT 50
+        """).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -3861,5 +3893,170 @@ async def balance_sheet_export_zip_endpoint(
                 os.remove(str(xlsx_path))
         except OSError:
             pass
+
+
+# ==============================================================================
+# MÓDULO DE AUTENTICAÇÃO E CONTROLE DE ACESSO (MULTI-USUÁRIO)
+# ==============================================================================
+
+@router.post("/auth/login")
+async def login_endpoint(payload: Dict[str, Any]):
+    """Autentica o usuário com e-mail e senha, retornando token JWT e perfil."""
+    from app.auth import verify_password, create_access_token
+    email = str(payload.get("email", "")).strip().lower()
+    password = str(payload.get("password", ""))
+
+    if not email or not password:
+        raise HTTPException(400, "E-mail e senha são obrigatórios.")
+
+    conn = get_connection()
+    user = conn.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
+    if not user:
+        raise HTTPException(401, "E-mail ou senha incorretos.")
+
+    if not user["is_active"]:
+        raise HTTPException(403, "Acesso desativado. Contate o administrador do sistema.")
+
+    if not verify_password(password, user["password_hash"]):
+        raise HTTPException(401, "E-mail ou senha incorretos.")
+
+    u_data = {
+        "id": user["id"],
+        "name": user["name"],
+        "email": user["email"],
+        "role": user["role"]
+    }
+    token = create_access_token(u_data)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": u_data
+    }
+
+
+@router.get("/auth/me")
+async def get_me_endpoint(authorization: Optional[str] = Header(None)):
+    """Retorna os dados do usuário autenticado a partir do token."""
+    from app.auth import get_current_user
+    return get_current_user(authorization)
+
+
+@router.get("/auth/users")
+async def list_users_endpoint(authorization: Optional[str] = Header(None)):
+    """Lista todos os usuários cadastrados (apenas para perfil ADMIN)."""
+    from app.auth import get_current_user
+    current = get_current_user(authorization)
+    if current.get("role") != "ADMIN":
+        raise HTTPException(403, "Acesso restrito ao Administrador.")
+
+    conn = get_connection()
+    rows = conn.execute("SELECT id, name, email, role, is_active, created_at FROM users ORDER BY name ASC").fetchall()
+    return [dict(r) for r in rows]
+
+
+@router.post("/auth/users")
+async def create_user_endpoint(payload: Dict[str, Any], authorization: Optional[str] = Header(None)):
+    """Cria um novo usuário no sistema (apenas para perfil ADMIN)."""
+    from app.auth import get_current_user, hash_password
+    current = get_current_user(authorization)
+    if current.get("role") != "ADMIN":
+        raise HTTPException(403, "Apenas o Administrador pode cadastrar novos usuários.")
+
+    name = str(payload.get("name", "")).strip()
+    email = str(payload.get("email", "")).strip().lower()
+    password = str(payload.get("password", ""))
+    role = str(payload.get("role", "ANALYST")).strip().upper()
+    if role not in ("ADMIN", "ANALYST"):
+        role = "ANALYST"
+
+    if not name or not email or not password:
+        raise HTTPException(400, "Nome, e-mail e senha inicial são obrigatórios.")
+    if len(password) < 6:
+        raise HTTPException(400, "A senha deve ter no mínimo 6 caracteres.")
+
+    conn = get_connection()
+    exists = conn.execute("SELECT id FROM users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
+    if exists:
+        raise HTTPException(400, f"O e-mail '{email}' já está em uso por outro usuário.")
+
+    uid = f"user_{uuid.uuid4().hex[:12]}"
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    pwd_hash = hash_password(password)
+
+    with conn:
+        conn.execute(
+            "INSERT INTO users (id, name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+            (uid, name, email, pwd_hash, role, now)
+        )
+
+    return {
+        "success": True,
+        "message": f"Usuário '{name}' criado com sucesso!",
+        "user": {
+            "id": uid,
+            "name": name,
+            "email": email,
+            "role": role,
+            "is_active": True,
+            "created_at": now
+        }
+    }
+
+
+@router.patch("/auth/users/{user_id}")
+async def update_user_endpoint(user_id: str, payload: Dict[str, Any], authorization: Optional[str] = Header(None)):
+    """Altera dados, status ou senha de um usuário (apenas para perfil ADMIN)."""
+    from app.auth import get_current_user, hash_password
+    current = get_current_user(authorization)
+    if current.get("role") != "ADMIN":
+        raise HTTPException(403, "Apenas o Administrador pode editar usuários.")
+
+    conn = get_connection()
+    target = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not target:
+        raise HTTPException(404, "Usuário não encontrado.")
+
+    if current["id"] == user_id and payload.get("is_active") is False:
+        raise HTTPException(400, "Você não pode desativar o seu próprio acesso de administrador.")
+
+    with conn:
+        if "name" in payload and payload["name"]:
+            conn.execute("UPDATE users SET name = ? WHERE id = ?", (str(payload["name"]).strip(), user_id))
+        if "role" in payload and str(payload["role"]).upper() in ("ADMIN", "ANALYST"):
+            conn.execute("UPDATE users SET role = ? WHERE id = ?", (str(payload["role"]).upper(), user_id))
+        if "is_active" in payload:
+            conn.execute("UPDATE users SET is_active = ? WHERE id = ?", (1 if payload["is_active"] else 0, user_id))
+        if "password" in payload and payload["password"]:
+            if len(str(payload["password"])) < 6:
+                raise HTTPException(400, "A nova senha deve ter no mínimo 6 caracteres.")
+            new_hash = hash_password(str(payload["password"]))
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user_id))
+
+    return {"success": True, "message": "Usuário atualizado com sucesso."}
+
+
+@router.post("/auth/change-password")
+async def change_password_endpoint(payload: Dict[str, Any], authorization: Optional[str] = Header(None)):
+    """Permite ao usuário autenticado alterar sua própria senha."""
+    from app.auth import get_current_user, verify_password, hash_password
+    current = get_current_user(authorization)
+    old_pwd = str(payload.get("old_password", ""))
+    new_pwd = str(payload.get("new_password", ""))
+
+    if not old_pwd or not new_pwd:
+        raise HTTPException(400, "Senha atual e nova senha são obrigatórias.")
+    if len(new_pwd) < 6:
+        raise HTTPException(400, "A nova senha deve ter no mínimo 6 caracteres.")
+
+    conn = get_connection()
+    row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (current["id"],)).fetchone()
+    if not verify_password(old_pwd, row["password_hash"]):
+        raise HTTPException(400, "A senha atual informada está incorreta.")
+
+    with conn:
+        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new_pwd), current["id"]))
+
+    return {"success": True, "message": "Sua senha foi alterada com sucesso!"}
+
 
 

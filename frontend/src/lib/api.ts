@@ -134,7 +134,7 @@ export const api = {
   },
 
   async getJobs() {
-    const res = await fetch(`${API_BASE}/jobs`);
+    const res = await authFetch(`${API_BASE}/jobs`);
     return res.json();
   },
 
@@ -367,7 +367,7 @@ export const api = {
       validation.mapping_fingerprint
     );
 
-    const res = await fetch(
+    const res = await authFetch(
       `${API_BASE}/upload`,
       {
         method: "POST",
@@ -408,7 +408,7 @@ export const api = {
     let res: Response;
 
     try {
-      res = await fetch(`${API_BASE}/upload`, {
+      res = await authFetch(`${API_BASE}/upload`, {
         method: "POST",
         body: formData,
         cache: "no-store",
@@ -1024,7 +1024,7 @@ export async function runBankReconciliation(params: {
     form.append("company_name", params.companyName);
   }
 
-  const res = await fetch(`${API_BASE}/bank/reconcile`, {
+  const res = await authFetch(`${API_BASE}/bank/reconcile`, {
     method: "POST",
     body: form,
   });
@@ -1041,7 +1041,7 @@ export async function runBankReconciliation(params: {
 }
 
 export async function listBankReconciliations(): Promise<any[]> {
-  const res = await fetch(`${API_BASE}/bank/reconciliations`);
+  const res = await authFetch(`${API_BASE}/bank/reconciliations`);
   if (!res.ok) throw new Error("Erro ao listar conciliações bancárias.");
   return res.json();
 }
@@ -1185,6 +1185,155 @@ export async function exportBalanceSheetZip(projectData: any): Promise<Blob> {
   }
   return res.blob();
 }
+
+// ==============================================================================
+// AUTENTICAÇÃO E GESTÃO DE USUÁRIOS (MULTI-USUÁRIO)
+// ==============================================================================
+
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  role: "ADMIN" | "ANALYST";
+}
+
+export interface UserManagementItem {
+  id: string;
+  name: string;
+  email: string;
+  role: "ADMIN" | "ANALYST";
+  is_active: boolean;
+  created_at: string;
+}
+
+export function getStoredAuthToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem("concilia_ai_token");
+}
+
+export function getStoredAuthUser(): AuthUser | null {
+  if (typeof window === "undefined") return null;
+  const raw = localStorage.getItem("concilia_ai_user");
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredAuth(token: string, user: AuthUser) {
+  if (typeof window === "undefined") return;
+  localStorage.setItem("concilia_ai_token", token);
+  localStorage.setItem("concilia_ai_user", JSON.stringify(user));
+}
+
+export function clearStoredAuth() {
+  if (typeof window === "undefined") return;
+  localStorage.removeItem("concilia_ai_token");
+  localStorage.removeItem("concilia_ai_user");
+}
+
+export function getAuthHeaders(): Record<string, string> {
+  const token = getStoredAuthToken();
+  return token ? { "Authorization": `Bearer ${token}` } : {};
+}
+
+export async function authFetch(url: string, init?: RequestInit): Promise<Response> {
+  const token = getStoredAuthToken();
+  const headers = new Headers(init?.headers || {});
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  return fetch(url, { ...init, headers });
+}
+
+export async function loginUser(email: string, password: string): Promise<{ access_token: string; user: AuthUser }> {
+  const res = await fetch(`${API_BASE}/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || "Falha no login. Verifique e-mail e senha.");
+  }
+
+  const data = await res.json();
+  setStoredAuth(data.access_token, data.user);
+  return data;
+}
+
+export async function getMe(): Promise<AuthUser> {
+  const res = await authFetch(`${API_BASE}/auth/me`);
+  if (!res.ok) {
+    clearStoredAuth();
+    throw new Error("Sessão expirada.");
+  }
+  return res.json();
+}
+
+export async function listAllUsers(): Promise<UserManagementItem[]> {
+  const res = await authFetch(`${API_BASE}/auth/users`);
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err || "Erro ao listar usuários.");
+  }
+  return res.json();
+}
+
+export async function createNewUser(payload: {
+  name: string;
+  email: string;
+  password: string;
+  role: "ADMIN" | "ANALYST";
+}): Promise<{ success: boolean; message: string; user: UserManagementItem }> {
+  const res = await authFetch(`${API_BASE}/auth/users`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || "Erro ao cadastrar novo usuário.");
+  }
+  return res.json();
+}
+
+export async function updateUser(
+  userId: string,
+  payload: Partial<{ name: string; role: string; is_active: boolean; password: string }>
+): Promise<{ success: boolean; message: string }> {
+  const res = await authFetch(`${API_BASE}/auth/users/${userId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || "Erro ao atualizar usuário.");
+  }
+  return res.json();
+}
+
 
 
 
