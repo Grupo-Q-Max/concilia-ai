@@ -8,6 +8,32 @@ import json
 from pathlib import Path
 from typing import Dict, Any
 
+def _load_env_file():
+    candidates = [
+        Path.cwd() / ".env",
+        Path(__file__).resolve().parent.parent / ".env",
+        Path(__file__).resolve().parent.parent.parent / ".env",
+    ]
+    for env_path in candidates:
+        if env_path.exists() and env_path.is_file():
+            try:
+                with open(env_path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line and not line.startswith("#") and "=" in line:
+                            k, v = line.split("=", 1)
+                            k = k.strip()
+                            v = v.strip().strip("'\"")
+                            if k and k not in os.environ:
+                                os.environ[k] = v
+            except Exception:
+                pass
+            break
+
+_load_env_file()
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
 # Determine base directory:
 # If running in Azure App Service, use persistent storage in /home/data to preserve history across deployments
 if os.getenv("WEBSITE_SITE_NAME") or (Path("/home").exists() and os.path.isdir("/home") and not getattr(sys, 'frozen', False) and os.name != "nt"):
