@@ -233,6 +233,25 @@ def run_bank_reconciliation(
                 })
                 attention_points.append(f"Em {b['date']}: {note}")
 
+    # PASS 3: Internal Bank Sweeps (APLICACAO_AUTOMATICA_INTERNA)
+    for b in b_items:
+        if not b["matched"]:
+            bh = b["history"].upper()
+            if any(k in bh for k in ["RES/APL", "APLIC AUT MAIS", "RESG AUT", "APLICACAO AUTOMATICA", "RESGATE AUTOMATICO", "APLIC AUT"]) and not any(k in bh for k in ["REND", "JUROS"]):
+                b["matched"] = True
+                movements_table.append({
+                    "date": b["date"],
+                    "movement": b["history"],
+                    "bank_history": b["history"],
+                    "ledger_history": "APLICAÇÃO/RESGATE AUTOMÁTICO (INTERNO DO BANCO)",
+                    "amount": str(b["abs_amount"]),
+                    "signed_amount": str(b["amount"]),
+                    "type": b["type"],
+                    "result": "OK (Interno)",
+                    "notes": "Movimentação interna entre conta corrente e aplicação automática com resgate automático.",
+                    "matched_type": "APLICACAO_INTERNA"
+                })
+
     # Check for general attention points
     for b in b_items:
         if not b["matched"]:
@@ -259,9 +278,84 @@ def run_bank_reconciliation(
     # Sort movements by date
     movements_table.sort(key=lambda m: (m.get("date") or ""))
 
+    # BUILD DAILY MOVEMENTS & BALANCE EVOLUTION
+    daily_map: Dict[str, Dict[str, Decimal]] = {}
+    for l in l_items:
+        dt = l.get("date", "")
+        if dt:
+            d_clean = dt.split(" ")[0].strip()
+            if "-" in d_clean and len(d_clean) == 10:
+                parts = d_clean.split("-")
+                d_clean = f"{parts[2]}/{parts[1]}/{parts[0]}"
+            if d_clean not in daily_map:
+                daily_map[d_clean] = {"bank_mov": Decimal("0.00"), "ledger_mov": Decimal("0.00")}
+            daily_map[d_clean]["ledger_mov"] += l.get("amount", Decimal("0.00"))
+
+    for b in b_items:
+        bh = b["history"].upper()
+        is_sweep = any(k in bh for k in ["RES/APL", "APLIC AUT MAIS", "RESG AUT", "APLICACAO AUTOMATICA", "RESGATE AUTOMATICO", "APLIC AUT"]) and not any(k in bh for k in ["REND", "JUROS"])
+        dt = b.get("date", "")
+        if dt:
+            d_clean = dt.split(" ")[0].strip()
+            if "-" in d_clean and len(d_clean) == 10:
+                parts = d_clean.split("-")
+                d_clean = f"{parts[2]}/{parts[1]}/{parts[0]}"
+            if d_clean not in daily_map:
+                daily_map[d_clean] = {"bank_mov": Decimal("0.00"), "ledger_mov": Decimal("0.00")}
+            if not is_sweep:
+                daily_map[d_clean]["bank_mov"] += b["amount"]
+
+    def sort_key_date(d_str: str):
+        parts = d_str.split("/")
+        if len(parts) == 3:
+            return (int(parts[2]), int(parts[1]), int(parts[0]))
+        elif len(parts) == 2:
+            return (2026, int(parts[1]), int(parts[0]))
+        return (9999, 0, 0)
+
+    sorted_dates = sorted(daily_map.keys(), key=sort_key_date)
+
+    daily_movements = []
+    initial_dt_label = "Saldo anterior"
+    if sorted_dates:
+        p_d = sorted_dates[0].split("/")
+        if len(p_d) >= 2:
+            initial_dt_label = f"Anterior ({p_d[0]}/{p_d[1]})"
+
+    daily_movements.append({
+        "date": initial_dt_label,
+        "net_movement": "–",
+        "bank_balance": str(bank_initial),
+        "ledger_balance": str(led_initial),
+        "difference": str(abs(bank_initial - led_initial)),
+        "status": "OK" if bank_initial == led_initial else "DIVERGENTE"
+    })
+
+    curr_bank_bal = bank_initial
+    curr_led_bal = led_initial
+
+    for dt in sorted_dates:
+        b_mov = daily_map[dt]["bank_mov"]
+        l_mov = daily_map[dt]["ledger_mov"]
+        curr_bank_bal += b_mov
+        curr_led_bal += l_mov
+        diff = abs(curr_bank_bal - curr_led_bal)
+
+        net_val = b_mov if b_mov != Decimal("0.00") else l_mov
+        net_str = f"{net_val:+,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") if net_val != Decimal("0.00") else "0,00"
+
+        daily_movements.append({
+            "date": dt,
+            "net_movement": net_str,
+            "bank_balance": str(curr_bank_bal),
+            "ledger_balance": str(curr_led_bal),
+            "difference": str(diff),
+            "status": "OK" if diff == Decimal("0.00") else "DIVERGENTE"
+        })
+
     # Summary Position
     total_bank_movements = len(b_items)
-    conciliated_movements = len([m for m in movements_table if m["result"] in ("OK", "OK*")])
+    conciliated_movements = len([m for m in movements_table if m["result"] in ("OK", "OK*", "OK (Interno)")])
     pending_movements = len([m for m in movements_table if m["result"] == "PENDENTE"])
 
     diff_global = abs(bank_final - led_final)
@@ -305,6 +399,7 @@ def run_bank_reconciliation(
             "pending_items": pending_movements,
             "rate_pct": round((conciliated_movements / total_bank_movements * 100), 1) if total_bank_movements > 0 else 100.0
         },
+        "daily_movements": daily_movements,
         "movements": movements_table,
         "attention_points": attention_points,
         "final_position": {
@@ -430,9 +525,66 @@ def export_bank_reconciliation_to_excel(
     ws1.column_dimensions["D"].width = 18
     ws1.column_dimensions["E"].width = 18
 
-    # Sheet 2: Movimentações
-    ws2 = wb.create_sheet(title="2. Movimentações")
-    ws2.cell(row=1, column=1, value="2. CONFERÊNCIA DAS MOVIMENTAÇÕES BANCÁRIAS").font = font_sec
+    # Sheet 2: Movimentação por Dia & Saldos
+    ws_daily = wb.create_sheet(title="2. Movimentação por Dia")
+    ws_daily.cell(row=1, column=1, value="2. CONFERÊNCIA DIÁRIA & EVOLUÇÃO DE SALDOS").font = font_sec
+    ws_daily.cell(row=2, column=1, value="Totais de movimentação por dia e conferência do saldo acumulado (Extrato x Razão):").font = font_subtitle
+
+    d_hdrs = ["Dia", "Movimento Líquido", "Saldo (Extrato)", "Saldo (Razão)", "Diferença", "Resultado"]
+    for c_i, h in enumerate(d_hdrs, start=1):
+        c = ws_daily.cell(row=4, column=c_i, value=h)
+        c.font = font_hdr
+        c.fill = fill_hdr
+        c.alignment = Alignment(horizontal="center" if c_i in (1, 6) else ("right" if c_i in (2, 3, 4, 5) else "left"), vertical="center")
+
+    curr_d_r = 5
+    for row_d in reconciliation_data.get("daily_movements", []):
+        dt = row_d.get("date", "")
+        net_mov = row_d.get("net_movement", "0,00")
+        b_bal = float(row_d.get("bank_balance", 0))
+        l_bal = float(row_d.get("ledger_balance", 0))
+        diff_val = float(row_d.get("difference", 0))
+        st = row_d.get("status", "OK")
+
+        c1 = ws_daily.cell(row=curr_d_r, column=1, value=dt)
+        c2 = ws_daily.cell(row=curr_d_r, column=2, value=net_mov)
+        c3 = ws_daily.cell(row=curr_d_r, column=3, value=b_bal)
+        c4 = ws_daily.cell(row=curr_d_r, column=4, value=l_bal)
+        c5 = ws_daily.cell(row=curr_d_r, column=5, value=diff_val)
+        c6 = ws_daily.cell(row=curr_d_r, column=6, value=st)
+
+        c1.alignment = Alignment(horizontal="center")
+        c2.alignment = Alignment(horizontal="right")
+        c3.alignment = Alignment(horizontal="right")
+        c4.alignment = Alignment(horizontal="right")
+        c5.alignment = Alignment(horizontal="right")
+        c6.alignment = Alignment(horizontal="center")
+
+        c3.number_format = 'R$ #,##0.00;[Red]R$ -#,##0.00'
+        c4.number_format = 'R$ #,##0.00;[Red]R$ -#,##0.00'
+        c5.number_format = 'R$ #,##0.00;[Red]R$ -#,##0.00'
+
+        for c in (c1, c2, c3, c4, c5, c6):
+            c.border = border_thin
+            c.font = font_cell
+            if curr_d_r % 2 == 0:
+                c.fill = fill_zebra
+
+        c1.font = font_bold
+        c6.font = font_ok if st == "OK" else font_err
+
+        curr_d_r += 1
+
+    ws_daily.column_dimensions["A"].width = 22
+    ws_daily.column_dimensions["B"].width = 24
+    ws_daily.column_dimensions["C"].width = 24
+    ws_daily.column_dimensions["D"].width = 24
+    ws_daily.column_dimensions["E"].width = 20
+    ws_daily.column_dimensions["F"].width = 16
+
+    # Sheet 3: Movimentações
+    ws2 = wb.create_sheet(title="3. Lançamentos Detalhados")
+    ws2.cell(row=1, column=1, value="3. CONFERÊNCIA DAS MOVIMENTAÇÕES BANCÁRIAS").font = font_sec
 
     m_hdrs = ["Data", "Movimentação", "Extrato Bancário", "Razão Contábil", "Valor (R$)", "Resultado", "Notas / Auditoria"]
     for c_i, h in enumerate(m_hdrs, start=1):

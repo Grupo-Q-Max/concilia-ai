@@ -73,6 +73,13 @@ def clean_counterparty_name(history: str) -> str:
 def categorize_bank_transaction(history: str, amount: Decimal) -> str:
     """Categorizes the bank transaction for auditing and reporting."""
     h = history.upper()
+    if any(k in h for k in [
+        "RES/APL", "APLIC AUT", "RESG AUT", 
+        "APLICACAO AUTOMATICA", "APLICAÇÃO AUTOMÁTICA", 
+        "RESGATE AUTOMATICO", "RESGATE AUTOMÁTICO", 
+        "APLIC AUT MAIS", "RES/APL APLIC"
+    ]) and not any(k in h for k in ["REND", "JUROS", "IRRF", "IOF"]):
+        return "APLICACAO_AUTOMATICA_INTERNA"
     if any(k in h for k in ["TARIFA", "TAR ", "PACOTE", "MENSALIDADE CONTA", "MANUT CONTA", "IOF"]):
         return "TARIFA_BANCARIA"
     if any(k in h for k in ["DARF", "GPS", "FGTS", "SIMPLES NACIONAL", "DAS ", "TRIBUT", "INSS", "ICMS", "ISS ", "IPTU", "IPVA", "TAXA"]):
@@ -193,20 +200,31 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
         upper = line.upper()
 
         # Check for Initial Balance line
-        if ("SALDO ANTERIOR" in upper or "SALDO INICIAL" in upper or "SALDO EM" in upper and not has_initial):
-            nums = CURRENCY_PATTERN.findall(line)
-            if nums:
-                val = parse_bank_number(nums[-1][0] + ("-" if "-" in line or "D" in line else ""))
-                initial_balance = val
-                running_balance = val
-                has_initial = True
-                continue
+        if ("SALDO ANTERIOR" in upper or "SALDO INICIAL" in upper or ("SALDO EM" in upper and not has_initial)):
+            if not any(k in upper for k in ["LIMITE", "CHEQUE ESPECIAL", "LIS", "TOTAL COM"]):
+                nums = CURRENCY_PATTERN.findall(line)
+                if nums:
+                    raw_num, indicator = nums[-1][0], nums[-1][1]
+                    is_neg = False
+                    if raw_num.startswith("-") or raw_num.endswith("-") or indicator == "-" or "NEGATIVO" in upper:
+                        is_neg = True
+                    val = parse_bank_number(raw_num)
+                    val = -abs(val) if is_neg else abs(val)
+                    initial_balance = val
+                    running_balance = val
+                    has_initial = True
+                    continue
 
-        # Check for Final Balance line
-        if "SALDO FINAL" in upper or "SALDO ATUAL" in upper or "SALDO DISPONIVEL" in upper:
+        # Check for Final Balance line (must ignore lines with credit limits / LIS)
+        if ("SALDO FINAL" in upper or "SALDO ATUAL" in upper or "SALDO DISPONIVEL" in upper or "SALDO TOTAL" in upper or "SALDO EM" in upper) and not any(k in upper for k in ["COM LIMITE", "LIMITE", "CHEQUE ESPECIAL", "LIS", "TOTAL COM"]):
             nums = CURRENCY_PATTERN.findall(line)
             if nums:
-                val = parse_bank_number(nums[-1][0] + ("-" if "-" in line or "D" in line else ""))
+                raw_num, indicator = nums[-1][0], nums[-1][1]
+                is_neg = False
+                if raw_num.startswith("-") or raw_num.endswith("-") or indicator == "-" or "NEGATIVO" in upper:
+                    is_neg = True
+                val = parse_bank_number(raw_num)
+                val = -abs(val) if is_neg else abs(val)
                 final_balance = val
                 has_final = True
 
@@ -242,9 +260,9 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
             # Determine sign: check if '-' or 'D' follows or is adjacent
             is_outflow = False
             after_amt = line[amt_match.end():bal_match.start()].strip()
-            if "-" in raw_amt_str or "D" in after_amt or "DEB" in after_amt or "-" in after_amt:
+            if "-" in raw_amt_str or "-" in after_amt or re.search(r"\b(D|DEB|DEBITO)\b", after_amt, re.I):
                 is_outflow = True
-            elif "C" in after_amt:
+            elif "C" in after_amt or "+" in after_amt or re.search(r"\b(C|CRED|CREDITO)\b", after_amt, re.I):
                 is_outflow = False
             else:
                 # Context heuristic based on keywords
@@ -263,8 +281,10 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
             raw_amt_str = line[amt_match.start():amt_match.end()]
             is_outflow = False
             after_amt = line[amt_match.end():].strip()
-            if "-" in raw_amt_str or "D" in after_amt or "DEB" in after_amt or "-" in after_amt:
+            if "-" in raw_amt_str or "-" in after_amt or re.search(r"\b(D|DEB|DEBITO)\b", after_amt, re.I):
                 is_outflow = True
+            elif "C" in after_amt or "+" in after_amt or re.search(r"\b(C|CRED|CREDITO)\b", after_amt, re.I):
+                is_outflow = False
             else:
                 hist_cand = line[m_date.end():amt_match.start()].upper()
                 if any(w in hist_cand for w in ["PAG", "TAR", "DEB", "DARF", "SAQUE", "BOLETO", "COMPRA"]):
@@ -300,7 +320,7 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
             "category": cat
         })
 
-    if not has_final and transactions:
+    if transactions and (not has_final or final_balance == Decimal("0.00")):
         final_balance = transactions[-1]["balance"]
 
     return {

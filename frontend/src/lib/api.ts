@@ -938,9 +938,18 @@ export interface BankMovementRow {
   amount: string;
   signed_amount: string;
   type: "ENTRADA" | "SAIDA";
-  result: "OK" | "OK*" | "PENDENTE";
+  result: "OK" | "OK*" | "OK (Interno)" | "PENDENTE";
   notes?: string;
   matched_type?: string;
+}
+
+export interface BankDailyMovementRow {
+  date: string;
+  net_movement: string;
+  bank_balance: string;
+  ledger_balance: string;
+  difference: string;
+  status: "OK" | "DIVERGENTE";
 }
 
 export interface BankReconciliationReport {
@@ -961,6 +970,7 @@ export interface BankReconciliationReport {
     pending_items: number;
     rate_pct: number;
   };
+  daily_movements?: BankDailyMovementRow[];
   movements: BankMovementRow[];
   attention_points: string[];
   final_position: {

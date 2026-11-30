@@ -8,6 +8,7 @@ import {
   UploadCloud,
   CheckCircle2,
   AlertTriangle,
+  AlertCircle,
   Download,
   RefreshCw,
   Loader2,
@@ -410,10 +411,18 @@ export default function BankReconciliationView({
                           <td className="p-3 font-medium text-slate-800">Saldo inicial</td>
                           <td className="p-3 text-right font-bold text-slate-700">{fmtMoney(report.saldos.initial.bank)}</td>
                           <td className="p-3 text-right font-bold text-slate-700">{fmtMoney(report.saldos.initial.ledger)}</td>
-                          <td className="p-3 text-right font-bold text-emerald-600">{fmtMoney(report.saldos.initial.difference)}</td>
+                          <td className={`p-3 text-right font-bold ${
+                            Number(report.saldos.initial.difference) === 0 ? "text-emerald-600" : "text-rose-600"
+                          }`}>
+                            {fmtMoney(report.saldos.initial.difference)}
+                          </td>
                           <td className="p-3 text-center">
-                            <span className="rounded-md bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700">
-                              OK
+                            <span className={`rounded-md px-2.5 py-0.5 text-[11px] font-bold ${
+                              report.saldos.initial.status === "OK"
+                                ? "bg-emerald-50 border border-emerald-200 text-emerald-700"
+                                : "bg-rose-50 border border-rose-200 text-rose-700"
+                            }`}>
+                              {report.saldos.initial.status}
                             </span>
                           </td>
                         </tr>
@@ -421,10 +430,18 @@ export default function BankReconciliationView({
                           <td className="p-3 font-medium text-slate-800">Saldo final</td>
                           <td className="p-3 text-right font-bold text-slate-700">{fmtMoney(report.saldos.final.bank)}</td>
                           <td className="p-3 text-right font-bold text-slate-700">{fmtMoney(report.saldos.final.ledger)}</td>
-                          <td className="p-3 text-right font-bold text-emerald-600">{fmtMoney(report.saldos.final.difference)}</td>
+                          <td className={`p-3 text-right font-bold ${
+                            Number(report.saldos.final.difference) === 0 ? "text-emerald-600" : "text-rose-600"
+                          }`}>
+                            {fmtMoney(report.saldos.final.difference)}
+                          </td>
                           <td className="p-3 text-center">
-                            <span className="rounded-md bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700">
-                              OK
+                            <span className={`rounded-md px-2.5 py-0.5 text-[11px] font-bold ${
+                              report.saldos.final.status === "OK"
+                                ? "bg-emerald-50 border border-emerald-200 text-emerald-700"
+                                : "bg-rose-50 border border-rose-200 text-rose-700"
+                            }`}>
+                              {report.saldos.final.status}
                             </span>
                           </td>
                         </tr>
@@ -432,9 +449,17 @@ export default function BankReconciliationView({
                           <td className="p-3 text-slate-900">Diferença Total</td>
                           <td className="p-3 text-right text-slate-700">{fmtMoney(report.saldos.final.bank)}</td>
                           <td className="p-3 text-right text-slate-700">{fmtMoney(report.saldos.final.ledger)}</td>
-                          <td className="p-3 text-right text-emerald-600">{fmtMoney(report.saldos.difference_total)}</td>
+                          <td className={`p-3 text-right ${
+                            report.saldos.status === "OK" ? "text-emerald-600" : "text-rose-600"
+                          }`}>
+                            {fmtMoney(report.saldos.difference_total)}
+                          </td>
                           <td className="p-3 text-center">
-                            <span className="rounded-md bg-emerald-100 px-3 py-1 text-[11px] font-bold text-emerald-800">
+                            <span className={`rounded-md px-3 py-1 text-[11px] font-bold ${
+                              report.saldos.status === "OK"
+                                ? "bg-emerald-100 text-emerald-800"
+                                : "bg-rose-100 text-rose-800"
+                            }`}>
                               {report.saldos.status === "OK" ? "CONCILIADO" : "DIVERGENTE"}
                             </span>
                           </td>
@@ -442,16 +467,81 @@ export default function BankReconciliationView({
                       </tbody>
                     </table>
                   </div>
-                  <p className="mt-2 text-xs text-emerald-700 font-semibold flex items-center gap-1.5">
-                    <CheckCircle2 className="h-3.5 w-3.5" /> Os saldos inicial e final estão conciliados.
-                  </p>
+                  {report.saldos.status === "OK" ? (
+                    <p className="mt-2 text-xs text-emerald-700 font-semibold flex items-center gap-1.5">
+                      <CheckCircle2 className="h-3.5 w-3.5" /> Os saldos inicial e final estão conciliados.
+                    </p>
+                  ) : (
+                    <p className="mt-2 text-xs text-rose-700 font-semibold flex items-center gap-1.5">
+                      <AlertCircle className="h-3.5 w-3.5" /> Atenção: identificada divergência nos saldos entre o extrato e o razão contábil.
+                    </p>
+                  )}
                 </div>
 
-                {/* 2. Conferência das movimentações */}
+                {/* 2. Totais de movimentação por dia (Evolução de Saldos) */}
+                {report.daily_movements && report.daily_movements.length > 0 && (
+                  <div className="pt-8">
+                    <h4 className="text-sm font-bold text-slate-800 mb-2 flex items-center gap-2">
+                      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-blue-100 text-[11px] font-bold text-blue-700">2</span>
+                      Totais de movimentação por dia (Evolução dos Saldos)
+                    </h4>
+                    <p className="text-xs text-slate-500 mb-3">
+                      Conferência do movimento líquido e saldo acumulado a cada data entre o extrato e o razão:
+                    </p>
+                    <div className="overflow-x-auto rounded-xl border border-slate-200">
+                      <table className="w-full text-xs text-left border-collapse">
+                        <thead>
+                          <tr className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200">
+                            <th className="p-2.5 w-36">Dia</th>
+                            <th className="p-2.5 text-right w-36">Movimento Líquido</th>
+                            <th className="p-2.5 text-right w-36">Saldo (Extrato)</th>
+                            <th className="p-2.5 text-right w-36">Saldo (Razão)</th>
+                            <th className="p-2.5 text-right w-32">Diferença</th>
+                            <th className="p-2.5 text-center w-24">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 font-mono">
+                          {report.daily_movements.map((dm, idx) => (
+                            <tr key={idx} className={idx === 0 ? "bg-slate-50/70 font-semibold" : "hover:bg-slate-50"}>
+                              <td className="p-2.5 font-bold text-slate-800 font-sans">{dm.date}</td>
+                              <td className="p-2.5 text-right text-slate-700">
+                                {dm.net_movement === "–" ? (
+                                  <span className="text-slate-400">–</span>
+                                ) : (
+                                  <span>{dm.net_movement}</span>
+                                )}
+                              </td>
+                              <td className="p-2.5 text-right font-bold text-slate-900">{fmtMoney(dm.bank_balance)}</td>
+                              <td className="p-2.5 text-right font-bold text-slate-900">{fmtMoney(dm.ledger_balance)}</td>
+                              <td className={`p-2.5 text-right font-bold ${
+                                Number(dm.difference) === 0 ? "text-emerald-600" : "text-rose-600"
+                              }`}>
+                                {fmtMoney(dm.difference)}
+                              </td>
+                              <td className="p-2.5 text-center font-sans">
+                                {dm.status === "OK" ? (
+                                  <span className="inline-flex rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+                                    OK
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex rounded-md bg-rose-50 border border-rose-200 px-2 py-0.5 text-[10px] font-bold text-rose-700">
+                                    DIVERGENTE
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {/* 3. Conferência das movimentações */}
                 <div className="pt-8">
                   <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
                     <h4 className="text-sm font-bold text-slate-800 flex items-center gap-2">
-                      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-blue-100 text-[11px] font-bold text-blue-700">2</span>
+                      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-blue-100 text-[11px] font-bold text-blue-700">3</span>
                       Conferência das movimentações ({report.movements_summary.conciliated_items} de {report.movements_summary.total_items} conciliadas)
                     </h4>
 
@@ -523,6 +613,10 @@ export default function BankReconciliationView({
                                   <span className="inline-flex rounded-md bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-bold text-amber-800" title={m.notes}>
                                     OK*
                                   </span>
+                                ) : m.result === "OK (Interno)" ? (
+                                  <span className="inline-flex rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-bold text-blue-700" title={m.notes}>
+                                    OK (Interno)
+                                  </span>
                                 ) : (
                                   <span className="inline-flex rounded-md bg-rose-50 border border-rose-200 px-2 py-0.5 text-[11px] font-bold text-rose-700">
                                     PENDENTE
@@ -544,10 +638,10 @@ export default function BankReconciliationView({
                   </div>
                 </div>
 
-                {/* 3. Pontos de atenção contábil */}
+                {/* 4. Pontos de atenção contábil */}
                 <div className="pt-8">
                   <h4 className="text-sm font-bold text-slate-800 mb-2 flex items-center gap-2">
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-blue-100 text-[11px] font-bold text-blue-700">3</span>
+                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-blue-100 text-[11px] font-bold text-blue-700">4</span>
                     Pontos de atenção contábil
                   </h4>
                   <p className="text-xs text-slate-500 mb-3">
@@ -570,10 +664,10 @@ export default function BankReconciliationView({
                   </div>
                 </div>
 
-                {/* 4. Posição final */}
+                {/* 5. Posição final */}
                 <div className="pt-8">
                   <h4 className="text-sm font-bold text-slate-800 mb-3 flex items-center gap-2">
-                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-blue-100 text-[11px] font-bold text-blue-700">4</span>
+                    <span className="flex h-5 w-5 items-center justify-center rounded-full bg-blue-100 text-[11px] font-bold text-blue-700">5</span>
                     Posição final
                   </h4>
 
@@ -591,10 +685,18 @@ export default function BankReconciliationView({
                       <span className="text-[11px] text-slate-500 font-medium">Saldo do razão</span>
                       <p className="text-base font-bold text-slate-900 mt-1">{fmtMoney(report.final_position.ledger_final)}</p>
                     </div>
-                    <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
-                      <span className="text-[11px] text-emerald-700 font-medium">Diferença</span>
-                      <p className="text-base font-bold text-emerald-800 mt-1">{fmtMoney(report.final_position.difference)}</p>
-                      <span className="inline-block mt-1 text-[10px] font-bold text-emerald-700 uppercase">
+                    <div className={`rounded-xl border p-4 ${
+                      Number(report.final_position.difference) === 0 ? "border-emerald-200 bg-emerald-50" : "border-rose-200 bg-rose-50"
+                    }`}>
+                      <span className={`text-[11px] font-medium ${
+                        Number(report.final_position.difference) === 0 ? "text-emerald-700" : "text-rose-700"
+                      }`}>Diferença</span>
+                      <p className={`text-base font-bold mt-1 ${
+                        Number(report.final_position.difference) === 0 ? "text-emerald-800" : "text-rose-800"
+                      }`}>{fmtMoney(report.final_position.difference)}</p>
+                      <span className={`inline-block mt-1 text-[10px] font-bold uppercase ${
+                        Number(report.final_position.difference) === 0 ? "text-emerald-700" : "text-rose-700"
+                      }`}>
                         {report.final_position.status}
                       </span>
                     </div>
