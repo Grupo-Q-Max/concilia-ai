@@ -1048,4 +1048,133 @@ export async function downloadBankReconciliationExcel(id: string): Promise<Blob>
   return res.blob();
 }
 
+// =============================================================================
+// MAPA DE CONCILIAÇÃO CONTÁBIL (BALANCETE Q-MAX)
+// =============================================================================
+
+export interface BalanceSheetAccount {
+  code: string;
+  classification: string;
+  description: string;
+  initial_balance: number;
+  debit: number;
+  credit: number;
+  final_balance: number;
+  indicator: "D" | "C";
+  is_analytical: boolean;
+  group: number;
+}
+
+export interface BalanceSheetMetadata {
+  company_name: string;
+  cnpj: string;
+  period: string;
+  reconciliation_date?: string;
+  preparer?: string;
+  reviewer?: string;
+  review_date?: string;
+}
+
+export interface FichaDocument {
+  id: string;
+  name: string;
+  size: number;
+  type: string;
+  uploaded_at: string;
+  base64?: string;
+}
+
+export interface FichaItem {
+  id: string;
+  date: string;
+  description: string;
+  debit: number;
+  credit: number;
+}
+
+export interface BalanceSheetFicha {
+  code: string;
+  classification: string;
+  description: string;
+  balance_sheet_balance: number; // Saldo do balancete (positivo = D, negativo = C)
+  indicator: "D" | "C";
+  dispensed?: boolean;
+  dispense_reason?: string;
+  items: FichaItem[];
+  documents: FichaDocument[];
+}
+
+export async function uploadBalanceSheet(file: File): Promise<{
+  metadata: BalanceSheetMetadata;
+  accounts: BalanceSheetAccount[];
+  analytical_accounts: BalanceSheetAccount[];
+  summary: {
+    total_accounts: number;
+    analytical_count: number;
+    asset_analytical_count: number;
+    liability_analytical_count: number;
+    total_asset_final: number;
+    total_liability_final: number;
+    is_balanced: boolean;
+  };
+}> {
+  const form = new FormData();
+  form.append("file", file);
+
+  const res = await fetch(`${API_BASE}/balance-sheet/upload`, {
+    method: "POST",
+    body: form,
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao processar balancete (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function exportBalanceSheetExcel(projectData: any): Promise<Blob> {
+  const res = await fetch(`${API_BASE}/balance-sheet/export-excel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(projectData),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao exportar planilha Excel (HTTP ${res.status}).`);
+  }
+  return res.blob();
+}
+
+export async function exportBalanceSheetZip(projectData: any): Promise<Blob> {
+  const res = await fetch(`${API_BASE}/balance-sheet/export-zip`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(projectData),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao exportar pacote ZIP (HTTP ${res.status}).`);
+  }
+  return res.blob();
+}
+
+
 

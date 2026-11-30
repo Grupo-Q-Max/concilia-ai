@@ -11,7 +11,8 @@ import {
   History,
   FileCheck,
   Scale,
-  Landmark
+  Landmark,
+  FileSpreadsheet
 } from "lucide-react";
 
 export type NavTab = 
@@ -23,6 +24,7 @@ export type NavTab =
   | "manual" 
   | "suppliers" 
   | "bank"
+  | "balancete"
   | "history";
 
 interface SidebarProps {
@@ -120,6 +122,31 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, count
               </button>
             );
           })}
+        </div>
+
+        {/* SEPARADOR: MÓDULO MAPA DE CONCILIAÇÃO & BALANCETE */}
+        <div className="pt-3 mt-3 border-t border-slate-200">
+          <p className="px-3 text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">
+            Fechamento Contábil
+          </p>
+          <button
+            title="Mapa de Conciliação Contábil (Balancete Q-MAX)"
+            aria-current={currentTab === "balancete" ? "page" : undefined}
+            onClick={() => onSelectTab("balancete")}
+            className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+              currentTab === "balancete"
+                ? "bg-navy-900 text-white shadow-sm"
+                : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+            }`}
+          >
+            <div className="flex items-center space-x-3">
+              <FileSpreadsheet className={`w-4 h-4 ${currentTab === "balancete" ? "text-blue-400" : "text-slate-500"}`} />
+              <span className="nav-label">Mapa de Conciliação</span>
+            </div>
+            <span className="text-[10px] px-1.5 py-0.5 rounded font-bold bg-blue-100 text-blue-800">
+              Novo
+            </span>
+          </button>
         </div>
       </div>
 

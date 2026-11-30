@@ -3728,3 +3728,138 @@ def export_bank_reconciliation_excel_endpoint(reconcile_id: str):
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
 
+
+# ==============================================================================
+# MÓDULO MAPA DE CONCILIAÇÃO CONTÁBIL (BALANCETE Q-MAX)
+# ==============================================================================
+
+@router.post("/balance-sheet/upload")
+async def balance_sheet_upload_endpoint(
+    file: UploadFile = File(...)
+):
+    """
+    Realiza o upload e parsing automático do balancete contábil Q-MAX:
+    - Extrai metadados (Empresa em B1, CNPJ em B2, Período em B3)
+    - Lê tabela de contas a partir da linha 8
+    - Identifica contas analíticas de Ativo (1) e Passivo/PL (2)
+    - Retorna a lista de contas para geração automática das fichas de conciliação
+    """
+    from app.engine.balance_sheet_parser import parse_qmax_balance_sheet
+    import tempfile
+
+    suffix = Path(file.filename or "balancete.xlsx").suffix.lower()
+    if suffix not in (".xlsx", ".xls", ".csv"):
+        raise HTTPException(400, "Formato do balancete não suportado. Envie um arquivo Excel (.xlsx, .xls) ou CSV.")
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_f:
+        content = await file.read()
+        tmp_f.write(content)
+        tmp_path = tmp_f.name
+
+    try:
+        parsed = parse_qmax_balance_sheet(tmp_path)
+        return parsed
+    except Exception as exc:
+        raise HTTPException(400, f"Falha ao ler o balancete Q-MAX: {str(exc)}")
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+@router.post("/balance-sheet/export-excel")
+async def balance_sheet_export_excel_endpoint(
+    project_data: Dict[str, Any]
+):
+    """
+    Gera a planilha completa em Excel com:
+    - Aba Capa & Informações Gerais
+    - Aba Índice / Painel de Fichas
+    - Aba Balancete com colunas VERIFICAR e DOCS
+    - Uma aba para cada Ficha de Conciliação com fórmulas vivas do Excel
+    """
+    from app.engine.balance_sheet_exporter import export_balance_sheet_map_to_excel
+
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    meta = project_data.get("metadata", {})
+    comp = meta.get("company_name", "Empresa")[:30]
+    safe_comp = re.sub(r"[^A-Za-z0-9_-]", "_", comp)
+    out_filename = f"Mapa_Conciliacao_{safe_comp}_{uuid.uuid4().hex[:6]}.xlsx"
+    out_path = EXPORT_DIR / out_filename
+
+    try:
+        export_balance_sheet_map_to_excel(project_data, str(out_path))
+        return FileResponse(
+            path=str(out_path),
+            filename=out_filename,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"Erro ao gerar planilha do Mapa de Conciliação: {str(exc)}")
+
+
+@router.post("/balance-sheet/export-zip")
+async def balance_sheet_export_zip_endpoint(
+    project_data: Dict[str, Any]
+):
+    """
+    Gera um pacote .ZIP contendo:
+    - O arquivo Excel (.xlsx) completo com todas as fichas e fórmulas
+    - Pasta 'documentos_suporte/' organizada com os comprovantes anexados
+    """
+    import zipfile
+    from app.engine.balance_sheet_exporter import export_balance_sheet_map_to_excel
+    import base64
+
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    meta = project_data.get("metadata", {})
+    comp = meta.get("company_name", "Empresa")[:30]
+    safe_comp = re.sub(r"[^A-Za-z0-9_-]", "_", comp)
+    zip_filename = f"Mapa_Conciliacao_{safe_comp}_{uuid.uuid4().hex[:6]}.zip"
+    zip_path = EXPORT_DIR / zip_filename
+
+    xlsx_path = EXPORT_DIR / f"temp_{uuid.uuid4().hex}.xlsx"
+
+    try:
+        export_balance_sheet_map_to_excel(project_data, str(xlsx_path))
+
+        with zipfile.ZipFile(str(zip_path), "w", zipfile.ZIP_DEFLATED) as zf:
+            # 1. Adiciona o Excel
+            zf.write(str(xlsx_path), arcname=f"Mapa_Conciliacao_{safe_comp}.xlsx")
+
+            # 2. Adiciona os documentos suporte
+            fichas = project_data.get("fichas", [])
+            for f in fichas:
+                c_code = f.get("code", "")
+                c_class = f.get("classification", "")
+                folder = f"documentos_suporte/{c_code}_{re.sub(r'[^A-Za-z0-9_.-]', '_', c_class)}"
+
+                for d in f.get("documents", []):
+                    d_name = d.get("name", "documento.pdf")
+                    d_b64 = d.get("base64", "")
+                    if d_b64:
+                        try:
+                            # Remove header se houver
+                            if "," in d_b64:
+                                d_b64 = d_b64.split(",", 1)[1]
+                            b_data = base64.b64decode(d_b64)
+                            zf.writestr(f"{folder}/{d_name}", b_data)
+                        except Exception:
+                            pass
+
+        return FileResponse(
+            path=str(zip_path),
+            filename=zip_filename,
+            media_type="application/zip"
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"Erro ao gerar pacote ZIP: {str(exc)}")
+    finally:
+        try:
+            if xlsx_path.exists():
+                os.remove(str(xlsx_path))
+        except OSError:
+            pass
+
+

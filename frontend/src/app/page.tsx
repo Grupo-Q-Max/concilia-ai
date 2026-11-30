@@ -9,6 +9,7 @@ import {
 
 
 import BankReconciliationView from "@/components/BankReconciliationView";
+import BalanceSheetReconciliationView from "@/components/BalanceSheetReconciliationView";
 import SmartSuggestions from "@/components/SmartSuggestions";
 import React, { useState, useEffect } from "react";
 import { Header } from "@/components/Header";
@@ -460,6 +461,10 @@ export default function Home() {
                   activeJobFilename={jobSummary?.job?.filename}
                   activeJobCompanyName={jobSummary?.job?.company_name}
                 />
+              )}
+
+              {currentTab === "balancete" && (
+                <BalanceSheetReconciliationView />
               )}
 
               {currentTab === "history" && (
