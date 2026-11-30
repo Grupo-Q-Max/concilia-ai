@@ -101,18 +101,35 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
         "transactions": List[Dict[str, Any]]
     }
     """
-    import pdfplumber
-
     text_pages: List[str] = []
     lines: List[str] = []
 
-    with pdfplumber.open(pdf_path) as pdf:
-        for page in pdf.pages:
-            t = page.extract_text(layout=True) or page.extract_text() or ""
-            text_pages.append(t)
-            for line in t.split("\n"):
-                if line.strip():
-                    lines.append(line)
+    # Attempt extraction via pdfplumber
+    try:
+        import pdfplumber
+        with pdfplumber.open(pdf_path) as pdf:
+            for page in pdf.pages:
+                t = page.extract_text(layout=True) or page.extract_text() or ""
+                text_pages.append(t)
+                for line in t.split("\n"):
+                    if line.strip():
+                        lines.append(line)
+    except Exception:
+        pass
+
+    # Fallback extraction via pypdf if pdfplumber is unavailable or produced no text
+    if not lines:
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(pdf_path)
+            for page in reader.pages:
+                t = page.extract_text() or ""
+                text_pages.append(t)
+                for line in t.split("\n"):
+                    if line.strip():
+                        lines.append(line)
+        except Exception:
+            pass
 
     full_text = "\n".join(text_pages)
 

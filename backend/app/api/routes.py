@@ -2725,11 +2725,15 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
                     if entry[1] == a and entry[0]["id"] not in candidates_seen:
                         candidates_seen.add(entry[0]["id"])
                         candidates.append(entry)
+                        if len(candidates) >= 5:
+                            break
             else:
                 for entry in payments_by_amount.get(a, []):
                     if entry[0]["id"] not in candidates_seen and v5_supplier_match(inv, entry[0]):
                         candidates_seen.add(entry[0]["id"])
                         candidates.append(entry)
+                        if len(candidates) >= 5:
+                            break
 
         elif stage == 2:
             # Stage 2: Fiscal equivalent aliases only
@@ -2738,6 +2742,8 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
                     if entry[0]["id"] not in candidates_seen:
                         candidates_seen.add(entry[0]["id"])
                         candidates.append(entry)
+                        if len(candidates) >= 5:
+                            break
 
         elif stage == 3:
             # Stage 3: Partial payments on same NF (different amounts)
@@ -2746,6 +2752,8 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
                     if entry[1] != a and entry[0]["id"] not in candidates_seen:
                         candidates_seen.add(entry[0]["id"])
                         candidates.append(entry)
+                        if len(candidates) >= 5:
+                            break
 
         elif stage == 4:
             # Stage 4: Same supplier and same amount, but different NFs
@@ -2755,6 +2763,8 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
                     if v5_supplier_match(inv, entry[0]):
                         candidates_seen.add(entry[0]["id"])
                         candidates.append(entry)
+                        if len(candidates) >= 3:
+                            break
 
         elif stage == 5:
             # Stage 5: Same amount without supplier match (low evidence)
@@ -2762,6 +2772,8 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
                 if entry[0]["id"] not in candidates_seen and not v5_supplier_match(inv, entry[0]):
                     candidates_seen.add(entry[0]["id"])
                     candidates.append(entry)
+                    if len(candidates) >= 2:
+                        break
 
         else:
             # Stage None (All): search all candidates
@@ -2770,6 +2782,8 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
                 if p["id"] not in candidates_seen:
                     candidates_seen.add(p["id"])
                     candidates.append(entry)
+                    if len(candidates) >= 5:
+                        break
 
             if nf1 and nf1 not in ("S/N", "0"):
                 for entry in payments_by_nf.get(nf1, []):
@@ -2777,6 +2791,8 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
                     if p["id"] not in candidates_seen:
                         candidates_seen.add(p["id"])
                         candidates.append(entry)
+                        if len(candidates) >= 5:
+                            break
 
             if alias1:
                 for entry in payments_by_nf.get(alias1, []):
@@ -2784,6 +2800,8 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
                     if p["id"] not in candidates_seen:
                         candidates_seen.add(p["id"])
                         candidates.append(entry)
+                        if len(candidates) >= 5:
+                            break
 
         for pay, b, nf2, alias2 in candidates:
             same_nf = bool(nf1 and nf2 and nf1 == nf2)
@@ -2879,6 +2897,10 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
                     category != "COMPATIVEL"
                 )
             })
+
+            # Evita explosão combinatória em arquivos massivos (teto seguro por etapa)
+            if stage is not None and len(suggestions) >= 2000:
+                break
 
     inv_counts = Counter(
         s["invoice_trans_id"] for s in suggestions
@@ -3536,113 +3558,126 @@ async def bank_reconcile_endpoint(
     from app.engine.bank_reconciler import run_bank_reconciliation
     import tempfile
 
-    # 1. Process Bank Statement
-    st_suffix = Path(statement_file.filename or "statement.pdf").suffix.lower()
-    if st_suffix not in (".pdf", ".xls", ".xlsx", ".csv"):
-        raise HTTPException(400, "Formato do extrato não suportado. Envie PDF, Excel ou CSV.")
-
-    with tempfile.NamedTemporaryFile(delete=False, suffix=st_suffix) as tmp_st:
-        tmp_st.write(await statement_file.read())
-        tmp_st_path = tmp_st.name
-
     try:
-        parsed_statement = parse_bank_statement_file(tmp_st_path)
-    finally:
-        try:
-            os.remove(tmp_st_path)
-        except OSError:
-            pass
+        # 1. Process Bank Statement
+        st_suffix = Path(statement_file.filename or "statement.pdf").suffix.lower()
+        if st_suffix not in (".pdf", ".xls", ".xlsx", ".csv"):
+            raise HTTPException(400, "Formato do extrato não suportado. Envie PDF, Excel ou CSV.")
 
-    # 2. Process or Load Ledger
-    conn = get_connection()
-    ledger_txs = []
-    led_init = Decimal("0.00")
-    led_final = Decimal("0.00")
-    comp_name = company_name or parsed_statement.get("company_name") or "EMPRESA"
-    acc_code = account_code or "1.1.1.02.000003"
-    led_filename = ""
-
-    if job_id:
-        job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        if not job:
-            raise HTTPException(404, "Razão contábil informado não encontrado.")
-        led_init = Decimal(str(job["initial_balance"] or "0.00"))
-        led_final = Decimal(str(job["final_reported_balance"] or "0.00"))
-        comp_name = company_name or job["company_name"] or comp_name
-        acc_code = account_code or job["account_code"] or acc_code
-        led_filename = job["filename"]
-
-        tx_rows = conn.execute("SELECT * FROM transactions WHERE job_id = ? ORDER BY row_index", (job_id,)).fetchall()
-        for r in tx_rows:
-            ledger_txs.append({
-                "id": r["id"],
-                "trans_date": r["trans_date"],
-                "history": r["history"],
-                "trans_type": r["trans_type"],
-                "amount": Decimal(str(r["amount"])),
-                "extracted_supplier": r["extracted_supplier"],
-                "extracted_nf": r["extracted_nf"]
-            })
-    elif ledger_file and ledger_file.filename:
-        led_suffix = Path(ledger_file.filename).suffix.lower()
-        with tempfile.NamedTemporaryFile(delete=False, suffix=led_suffix) as tmp_led:
-            tmp_led.write(await ledger_file.read())
-            tmp_led_path = tmp_led.name
+        with tempfile.NamedTemporaryFile(delete=False, suffix=st_suffix) as tmp_st:
+            tmp_st.write(await statement_file.read())
+            tmp_st_path = tmp_st.name
 
         try:
-            from app.engine.parser import parse_accounting_ledger
-            parsed_ledger = parse_accounting_ledger(tmp_led_path)
-            meta = parsed_ledger["metadata"]
-            comp_name = company_name or meta.get("company_name") or comp_name
-            acc_code = account_code or meta.get("account_code") or acc_code
-            led_init = Decimal(str(meta.get("initial_balance") or "0.00"))
-            led_final = Decimal(str(meta.get("final_reported_balance") or "0.00"))
-            ledger_txs = parsed_ledger["transactions"]
-            led_filename = ledger_file.filename
+            parsed_statement = parse_bank_statement_file(tmp_st_path)
         finally:
             try:
-                os.remove(tmp_led_path)
+                os.remove(tmp_st_path)
             except OSError:
                 pass
-    else:
-        # Fallback: calculate ledger position directly from statement if comparing internal consistency
-        led_init = parsed_statement.get("initial_balance", Decimal("0.00"))
-        led_final = parsed_statement.get("final_balance", Decimal("0.00"))
 
-    # 3. Run Bank Reconciliation Engine
-    result = run_bank_reconciliation(
-        bank_statement=parsed_statement,
-        ledger_transactions=ledger_txs,
-        ledger_initial_balance=led_init,
-        ledger_final_balance=led_final,
-        account_code=acc_code,
-        company_name=comp_name
-    )
+        # 2. Process or Load Ledger
+        conn = get_connection()
+        ledger_txs = []
+        led_init = Decimal("0.00")
+        led_final = Decimal("0.00")
+        comp_name = company_name or parsed_statement.get("company_name") or "EMPRESA"
+        acc_code = account_code or "1.1.1.02.000003"
+        led_filename = ""
 
-    # 4. Save into Database
-    reconcile_id = result["id"]
-    now_iso = datetime.now().isoformat()
-    with conn:
-        conn.execute("""
-            INSERT INTO bank_reconciliations (
-                id, job_id, company_name, bank_name, account_code, period,
-                statement_filename, ledger_filename, status, result_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            reconcile_id,
-            job_id,
-            result["company_name"],
-            result["bank_name"],
-            result["account_code"],
-            result["period"],
-            statement_file.filename or "extrato.pdf",
-            led_filename or "razao.xlsx",
-            result["final_position"]["status"],
-            json.dumps(result, ensure_ascii=False),
-            now_iso
-        ))
+        if job_id:
+            job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not job:
+                raise HTTPException(404, "Razão contábil informado não encontrado.")
+            led_init = Decimal(str(job["initial_balance"] or "0.00"))
+            led_final = Decimal(str(job["final_reported_balance"] or "0.00"))
+            comp_name = company_name or job["company_name"] or comp_name
+            acc_code = account_code or job["account_code"] or acc_code
+            led_filename = job["filename"]
 
-    return result
+            tx_rows = conn.execute("SELECT * FROM transactions WHERE job_id = ? ORDER BY row_index", (job_id,)).fetchall()
+            for r in tx_rows:
+                ledger_txs.append({
+                    "id": r["id"],
+                    "trans_date": r["trans_date"],
+                    "history": r["history"],
+                    "trans_type": r["trans_type"],
+                    "amount": Decimal(str(r["amount"])),
+                    "extracted_supplier": r["extracted_supplier"],
+                    "extracted_nf": r["extracted_nf"]
+                })
+        elif ledger_file and ledger_file.filename:
+            led_suffix = Path(ledger_file.filename).suffix.lower()
+            with tempfile.NamedTemporaryFile(delete=False, suffix=led_suffix) as tmp_led:
+                tmp_led.write(await ledger_file.read())
+                tmp_led_path = tmp_led.name
+
+            try:
+                from app.engine.parser import parse_accounting_ledger
+                parsed_ledger = parse_accounting_ledger(tmp_led_path)
+                meta = parsed_ledger["metadata"]
+                comp_name = company_name or meta.get("company_name") or comp_name
+                acc_code = account_code or meta.get("account_code") or acc_code
+                led_init = Decimal(str(meta.get("initial_balance") or "0.00"))
+                led_final = Decimal(str(meta.get("final_reported_balance") or "0.00"))
+                ledger_txs = parsed_ledger["transactions"]
+                led_filename = ledger_file.filename
+            finally:
+                try:
+                    os.remove(tmp_led_path)
+                except OSError:
+                    pass
+        else:
+            # Fallback: calculate ledger position directly from statement if comparing internal consistency
+            led_init = parsed_statement.get("initial_balance", Decimal("0.00"))
+            led_final = parsed_statement.get("final_balance", Decimal("0.00"))
+
+        # 3. Run Bank Reconciliation Engine
+        result = run_bank_reconciliation(
+            bank_statement=parsed_statement,
+            ledger_transactions=ledger_txs,
+            ledger_initial_balance=led_init,
+            ledger_final_balance=led_final,
+            account_code=acc_code,
+            company_name=comp_name
+        )
+
+        # 4. Save into Database
+        reconcile_id = result["id"]
+        now_iso = datetime.now().isoformat()
+        status_str = (
+            result.get("final_position", {}).get("status")
+            or result.get("posicao_final", {}).get("status")
+            or "CONCILIADO"
+        )
+        with conn:
+            conn.execute("""
+                INSERT INTO bank_reconciliations (
+                    id, job_id, company_name, bank_name, account_code, period,
+                    statement_filename, ledger_filename, status, result_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                reconcile_id,
+                job_id,
+                result.get("company_name", comp_name),
+                result.get("bank_name", "Banco"),
+                result.get("account_code", acc_code),
+                result.get("period", ""),
+                statement_file.filename or "extrato.pdf",
+                led_filename or "razao.xlsx",
+                status_str,
+                json.dumps(result, default=str, ensure_ascii=False),
+                now_iso
+            ))
+
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Falha no processamento da conciliação bancária: {str(exc)}"
+        )
 
 
 @router.get("/bank/reconciliations")
