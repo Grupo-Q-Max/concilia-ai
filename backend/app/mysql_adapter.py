@@ -130,9 +130,46 @@ class MySQLCursor:
         return iter(self.fetchall())
 
 
+import queue
+import threading
+
+class MySQLPool:
+    """Thread-safe connection pool for MySQL."""
+    def __init__(self, connect_fn, max_size: int = 10):
+        self._connect_fn = connect_fn
+        self._max_size = max_size
+        self._pool = queue.Queue(maxsize=max_size)
+
+    def get(self):
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+                try:
+                    conn.ping(reconnect=False)
+                    return conn
+                except Exception:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            except queue.Empty:
+                return self._connect_fn()
+
+    def put(self, conn):
+        try:
+            self._pool.put_nowait(conn)
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 class MySQLConnection:
-    def __init__(self, raw_conn):
+    def __init__(self, raw_conn, pool: Optional[MySQLPool] = None):
         self._raw_conn = raw_conn
+        self._pool = pool
+        self._closed = False
 
     def cursor(self) -> MySQLCursor:
         return MySQLCursor(self._raw_conn.cursor())
@@ -154,7 +191,13 @@ class MySQLConnection:
         self._raw_conn.rollback()
 
     def close(self):
-        self._raw_conn.close()
+        if self._closed:
+            return
+        self._closed = True
+        if self._pool is not None:
+            self._pool.put(self._raw_conn)
+        else:
+            self._raw_conn.close()
 
     def __enter__(self):
         return self

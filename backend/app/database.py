@@ -173,6 +173,19 @@ def ensure_schema(conn, force: bool = False):
         except Exception:
             pass
 
+    # Performance Indexes
+    for idx_sql in [
+        "CREATE INDEX idx_jobs_user_created ON jobs(user_id, created_at)",
+        "CREATE INDEX idx_bank_rec_user ON bank_reconciliations(user_id, created_at)",
+        "CREATE INDEX idx_trans_job_status ON transactions(job_id, status)",
+        "CREATE INDEX idx_trans_job_date ON transactions(job_id, trans_date)",
+        "CREATE INDEX idx_rec_job_status ON reconciliations(job_id, status)"
+    ]:
+        try:
+            conn.execute(idx_sql)
+        except Exception:
+            pass
+
     # Ensure default admin accounts exist
     try:
         from app.auth import seed_default_users
@@ -187,6 +200,23 @@ def ensure_schema(conn, force: bool = False):
             pass
 
     _schema_initialized = True
+
+
+import threading
+_mysql_pool = None
+_pool_lock = threading.Lock()
+
+def _get_mysql_pool(connect_kwargs):
+    global _mysql_pool
+    if _mysql_pool is None:
+        with _pool_lock:
+            if _mysql_pool is None:
+                import pymysql
+                from app.mysql_adapter import MySQLPool
+                def make_conn():
+                    return pymysql.connect(**connect_kwargs)
+                _mysql_pool = MySQLPool(make_conn, max_size=10)
+    return _mysql_pool
 
 
 def get_connection():
@@ -228,8 +258,9 @@ def get_connection():
             connect_kwargs["ssl"] = {"ssl_mode": "REQUIRED"}
 
         try:
-            raw_conn = pymysql.connect(**connect_kwargs)
-            conn = MySQLConnection(raw_conn)
+            pool = _get_mysql_pool(connect_kwargs)
+            raw_conn = pool.get()
+            conn = MySQLConnection(raw_conn, pool=pool)
             ensure_schema(conn)
             return conn
         except Exception as e:
