@@ -11,7 +11,8 @@ from starlette.responses import JSONResponse
 LOCAL_HOSTS = {
     "localhost",
     "127.0.0.1",
-    "::1"
+    "::1",
+    "testserver"
 }
 
 # Suporte automatico para Azure App Service e dominios customizados

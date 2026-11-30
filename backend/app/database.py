@@ -7,11 +7,31 @@ from decimal import Decimal
 from typing import List, Dict, Any, Optional
 from app.config import DB_PATH
 
+def ensure_bank_storage(conn: sqlite3.Connection):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS bank_reconciliations (
+            id TEXT PRIMARY KEY,
+            job_id TEXT,
+            company_name TEXT,
+            bank_name TEXT,
+            account_code TEXT,
+            period TEXT,
+            statement_filename TEXT,
+            statement_file_path TEXT,
+            ledger_filename TEXT,
+            ledger_file_path TEXT,
+            status TEXT NOT NULL DEFAULT 'CONCILIADO',
+            result_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
+
 def get_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
     # Enable foreign keys
     conn.execute("PRAGMA foreign_keys = ON")
+    ensure_bank_storage(conn)
     return conn
 
 def init_db():
