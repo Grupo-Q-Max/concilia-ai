@@ -140,40 +140,75 @@ def current_composition(conn, job):
         if value == 0:
             continue
 
+        acc_type = job.get("account_type", "PAYABLE")
         if matched > 0:
             orig_val = money(item["original"])
-            residual_rows.append({
-                "kind": "Saldo anterior parcialmente baixado (Crédito)",
-                "value": str(-orig_val),
-                "date": item.get("trans_date", ""),
-                "nf": item.get("extracted_nf", ""),
-                "supplier": item.get("extracted_supplier", ""),
-                "history": item.get("history", ""),
-                "original": str(orig_val),
-                "matched_amount": str(matched),
-                "remaining_amount": str(orig_val - matched),
-                "status": "PARCIALMENTE CONCILIADO",
-                "transaction_id": (
-                    "OPENING:" + str(item["opening_index"])
-                ),
-                "origin": "SALDO_ANTERIOR"
-            })
-            residual_rows.append({
-                "kind": "Baixa parcial do saldo anterior (Débito)",
-                "value": str(matched),
-                "date": item.get("trans_date", ""),
-                "nf": item.get("extracted_nf", ""),
-                "supplier": item.get("extracted_supplier", ""),
-                "history": f"Baixa parcial ref. saldo anterior NF {item.get('extracted_nf') or ''}: {item.get('history') or ''}",
-                "original": str(matched),
-                "matched_amount": str(matched),
-                "remaining_amount": "0.00",
-                "status": "BAIXA PARCIAL REGISTRADA",
-                "transaction_id": (
-                    "OPENING_MATCH:" + str(item["opening_index"])
-                ),
-                "origin": "SALDO_ANTERIOR"
-            })
+            if acc_type == "RECEIVABLE":
+                residual_rows.append({
+                    "kind": "Saldo anterior parcialmente baixado (Débito)",
+                    "value": str(orig_val),
+                    "date": item.get("trans_date", ""),
+                    "nf": item.get("extracted_nf", ""),
+                    "supplier": item.get("extracted_supplier", ""),
+                    "history": item.get("history", ""),
+                    "original": str(orig_val),
+                    "matched_amount": str(matched),
+                    "remaining_amount": str(orig_val - matched),
+                    "status": "PARCIALMENTE CONCILIADO",
+                    "transaction_id": (
+                        "OPENING:" + str(item["opening_index"])
+                    ),
+                    "origin": "SALDO_ANTERIOR"
+                })
+                residual_rows.append({
+                    "kind": "Recebimento parcial do saldo anterior (Crédito)",
+                    "value": str(-matched),
+                    "date": item.get("trans_date", ""),
+                    "nf": item.get("extracted_nf", ""),
+                    "supplier": item.get("extracted_supplier", ""),
+                    "history": f"Recebimento parcial ref. saldo anterior NF {item.get('extracted_nf') or ''}: {item.get('history') or ''}",
+                    "original": str(matched),
+                    "matched_amount": str(matched),
+                    "remaining_amount": "0.00",
+                    "status": "BAIXA PARCIAL REGISTRADA",
+                    "transaction_id": (
+                        "OPENING_MATCH:" + str(item["opening_index"])
+                    ),
+                    "origin": "SALDO_ANTERIOR"
+                })
+            else:
+                residual_rows.append({
+                    "kind": "Saldo anterior parcialmente baixado (Crédito)",
+                    "value": str(-orig_val),
+                    "date": item.get("trans_date", ""),
+                    "nf": item.get("extracted_nf", ""),
+                    "supplier": item.get("extracted_supplier", ""),
+                    "history": item.get("history", ""),
+                    "original": str(orig_val),
+                    "matched_amount": str(matched),
+                    "remaining_amount": str(orig_val - matched),
+                    "status": "PARCIALMENTE CONCILIADO",
+                    "transaction_id": (
+                        "OPENING:" + str(item["opening_index"])
+                    ),
+                    "origin": "SALDO_ANTERIOR"
+                })
+                residual_rows.append({
+                    "kind": "Baixa parcial do saldo anterior (Débito)",
+                    "value": str(matched),
+                    "date": item.get("trans_date", ""),
+                    "nf": item.get("extracted_nf", ""),
+                    "supplier": item.get("extracted_supplier", ""),
+                    "history": f"Baixa parcial ref. saldo anterior NF {item.get('extracted_nf') or ''}: {item.get('history') or ''}",
+                    "original": str(matched),
+                    "matched_amount": str(matched),
+                    "remaining_amount": "0.00",
+                    "status": "BAIXA PARCIAL REGISTRADA",
+                    "transaction_id": (
+                        "OPENING_MATCH:" + str(item["opening_index"])
+                    ),
+                    "origin": "SALDO_ANTERIOR"
+                })
         else:
             residual_rows.append({
                 "kind": "Saldo anterior detalhado",
@@ -1218,7 +1253,8 @@ async def upload_and_process_ledger(
             )
 
         # 3. Reconciliation Engine
-        reconcile_result = run_reconciliation(job_id, raw_transactions)
+        acc_type = metadata.get("account_type", "PAYABLE")
+        reconcile_result = run_reconciliation(job_id, raw_transactions, account_type=acc_type)
         transactions = reconcile_result["transactions"]
         reconciliations = reconcile_result["reconciliations"]
         summary = reconcile_result["summary"]
@@ -1230,8 +1266,8 @@ async def upload_and_process_ledger(
             INSERT INTO jobs (
                 id, filename, file_path, created_at, company_name, cnpj, period, account_code,
                 initial_balance, final_reported_balance, total_credits, total_debits,
-                period_net_movement, status, math_validation_status, math_explanation, metadata_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                period_net_movement, status, account_type, math_validation_status, math_explanation, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 job_id,
                 filename,
@@ -1247,12 +1283,14 @@ async def upload_and_process_ledger(
                 str(summary["total_debits_value"]),
                 str(summary["period_net_movement"]),
                 "PROCESSED",
+                acc_type,
                 math_audit["status"],
                 json.dumps(math_audit, ensure_ascii=False),
                 json.dumps(
                     {
                         "summary": summary,
                         "import_mapping_v5": import_config,
+                        "context_info": metadata.get("context_info"),
                     },
                     ensure_ascii=False
                 )
@@ -1531,53 +1569,65 @@ def get_reconciled_pairs(job_id: str, match_type: Optional[str] = None):
 def get_open_invoices(job_id: str):
     from app.engine.reconciler import v5_reference
     conn = get_connection()
-    rows = conn.execute("""
-    SELECT * FROM transactions 
-    WHERE job_id = ? AND trans_type = 'CREDIT' AND CAST(remaining_amount AS REAL) > 0
-    ORDER BY trans_date ASC
-    """, (job_id,)).fetchall()
-    items = []
-    for r in rows:
-        d = dict(r)
-        if not d.get("extracted_nf") or str(d.get("extracted_nf")).strip() in ("S/N", "0", ""):
-            ref = v5_reference(d)
-            if ref and ref not in ("S/N", "0"):
-                d["extracted_nf"] = ref
-        items.append(d)
-    conn.close()
-    return items
+    try:
+        job = conn.execute("SELECT account_type FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        acc_type = job["account_type"] if job and "account_type" in job.keys() else "PAYABLE"
+        inv_type = "DEBIT" if acc_type == "RECEIVABLE" else "CREDIT"
+
+        rows = conn.execute("""
+        SELECT * FROM transactions 
+        WHERE job_id = ? AND trans_type = ? AND CAST(remaining_amount AS REAL) > 0
+        ORDER BY trans_date ASC
+        """, (job_id, inv_type)).fetchall()
+        items = []
+        for r in rows:
+            d = dict(r)
+            if not d.get("extracted_nf") or str(d.get("extracted_nf")).strip() in ("S/N", "0", ""):
+                ref = v5_reference(d)
+                if ref and ref not in ("S/N", "0"):
+                    d["extracted_nf"] = ref
+            items.append(d)
+        return items
+    finally:
+        conn.close()
 
 @router.get("/reconciliation/{job_id}/divergences")
 def get_divergences(job_id: str):
     from app.engine.reconciler import v5_reference
     conn = get_connection()
-    # Cent differences and unmapped debits
-    pairs = conn.execute("""
-    SELECT * FROM reconciliations
-    WHERE job_id = ? AND match_type IN ('CENT_DIFFERENCE', 'PARTIAL') AND status = 'CONFIRMED'
-    ORDER BY nf ASC
-    """, (job_id,)).fetchall()
-    
-    unmapped_debits = conn.execute("""
-    SELECT * FROM transactions
-    WHERE job_id = ? AND trans_type = 'DEBIT' AND CAST(remaining_amount AS REAL) > 0
-    ORDER BY trans_date ASC
-    """, (job_id,)).fetchall()
-    
-    debits = []
-    for u in unmapped_debits:
-        d = dict(u)
-        if not d.get("extracted_nf") or str(d.get("extracted_nf")).strip() in ("S/N", "0", ""):
-            ref = v5_reference(d)
-            if ref and ref not in ("S/N", "0"):
-                d["extracted_nf"] = ref
-        debits.append(d)
+    try:
+        job = conn.execute("SELECT account_type FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        acc_type = job["account_type"] if job and "account_type" in job.keys() else "PAYABLE"
+        pay_type = "CREDIT" if acc_type == "RECEIVABLE" else "DEBIT"
 
-    conn.close()
-    return {
-        "divergent_pairs": [dict(p) for p in pairs],
-        "unmapped_debits": debits
-    }
+        # Cent differences and unmapped payments
+        pairs = conn.execute("""
+        SELECT * FROM reconciliations
+        WHERE job_id = ? AND match_type IN ('CENT_DIFFERENCE', 'PARTIAL') AND status = 'CONFIRMED'
+        ORDER BY nf ASC
+        """, (job_id,)).fetchall()
+        
+        unmapped_payments = conn.execute("""
+        SELECT * FROM transactions
+        WHERE job_id = ? AND trans_type = ? AND CAST(remaining_amount AS REAL) > 0
+        ORDER BY trans_date ASC
+        """, (job_id, pay_type)).fetchall()
+        
+        debits = []
+        for u in unmapped_payments:
+            d = dict(u)
+            if not d.get("extracted_nf") or str(d.get("extracted_nf")).strip() in ("S/N", "0", ""):
+                ref = v5_reference(d)
+                if ref and ref not in ("S/N", "0"):
+                    d["extracted_nf"] = ref
+            debits.append(d)
+
+        return {
+            "divergent_pairs": [dict(p) for p in pairs],
+            "unmapped_debits": debits
+        }
+    finally:
+        conn.close()
 
 @router.get("/reconciliation/{job_id}/supplier-summary")
 def get_supplier_summary(job_id: str):
@@ -1650,10 +1700,17 @@ def manual_match(job_id: str, payload: ManualMatchRequest):
         inv = dict(inv_row)
         pay = dict(pay_row)
 
-        if inv["trans_type"] != "CREDIT" or pay["trans_type"] != "DEBIT":
-            raise HTTPException(
-                400, "Selecione um credito e um debito."
-            )
+        acc_type = job.get("account_type", "PAYABLE")
+        if acc_type == "RECEIVABLE":
+            if inv["trans_type"] != "DEBIT" or pay["trans_type"] != "CREDIT":
+                raise HTTPException(
+                    400, "Selecione uma nota/faturamento a receber (débito) e um recebimento (crédito)."
+                )
+        else:
+            if inv["trans_type"] != "CREDIT" or pay["trans_type"] != "DEBIT":
+                raise HTTPException(
+                    400, "Selecione uma provisão a pagar (crédito) e um pagamento (débito)."
+                )
 
         if any(
             t.get("is_reversal") or t.get("is_duplicate")
@@ -1666,11 +1723,11 @@ def manual_match(job_id: str, payload: ManualMatchRequest):
         try:
 
             invoice_before = validate_manual_links_v5(
-                conn, job_id, inv
+                conn, job_id, inv, account_type=acc_type
             )
 
             payment_before = validate_manual_links_v5(
-                conn, job_id, pay
+                conn, job_id, pay, account_type=acc_type
             )
 
             composition_before = current_composition(
@@ -2333,6 +2390,7 @@ async def opening_validate(
         if not job:
             raise HTTPException(404, f"Razão contábil base não encontrado no sistema (ID: {job_id}).")
         job_init = str(job['initial_balance'] or '0.00')
+        acc_type = job['account_type'] if 'account_type' in job.keys() and job['account_type'] else 'PAYABLE'
     finally:
         conn.close()
 
@@ -2340,7 +2398,7 @@ async def opening_validate(
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ('opening' + suffix)
             path.write_bytes(await file.read())
-            res = validate_opening_spreadsheet(str(path), header_row=header_row, column_mapping=mapping, job_initial_balance=job_init)
+            res = validate_opening_spreadsheet(str(path), header_row=header_row, column_mapping=mapping, job_initial_balance=job_init, account_type=acc_type)
             return res
     except HTTPException:
         raise
@@ -2364,6 +2422,26 @@ async def attach_opening(
     if suffix not in ('.xls', '.xlsx', '.csv'):
         raise HTTPException(400, "Formato não suportado. Por favor, envie uma planilha em formato Excel (.xls ou .xlsx) ou CSV.")
 
+    conn = get_connection()
+    try:
+        job = conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
+        if not job:
+            raise HTTPException(
+                404,
+                f"Razão contábil base não encontrado no sistema (ID: {job_id}). "
+                "Para anexar a planilha de saldo anterior, é necessário selecionar ou importar primeiro o Razão Contábil da empresa."
+            )
+        acc_type = job['account_type'] if 'account_type' in job.keys() and job['account_type'] else 'PAYABLE'
+        init_val = money(job['initial_balance'])
+        if not init_val or init_val == Decimal('0.00'):
+            raise HTTPException(
+                400,
+                f"O razão contábil selecionado ('{job['company_name']}') possui saldo anterior zerado (R$ 0,00). "
+                "A planilha de saldo anterior só deve ser anexada quando o razão possui saldo inicial a comprovar."
+            )
+    finally:
+        conn.close()
+
     mapping_dict = None
     if column_mapping:
         try:
@@ -2375,7 +2453,7 @@ async def attach_opening(
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/('opening'+suffix)
             path.write_bytes(await file.read())
-            rows = read_opening(str(path), None, column_mapping=mapping_dict, header_row=header_row)
+            rows = read_opening(str(path), None, column_mapping=mapping_dict, header_row=header_row, account_type=acc_type)
             if not rows:
                 raise HTTPException(
                     400,
@@ -2394,21 +2472,6 @@ async def attach_opening(
         ) from exc
     conn = get_connection()
     try:
-        job = conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
-        if not job:
-            raise HTTPException(
-                404,
-                f"Razão contábil base não encontrado no sistema (ID: {job_id}). "
-                "Para anexar a planilha de saldo anterior, é necessário selecionar ou importar primeiro o Razão Contábil da empresa."
-            )
-        # Preserve the original ledger balance; incomplete detail is shown separately.
-        init_val = money(job['initial_balance'])
-        if not init_val or init_val == Decimal('0.00'):
-            raise HTTPException(
-                400,
-                f"O razão contábil selecionado ('{job['company_name']}') possui saldo anterior zerado (R$ 0,00). "
-                "A planilha de saldo anterior só deve ser anexada quando o razão possui saldo inicial a comprovar."
-            )
         with conn:
             conn.execute("BEGIN IMMEDIATE")
 
@@ -2488,7 +2551,7 @@ def export_tab(job_id: str, tab: str):
                 )
             ]
 
-            items = build_suggestions_v5(transactions)
+            items = build_suggestions_v5(transactions, account_type=dict(current_job).get("account_type", "PAYABLE"))
 
             sheets = suggestion_sheets_v5(
                 dict(current_job), items
@@ -2578,7 +2641,7 @@ def export_tab(job_id: str, tab: str):
 
 # CONCILIA_V5_SUGGESTIONS
 
-def build_suggestions_v5(transactions):
+def build_suggestions_v5(transactions, account_type="PAYABLE"):
     from app.engine.reconciler import (
         v5_reference,
         v5_supplier_match,
@@ -2601,22 +2664,25 @@ def build_suggestions_v5(transactions):
         )
     ]
 
-    credits = [
+    inv_trans_type = "DEBIT" if account_type == "RECEIVABLE" else "CREDIT"
+    pay_trans_type = "CREDIT" if account_type == "RECEIVABLE" else "DEBIT"
+
+    invoices = [
         t for t in active
-        if t["trans_type"] == "CREDIT"
+        if t["trans_type"] == inv_trans_type
     ]
 
-    debits = [
+    payments = [
         t for t in active
-        if t["trans_type"] == "DEBIT"
+        if t["trans_type"] == pay_trans_type
     ]
 
-    # Pre-computa metadados de créditos
+    # Pre-computa metadados de notas/faturamentos
     from app.engine.extractor import extract_fallback_number
     from app.engine.reconciler import v5_extended_alias
 
-    credit_meta = []
-    for inv in credits:
+    invoice_meta = []
+    for inv in invoices:
         a = money(inv["remaining_amount"])
         nf1 = v5_reference(inv)
         if not nf1 or nf1 in ("S/N", "0"):
@@ -2625,12 +2691,12 @@ def build_suggestions_v5(transactions):
                 nf1 = fb1
         year_c = str(inv.get("trans_date") or "")[:4]
         alias1 = v5_extended_alias(nf1, year_c)
-        credit_meta.append((inv, a, nf1, alias1))
+        invoice_meta.append((inv, a, nf1, alias1))
 
-    # Indexa débitos por valor e por NF para busca O(1) instantânea
-    debits_by_amount = {}
-    debits_by_nf = {}
-    for pay in debits:
+    # Indexa pagamentos por valor e por NF para busca O(1) instantânea
+    payments_by_amount = {}
+    payments_by_nf = {}
+    for pay in payments:
         b = money(pay["remaining_amount"])
         nf2 = v5_reference(pay)
         if not nf2 or nf2 in ("S/N", "0"):
@@ -2641,34 +2707,35 @@ def build_suggestions_v5(transactions):
         alias2 = v5_extended_alias(nf2, year_d)
 
         entry = (pay, b, nf2, alias2)
-        debits_by_amount.setdefault(b, []).append(entry)
+        payments_by_amount.setdefault(b, []).append(entry)
         if nf2 and nf2 not in ("S/N", "0"):
-            debits_by_nf.setdefault(nf2, []).append(entry)
+            payments_by_nf.setdefault(nf2, []).append(entry)
         if alias2:
-            debits_by_nf.setdefault(alias2, []).append(entry)
+            payments_by_nf.setdefault(alias2, []).append(entry)
 
     suggestions = []
+    counterparty_txt = "cliente" if account_type == "RECEIVABLE" else "fornecedor"
 
-    for inv, a, nf1, alias1 in credit_meta:
-        # Busca apenas débitos candidatos relevantes (mesmo valor, mesma NF ou alias fiscal)
+    for inv, a, nf1, alias1 in invoice_meta:
+        # Busca apenas pagamentos candidatos relevantes (mesmo valor, mesma NF ou alias fiscal)
         candidates_seen = set()
         candidates = []
 
-        for entry in debits_by_amount.get(a, []):
+        for entry in payments_by_amount.get(a, []):
             p = entry[0]
             if p["id"] not in candidates_seen:
                 candidates_seen.add(p["id"])
                 candidates.append(entry)
 
         if nf1 and nf1 not in ("S/N", "0"):
-            for entry in debits_by_nf.get(nf1, []):
+            for entry in payments_by_nf.get(nf1, []):
                 p = entry[0]
                 if p["id"] not in candidates_seen:
                     candidates_seen.add(p["id"])
                     candidates.append(entry)
 
         if alias1:
-            for entry in debits_by_nf.get(alias1, []):
+            for entry in payments_by_nf.get(alias1, []):
                 p = entry[0]
                 if p["id"] not in candidates_seen:
                     candidates_seen.add(p["id"])
@@ -2697,7 +2764,7 @@ def build_suggestions_v5(transactions):
 
                 reason = (
                     "Possivel equivalencia de numeracao fiscal; "
-                    "fornecedor compativel; "
+                    + f"{counterparty_txt} compativel; "
                     + (
                         "valor identico"
                         if same_value
@@ -2715,7 +2782,7 @@ def build_suggestions_v5(transactions):
 
             elif same_value and same_supplier:
                 score = 95
-                reason = "Mesmo fornecedor e valor"
+                reason = f"Mesmo {counterparty_txt} e valor"
                 category = "COMPATIVEL"
 
             elif same_nf:
@@ -2814,7 +2881,7 @@ def get_suggestions_v5(job_id: str):
             )
         ]
 
-        items = build_suggestions_v5(transactions)
+        items = build_suggestions_v5(transactions, account_type=dict(job).get("account_type", "PAYABLE"))
 
         return {
             "items": items,

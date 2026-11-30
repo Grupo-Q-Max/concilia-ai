@@ -110,9 +110,16 @@ def composition(job, transactions, opening=None):
                 }
             )
 
+    account_type = job.get("account_type", "PAYABLE")
+
     for t in transactions:
 
-        sign = 1 if t["trans_type"] == "DEBIT" else -1
+        if account_type == "RECEIVABLE":
+            sign = 1 if t["trans_type"] == "DEBIT" else -1
+            inv_type = "DEBIT"
+        else:
+            sign = -1 if t["trans_type"] == "CREDIT" else 1
+            inv_type = "CREDIT"
 
         residual = money(t["remaining_amount"])
         matched = money(t["matched_amount"])
@@ -122,60 +129,117 @@ def composition(job, transactions, opening=None):
             if matched > 0:
                 # CONCILIA_V5_ANALYTIC_PARTIAL: Consta tanto o debito quanto o credito parcial
                 orig_amt = money(t["amount"])
-                if sign == -1:
-                    # Provisao / Nota fiscal (Credito) parcialmente baixada
-                    add(
-                        "Nota parcialmente baixada (Crédito)",
-                        -orig_amt,
-                        t,
-                        residual=residual,
-                        matched=matched
-                    )
-                    # Baixa parcial vinculada (Debito)
-                    add(
-                        "Baixa parcial vinculada (Débito)",
-                        matched,
-                        {
-                            "id": (t.get("id") or "") + "_PARTIAL_PAY",
-                            "trans_date": t.get("trans_date", ""),
-                            "extracted_nf": t.get("extracted_nf", ""),
-                            "extracted_supplier": t.get("extracted_supplier", ""),
-                            "history": f"Baixa parcial ref. NF {t.get('extracted_nf') or ''}: {t.get('history') or ''}",
-                            "amount": str(matched)
-                        },
-                        residual=Decimal("0.00"),
-                        matched=matched
+                if account_type == "RECEIVABLE":
+                    if t["trans_type"] == "DEBIT":
+                        # Faturamento / Nota fiscal (Debito) parcialmente recebida
+                        add(
+                            "Nota parcialmente baixada (Débito)",
+                            orig_amt,
+                            t,
+                            residual=residual,
+                            matched=matched
+                        )
+                        # Baixa / Recebimento parcial vinculado (Credito)
+                        add(
+                            "Recebimento parcial vinculado (Crédito)",
+                            -matched,
+                            {
+                                "id": (t.get("id") or "") + "_PARTIAL_REC",
+                                "trans_date": t.get("trans_date", ""),
+                                "extracted_nf": t.get("extracted_nf", ""),
+                                "extracted_supplier": t.get("extracted_supplier", ""),
+                                "history": f"Recebimento parcial ref. NF {t.get('extracted_nf') or ''}: {t.get('history') or ''}",
+                                "amount": str(matched)
+                            },
+                            residual=Decimal("0.00"),
+                            matched=matched
+                        )
+                    else:
+                        # Recebimento (Credito) parcialmente utilizado
+                        add(
+                            "Recebimento parcialmente utilizado (Crédito)",
+                            -orig_amt,
+                            t,
+                            residual=residual,
+                            matched=matched
+                        )
+                        # Faturamento vinculado (Debito)
+                        add(
+                            "Faturamento vinculado ao recebimento (Débito)",
+                            matched,
+                            {
+                                "id": (t.get("id") or "") + "_PARTIAL_FAT",
+                                "trans_date": t.get("trans_date", ""),
+                                "extracted_nf": t.get("extracted_nf", ""),
+                                "extracted_supplier": t.get("extracted_supplier", ""),
+                                "history": f"Faturamento amortizado ref. NF {t.get('extracted_nf') or ''}: {t.get('history') or ''}",
+                                "amount": str(matched)
+                            },
+                            residual=Decimal("0.00"),
+                            matched=matched
+                        )
+                else:
+                    if sign == -1:
+                        # Provisao / Nota fiscal (Credito) parcialmente baixada
+                        add(
+                            "Nota parcialmente baixada (Crédito)",
+                            -orig_amt,
+                            t,
+                            residual=residual,
+                            matched=matched
+                        )
+                        # Baixa parcial vinculada (Debito)
+                        add(
+                            "Baixa parcial vinculada (Débito)",
+                            matched,
+                            {
+                                "id": (t.get("id") or "") + "_PARTIAL_PAY",
+                                "trans_date": t.get("trans_date", ""),
+                                "extracted_nf": t.get("extracted_nf", ""),
+                                "extracted_supplier": t.get("extracted_supplier", ""),
+                                "history": f"Baixa parcial ref. NF {t.get('extracted_nf') or ''}: {t.get('history') or ''}",
+                                "amount": str(matched)
+                            },
+                            residual=Decimal("0.00"),
+                            matched=matched
+                        )
+                    else:
+                        # Pagamento (Debito) parcialmente utilizado
+                        add(
+                            "Pagamento parcialmente utilizado (Débito)",
+                            orig_amt,
+                            t,
+                            residual=residual,
+                            matched=matched
+                        )
+                        # Provisao vinculada (Credito)
+                        add(
+                            "Provisão vinculada à baixa (Crédito)",
+                            -matched,
+                            {
+                                "id": (t.get("id") or "") + "_PARTIAL_INV",
+                                "trans_date": t.get("trans_date", ""),
+                                "extracted_nf": t.get("extracted_nf", ""),
+                                "extracted_supplier": t.get("extracted_supplier", ""),
+                                "history": f"Provisão abatida ref. NF {t.get('extracted_nf') or ''}: {t.get('history') or ''}",
+                                "amount": str(matched)
+                            },
+                            residual=Decimal("0.00"),
+                            matched=matched
+                        )
+            else:
+                if account_type == "RECEIVABLE":
+                    kind = (
+                        "Nota em aberto"
+                        if t["trans_type"] == "DEBIT"
+                        else "Recebimento pendente"
                     )
                 else:
-                    # Pagamento (Debito) parcialmente utilizado
-                    add(
-                        "Pagamento parcialmente utilizado (Débito)",
-                        orig_amt,
-                        t,
-                        residual=residual,
-                        matched=matched
+                    kind = (
+                        "Débito residual"
+                        if sign == 1
+                        else "Nota em aberto"
                     )
-                    # Provisao vinculada (Credito)
-                    add(
-                        "Provisão vinculada à baixa (Crédito)",
-                        -matched,
-                        {
-                            "id": (t.get("id") or "") + "_PARTIAL_INV",
-                            "trans_date": t.get("trans_date", ""),
-                            "extracted_nf": t.get("extracted_nf", ""),
-                            "extracted_supplier": t.get("extracted_supplier", ""),
-                            "history": f"Provisão abatida ref. NF {t.get('extracted_nf') or ''}: {t.get('history') or ''}",
-                            "amount": str(matched)
-                        },
-                        residual=Decimal("0.00"),
-                        matched=matched
-                    )
-            else:
-                kind = (
-                    "D\u00e9bito residual"
-                    if sign == 1
-                    else "Nota em aberto"
-                )
                 add(
                     kind,
                     sign * residual,

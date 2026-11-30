@@ -26,6 +26,7 @@ export type NavTab =
 interface SidebarProps {
   currentTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
+  accountType?: "RECEIVABLE" | "PAYABLE" | string;
   counts: {
     reconciled: number;
     open: number;
@@ -34,16 +35,17 @@ interface SidebarProps {
   };
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, counts }) => {
+export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, counts, accountType = "PAYABLE" }) => {
   const [collapsed, setCollapsed] = React.useState(false);
+  const isReceivable = accountType === "RECEIVABLE";
   const menuItems = [
     { id: "dashboard", label: "Dashboard Financeiro", icon: LayoutDashboard },
     { id: "composition", label: "Composição Saldo Final", icon: Scale, badge: counts.open + counts.divergences, badgeColor: "bg-blue-100 text-blue-900" },
     { id: "reconciled", label: "Notas Conciliadas", icon: CheckCircle2, badge: counts.reconciled, badgeColor: "bg-emerald-100 text-emerald-800" },
-    { id: "open", label: "Notas em Aberto", icon: Clock, badge: counts.open, badgeColor: "bg-amber-100 text-amber-800" },
+    { id: "open", label: isReceivable ? "Faturamento em Aberto" : "Notas em Aberto", icon: Clock, badge: counts.open, badgeColor: "bg-amber-100 text-amber-800" },
     { id: "divergences", label: "Divergências & Centavos", icon: AlertOctagon, badge: counts.divergences, badgeColor: "bg-rose-100 text-rose-800" },
     { id: "manual", label: "Conciliação Assistida", icon: GitMerge },
-    { id: "suppliers", label: "Resumo por Fornecedor", icon: Users2, badge: counts.suppliers, badgeColor: "bg-slate-100 text-slate-700" },
+    { id: "suppliers", label: isReceivable ? "Resumo por Cliente" : "Resumo por Fornecedor", icon: Users2, badge: counts.suppliers, badgeColor: "bg-slate-100 text-slate-700" },
     { id: "history", label: "Histórico de Arquivos", icon: History },
   ];
 

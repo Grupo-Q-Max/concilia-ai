@@ -33,6 +33,7 @@ def init_db():
             total_debits TEXT DEFAULT '0.00',
             period_net_movement TEXT DEFAULT '0.00',
             status TEXT NOT NULL DEFAULT 'PENDING',
+            account_type TEXT DEFAULT 'PAYABLE',
             math_validation_status TEXT DEFAULT 'VALID',
             math_explanation TEXT,
             metadata_json TEXT
@@ -90,6 +91,12 @@ def init_db():
             FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
         );
         """)
+    # Safe migration for existing DB
+    try:
+        conn.execute("ALTER TABLE jobs ADD COLUMN account_type TEXT DEFAULT 'PAYABLE'")
+    except Exception:
+        pass
+
     # CONCILIA_V5_OPENING_MIGRATION
     from app.engine.opening_storage_v5 import (
         ensure_opening_storage

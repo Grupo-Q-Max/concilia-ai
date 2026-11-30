@@ -9,21 +9,28 @@ def money(value):
     return Decimal(str(value or 0)).quantize(Decimal("0.01"))
 
 
-def opening_candidates(opening, transactions):
+def opening_candidates(opening, transactions, account_type="PAYABLE"):
 
     credits = []
     payments = []
-    current_credits = []
+    current_invoices = []
+
+    pay_trans_type = "CREDIT" if account_type == "RECEIVABLE" else "DEBIT"
+    inv_trans_type = "DEBIT" if account_type == "RECEIVABLE" else "CREDIT"
 
     for index, row in enumerate(opening):
 
         value = money(row.get("value"))
 
-        if value >= 0:
-            continue
+        if account_type == "RECEIVABLE":
+            if value <= 0:
+                continue
+        else:
+            if value >= 0:
+                continue
 
         history = str(row.get("history") or "")
-        info = extract_transaction_info(history, "CREDIT")
+        info = extract_transaction_info(history, inv_trans_type)
 
         item = {
             **info,
@@ -44,7 +51,7 @@ def opening_candidates(opening, transactions):
 
         credits.append(item)
 
-    # Pre-computa débitos e indexa por valor e por NF para busca O(1)
+    # Pre-computa pagamentos (débitos em Contas a Pagar, créditos em Contas a Receber)
     payment_meta = []
     payments_by_amount = {}
     payments_by_nf = {}
@@ -56,7 +63,7 @@ def opening_candidates(opening, transactions):
         if money(t.get("remaining_amount")) <= 0:
             continue
 
-        if t["trans_type"] == "DEBIT":
+        if t["trans_type"] == pay_trans_type:
             b = money(t["remaining_amount"])
             nf2 = v5_reference(t)
             entry = (t, b, nf2)
@@ -65,20 +72,22 @@ def opening_candidates(opening, transactions):
             if nf2 and nf2 not in ("S/N", "0"):
                 payments_by_nf.setdefault(nf2, []).append(entry)
 
-        elif t["trans_type"] == "CREDIT":
-            current_credits.append(t)
+        elif t["trans_type"] == inv_trans_type:
+            current_invoices.append(t)
 
-    # Pre-indexa créditos do período para verificação rápida de conflitos
-    curr_cred_nfs = set()
-    curr_cred_by_amt = {}
-    for t in current_credits:
+    # Pre-indexa provisões/notas do período para verificação rápida de conflitos
+    curr_inv_nfs = set()
+    curr_inv_by_amt = {}
+    for t in current_invoices:
         c_nf = v5_reference(t)
         if c_nf and c_nf not in ("S/N", "0"):
-            curr_cred_nfs.add(c_nf)
+            curr_inv_nfs.add(c_nf)
         c_amt = money(t["remaining_amount"])
-        curr_cred_by_amt.setdefault(c_amt, []).append(t)
+        curr_inv_by_amt.setdefault(c_amt, []).append(t)
 
     candidates = []
+
+    counterparty_name = "cliente" if account_type == "RECEIVABLE" else "fornecedor"
 
     for inv in credits:
 
@@ -127,16 +136,16 @@ def opening_candidates(opening, transactions):
             elif same_value and same_supplier:
                 category = "FORNECEDOR"
                 score = 95
-                reason = "Mesmo fornecedor e valor"
+                reason = f"Mesmo {counterparty_name} e valor"
 
             else:
                 continue
 
             current_conflict = bool(
-                (nf2 and nf2 in curr_cred_nfs)
+                (nf2 and nf2 in curr_inv_nfs)
                 or any(
                     v5_supplier_match(t, pay)
-                    for t in curr_cred_by_amt.get(b, [])
+                    for t in curr_inv_by_amt.get(b, [])
                 )
             )
 

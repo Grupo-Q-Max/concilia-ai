@@ -17,12 +17,12 @@ def clean_supplier_name(raw_name: str) -> str:
     
     # Remove common transaction & supplier prefixes
     text = re.sub(
-        r'^(?:PAGAMENTO|PAGTO|PGTO|PAGO|ENTRADA|PROVISAO|VALOR\s+A\s+SER\s+RECOLHIDO|AQUISICAO|CONFORME|VR|VLR|CRF|CSRF|IRRF|IR|ISS|ISSQN|INSS|PIS|COFINS|CSLL|PCC|FORNECEDOR|FAVORECIDO|CLIENTE)[:\s\-\d,%]+',
+        r'^(?:PAGAMENTO|PAGTO|PGTO|PAGO|ENTRADA|PROVISAO|VALOR\s+A\s+SER\s+RECOLHIDO|AQUISICAO|CONFORME|VR|VLR|CRF|CSRF|IRRF|IR|ISS|ISSQN|INSS|PIS|COFINS|CSLL|PCC|FORNECEDOR|FAVORECIDO|CLIENTE|RECEBIMENTO|RECEBTO|REC|SERVICOS?\s+PRESTADOS?(?:\s+CONFORME)?|PRESTACAO\s+DE\s+SERVICOS?|FATURAMENTO(?:\s+CONFORME)?|EMISSAO(?:\s+DE)?(?:\s+NOTA\s+FISCAL)?|NF|NOTA\s+FISCAL)[:\s\-\d,%]+',
         '',
         text
     )
     text = re.sub(
-        r'^(?:CRF|CSRF|IRRF|IR|ISS|ISSQN|INSS|PIS|COFINS|CSLL|PCC)\b[:\s\-\d,%]*',
+        r'^(?:CRF|CSRF|IRRF|IR|ISS|ISSQN|INSS|PIS|COFINS|CSLL|PCC|RECEBIMENTO|RECEBTO|REC)\b[:\s\-\d,%]*',
         '',
         text
     )
@@ -195,6 +195,26 @@ def extract_transaction_info(history: str, trans_type: str) -> Dict[str, Any]:
         else:
             supplier = clean_hist
         category = "PROVISAO_IMPOSTO_RETIDO"
+
+    # Check if Recebimento (Customer Receipt / Credit)
+    elif "RECEBIMENTO" in hist_upper or "RECEBTO" in hist_upper:
+        category = "RECEBIMENTO_CLIENTE"
+        m_nf = re.search(r'(?i)(?:NF|Nº|NOTA\s+FISCAL|DOC)[:\.\s]+(\d+[\w\-\./]*)', hist)
+        if m_nf:
+            nf = m_nf.group(1).strip()
+            supplier = hist[m_nf.end():].strip()
+        else:
+            supplier = hist
+
+    # Check if Serviços Prestados / Faturamento (Customer Invoice / Debit)
+    elif "SERVICOS PRESTADOS" in hist_upper or "PRESTACAO DE SERVICOS" in hist_upper or "FATURAMENTO" in hist_upper:
+        category = "FATURAMENTO_CLIENTE"
+        m_nf = re.search(r'(?i)(?:NF|Nº|NOTA\s+FISCAL|DOC)[:\.\s]+(\d+[\w\-\./]*)', hist)
+        if m_nf:
+            nf = m_nf.group(1).strip()
+            supplier = hist[m_nf.end():].strip()
+        else:
+            supplier = hist
 
     # Check if Pagamento (Payment / Debit)
     elif "PAGAMENTO" in hist_upper or "PAGTO" in hist_upper:

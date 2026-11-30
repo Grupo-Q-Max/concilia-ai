@@ -27,22 +27,26 @@ interface OpeningUploadModalProps {
   jobId: string;
   initialBalance?: string;
   initialFile?: File | null;
+  accountType?: string;
   onSuccess: () => Promise<void> | void;
 }
 
-const OPENING_FIELDS: {
+const getOpeningFields = (accountType?: string): {
   key: "date" | "value" | "history" | "nf" | "supplier" | "nature";
   label: string;
   required: boolean;
   hint: string;
-}[] = [
-  { key: "date", label: "Data do título / emissão", required: true, hint: "Coluna com a data do título" },
-  { key: "value", label: "Valor / Saldo em aberto", required: true, hint: "Coluna com o valor a comprovar" },
-  { key: "history", label: "Histórico / Descrição", required: true, hint: "Coluna com o histórico ou descrição" },
-  { key: "nf", label: "Número da NF", required: false, hint: "Opcional: extraído da descrição se ausente" },
-  { key: "supplier", label: "Fornecedor", required: false, hint: "Opcional: extraído da descrição se ausente" },
-  { key: "nature", label: "Natureza (D / C)", required: false, hint: "Opcional: padrão Crédito/A pagar" }
-];
+}[] => {
+  const isReceivable = accountType === "RECEIVABLE";
+  return [
+    { key: "date", label: "Data do título / emissão", required: true, hint: "Coluna com a data do título" },
+    { key: "value", label: "Valor / Saldo em aberto", required: true, hint: "Coluna com o valor a comprovar" },
+    { key: "history", label: "Histórico / Descrição", required: true, hint: "Coluna com o histórico ou descrição" },
+    { key: "nf", label: "Número da NF", required: false, hint: "Opcional: extraído da descrição se ausente" },
+    { key: "supplier", label: isReceivable ? "Cliente" : "Fornecedor", required: false, hint: "Opcional: extraído da descrição se ausente" },
+    { key: "nature", label: "Natureza (D / C)", required: false, hint: isReceivable ? "Opcional: padrão Débito/A receber" : "Opcional: padrão Crédito/A pagar" }
+  ];
+};
 
 const money = (value: string | number) =>
   Number(value || 0).toLocaleString("pt-BR", {
@@ -56,8 +60,12 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
   jobId,
   initialBalance,
   initialFile,
+  accountType = "PAYABLE",
   onSuccess
 }) => {
+  const isReceivable = accountType === "RECEIVABLE";
+  const counterpartyLabel = isReceivable ? "Cliente" : "Fornecedor";
+  const openingFields = getOpeningFields(accountType);
   const [file, setFile] = useState<File | null>(null);
   const [step, setStep] = useState(0);
 
@@ -116,7 +124,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
       setHeaderRow(res.header_row);
 
       const preMapped: Record<string, number> = {};
-      for (const f of OPENING_FIELDS) {
+      for (const f of openingFields) {
         if (typeof res.mapping[f.key] === "number") {
           preMapped[f.key] = res.mapping[f.key];
         }
@@ -229,7 +237,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
             </div>
             <div>
               <h2 className="text-base font-bold text-slate-800">
-                Importar Saldo Anterior do Fornecedor
+                Importar Saldo Anterior ({counterpartyLabel}s)
               </h2>
               <p className="text-xs text-slate-500">
                 Concilia AI · Conciliação de Exercícios Anteriores
@@ -374,7 +382,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
                   Mapeamento dos campos contábeis:
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {OPENING_FIELDS.map(f => (
+                  {openingFields.map(f => (
                     <label key={f.key} className="block text-xs font-medium text-slate-700">
                       <span className="flex items-center justify-between">
                         <span>
@@ -498,7 +506,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
                       <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
                         <th className="p-2.5">Data</th>
                         <th className="p-2.5">NF</th>
-                        <th className="p-2.5">Histórico / Fornecedor</th>
+                        <th className="p-2.5">Histórico / {counterpartyLabel}</th>
                         <th className="p-2.5 text-right">Valor Nominal</th>
                       </tr>
                     </thead>

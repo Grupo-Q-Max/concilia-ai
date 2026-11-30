@@ -168,7 +168,7 @@ def infer_headerless_mapping(df):
     return None
 
 
-def read_opening(path, initial=None, column_mapping=None, header_row=None):
+def read_opening(path, initial=None, column_mapping=None, header_row=None, account_type="PAYABLE"):
     dfs = []
     try:
         with warnings.catch_warnings():
@@ -290,17 +290,25 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None):
                     final_val = val_deb
                 elif val_num > 0:
                     final_val = val_num
-                    is_entrada = bool(re.search(r'\b(?:entrada|aquisicao|provisao|fatura|duplicata|compra)\b', h_norm))
-                    is_pagto = bool(re.search(r'\b(?:pagto|pgto|pagamento|pago|devolucao|debito|estorno)\b', h_norm))
-                    if is_entrada and not is_pagto:
-                        sign = -1
-                    elif is_pagto:
-                        sign = 1
+                    if account_type == "RECEIVABLE":
+                        is_rec = bool(re.search(r'\b(?:recebimento|recebto|rec|baixa|ted|pix)\b', h_norm))
+                        is_serv = bool(re.search(r'\b(?:servico|prestacao|faturamento|emissao|venda|nf|nota)\b', h_norm))
+                        if is_rec and not is_serv:
+                            sign = -1
+                        else:
+                            sign = 1
                     else:
-                        sign = -1
+                        is_entrada = bool(re.search(r'\b(?:entrada|aquisicao|provisao|fatura|duplicata|compra)\b', h_norm))
+                        is_pagto = bool(re.search(r'\b(?:pagto|pgto|pagamento|pago|devolucao|debito|estorno)\b', h_norm))
+                        if is_entrada and not is_pagto:
+                            sign = -1
+                        elif is_pagto:
+                            sign = 1
+                        else:
+                            sign = -1
                 elif val_num < 0:
                     final_val = abs(val_num)
-                    sign = -1
+                    sign = -1 if account_type != "RECEIVABLE" else 1
                 else:
                     continue
 
@@ -404,8 +412,8 @@ def inspect_opening_spreadsheet(path, custom_header_row=None):
     }
 
 
-def validate_opening_spreadsheet(path, header_row, column_mapping, job_initial_balance='0.00'):
-    rows = read_opening(path, column_mapping=column_mapping, header_row=header_row)
+def validate_opening_spreadsheet(path, header_row, column_mapping, job_initial_balance='0.00', account_type="PAYABLE"):
+    rows = read_opening(path, column_mapping=column_mapping, header_row=header_row, account_type=account_type)
     if not rows:
         raise ValueError('Nenhum lançamento válido encontrado com o mapeamento informado.')
 

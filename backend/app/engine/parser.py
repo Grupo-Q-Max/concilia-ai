@@ -366,6 +366,7 @@ def parse_accounting_ledger(
     period = ""
     account_code = ""
     initial_balance = Decimal('0.00')
+    raw_initial_balance_str = ""
     has_explicit_initial_balance = False
     
 
@@ -422,6 +423,7 @@ def parse_accounting_ledger(
             has_explicit_initial_balance = True
             for cell in df.iloc[i].values:
                 if pd.notna(cell) and str(cell).strip() not in ['', 'SALDO ANTERIOR']:
+                    raw_initial_balance_str = str(cell).strip()
                     initial_balance = parse_currency(cell)
                     break
 
@@ -553,15 +555,38 @@ def parse_accounting_ledger(
             "A importacao nao pode ser validada."
         )
 
+    from app.engine.context_detector import detect_accounting_context
+    raw_header_text = " ".join(
+        str(x) for x in df.iloc[:min(header_idx + 5, len(df))].values.flatten()
+        if pd.notna(x) and str(x).strip()
+    )
+    context = detect_accounting_context(
+        metadata={
+            "account_code": account_code,
+            "company_name": company_name,
+            "initial_balance": initial_balance,
+            "raw_initial_balance": raw_initial_balance_str,
+        },
+        transactions=transactions,
+        raw_header_text=raw_header_text,
+    )
+
     return {
         "metadata": {
             "company_name": company_name or "EMPRESA NÃO IDENTIFICADA",
             "cnpj": cnpj or "N/D",
             "period": period or "N/D",
-            "account_code": account_code or "2.1.30.100.000 (Fornecedores)",
+            "account_code": account_code or ("1.1.20.100.000 (Clientes)" if context["account_type"] == "RECEIVABLE" else "2.1.30.100.000 (Fornecedores)"),
             "initial_balance": initial_balance,
             "has_explicit_initial_balance": has_explicit_initial_balance,
-            "final_reported_balance": final_reported_balance
+            "final_reported_balance": final_reported_balance,
+            "account_type": context["account_type"],
+            "account_nature": context["account_nature"],
+            "counterparty_label": context["counterparty_label"],
+            "counterparty_plural": context["counterparty_plural"],
+            "invoice_label": context["invoice_label"],
+            "payment_label": context["payment_label"],
+            "context_info": context,
         },
         "transactions": transactions
     }

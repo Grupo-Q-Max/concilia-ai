@@ -53,7 +53,8 @@ def v5_supplier(value):
         r"\b(?:AQUISICAO|CONFORME|NOTA|FISCAL|"
         r"PAGAMENTO|PAGTO|PGTO|PAGO|VSP|OUTROS|"
         r"ENTRADA|PROVISAO|VALOR|RECOLHIDO|CRF|CSRF|IRRF|ISS|ISSQN|INSS|PIS|COFINS|CSLL|PCC|"
-        r"CONTRATO|GERENCIAMENTO|ITENS|REF)\b",
+        r"CONTRATO|GERENCIAMENTO|ITENS|REF|"
+        r"RECEBIMENTO|RECEBTO|REC|SERVICOS|PRESTADOS|PRESTACAO|FATURAMENTO|CLIENTE|CLIENTES|EMISSAO)\b",
         " ",
         text
     )
@@ -142,33 +143,35 @@ def v5_fiscal_equivalent(a, b):
     return v5_supplier_match(a, b)
 
 
-def v5_exact_pass(job_id, transactions, reconciliations):
+def v5_exact_pass(job_id, transactions, reconciliations, account_type="PAYABLE"):
     # CONCILIA_V5_FISCAL_REVIEW_30A2A
     # Equivalencia fiscal exige aprovacao humana.
+    inv_type = "DEBIT" if account_type == "RECEIVABLE" else "CREDIT"
+    pay_type = "CREDIT" if account_type == "RECEIVABLE" else "DEBIT"
     for mode in ("NF", "SUPPLIER"):
-        credits = [
+        invoices = [
             t for t in transactions
-            if t["trans_type"] == "CREDIT"
+            if t["trans_type"] == inv_type
             and t["remaining_amount"] > 0
             and not t.get("is_duplicate")
         ]
 
-        debits = [
+        payments = [
             t for t in transactions
-            if t["trans_type"] == "DEBIT"
+            if t["trans_type"] == pay_type
             and t["remaining_amount"] > 0
             and not t.get("is_duplicate")
         ]
 
-        debits_by_amount = {}
-        for d in debits:
-            debits_by_amount.setdefault(d["remaining_amount"], []).append(d)
+        payments_by_amount = {}
+        for d in payments:
+            payments_by_amount.setdefault(d["remaining_amount"], []).append(d)
 
         candidates = {}
         reverse = {}
 
-        for c in credits:
-            for d in debits_by_amount.get(c["remaining_amount"], ()):
+        for c in invoices:
+            for d in payments_by_amount.get(c["remaining_amount"], ()):
                 a = v5_reference(c)
                 b = v5_reference(d)
 
@@ -188,7 +191,7 @@ def v5_exact_pass(job_id, transactions, reconciliations):
                 candidates.setdefault(c["id"], []).append(d)
                 reverse.setdefault(d["id"], []).append(c)
 
-        for c in credits:
+        for c in invoices:
             options = candidates.get(c["id"], [])
 
             if len(options) != 1:
@@ -209,16 +212,17 @@ def v5_exact_pass(job_id, transactions, reconciliations):
                 t["remaining_amount"] -= value
                 t["status"] = "CONCILIADO"
 
+            counterparty_txt = "Cliente" if account_type == "RECEIVABLE" else "Fornecedor"
             reason = (
                 "NF normalizada e valor identico"
                 if mode == "NF"
-                else "Fornecedor compativel e valor identico; NF ausente"
+                else f"{counterparty_txt} compativel e valor identico; NF ausente"
             )
 
             if mode == "FISCAL":
                 reason = (
-                    "Equivalencia fiscal de numeracao; "
-                    "fornecedor compativel e valor identico"
+                    f"Equivalencia fiscal de numeracao; "
+                    f"{counterparty_txt.lower()} compativel e valor identico"
                 )
 
             reconciliations.append({
@@ -665,7 +669,7 @@ def v5_reserve_overallocated_groups(transactions):
     return active, pending
 
 
-def v5_validate_allocations(transactions, reconciliations):
+def v5_validate_allocations(transactions, reconciliations, account_type="PAYABLE"):
 
     from collections import defaultdict
 
@@ -686,6 +690,9 @@ def v5_validate_allocations(transactions, reconciliations):
 
     pairs = set()
     record_ids = set()
+
+    expected_inv_type = "DEBIT" if account_type == "RECEIVABLE" else "CREDIT"
+    expected_pay_type = "CREDIT" if account_type == "RECEIVABLE" else "DEBIT"
 
     for r in reconciliations:
 
@@ -709,20 +716,21 @@ def v5_validate_allocations(transactions, reconciliations):
                 "Reconciliation references missing transaction"
             )
 
-        credit = by_id[cid]
-        debit = by_id[did]
+        inv = by_id[cid]
+        pay = by_id[did]
+
+        if r.get("match_type") != "REVERSAL":
+            if (
+                inv["trans_type"] != expected_inv_type
+                or pay["trans_type"] != expected_pay_type
+            ):
+                raise ValueError(
+                    "Invalid reconciliation direction"
+                )
 
         if (
-            credit["trans_type"] != "CREDIT"
-            or debit["trans_type"] != "DEBIT"
-        ):
-            raise ValueError(
-                "Invalid reconciliation direction"
-            )
-
-        if (
-            credit.get("job_id") != debit.get("job_id")
-            or r.get("job_id") != credit.get("job_id")
+            inv.get("job_id") != pay.get("job_id")
+            or r.get("job_id") != inv.get("job_id")
         ):
             raise ValueError(
                 "Cross-document reconciliation"
@@ -779,11 +787,15 @@ def v5_validate_allocations(transactions, reconciliations):
 
 def run_reconciliation(
     job_id: str,
-    raw_transactions: List[Dict[str, Any]]
+    raw_transactions: List[Dict[str, Any]],
+    account_type: str = "PAYABLE"
 ) -> Dict[str, Any]:
     """
     Executes multi-pass deterministic reconciliation over raw transactions.
     Rules and tolerances are dynamically loaded from user settings.
+    Respects account_type:
+    - PAYABLE: Invoices are CREDIT, Payments are DEBIT.
+    - RECEIVABLE: Invoices are DEBIT, Payments are CREDIT.
     """
     settings = load_settings()
     cent_tol = Decimal(str(settings.get("cent_tolerance", 0.05)))
@@ -796,6 +808,9 @@ def run_reconciliation(
     enable_reversals = settings.get("enable_reversals", True)
     enable_duplicates = settings.get("enable_duplicate_detection", True)
 
+    inv_trans_type = "DEBIT" if account_type == "RECEIVABLE" else "CREDIT"
+    pay_trans_type = "CREDIT" if account_type == "RECEIVABLE" else "DEBIT"
+
     # 1. Initialize transactions with tracking fields and unique IDs
     transactions: List[Dict[str, Any]] = []
     for i, t in enumerate(raw_transactions):
@@ -807,14 +822,14 @@ def run_reconciliation(
             "row_index": t.get("row_index", i),
             "trans_date": t["trans_date"],
             "history": t["history"],
-            "trans_type": t["trans_type"], # CREDIT (Invoice) or DEBIT (Payment)
+            "trans_type": t["trans_type"], # CREDIT (Invoice if Payable, Payment if Receivable)
             "amount": amt,
             "reported_balance": t.get("reported_balance"),
             "extracted_nf": t.get("extracted_nf"),
             "extracted_supplier": t.get("extracted_supplier"),
             "cleaned_supplier": t.get("cleaned_supplier"),
             "category": t.get("category"),
-            "status": "EM_ABERTO" if t["trans_type"] == "CREDIT" else "SEM_PROVISAO",
+            "status": "EM_ABERTO" if t["trans_type"] == inv_trans_type else "SEM_PROVISAO",
             "matched_amount": Decimal('0.00'),
             "remaining_amount": amt,
             "is_reversal": 0,
@@ -942,7 +957,7 @@ def run_reconciliation(
 
     # 3. PASS 1: Intelligent exact matching V5
     if enable_exact:
-        v5_exact_pass(job_id, transactions, reconciliations)
+        v5_exact_pass(job_id, transactions, reconciliations, account_type=account_type)
 
     credits_by_nf = {}
     debits_by_nf = {}
@@ -989,16 +1004,19 @@ def run_reconciliation(
                     deb["remaining_amount"] = Decimal('0.00')
                     deb["status"] = "DIVERGENCIA_CENTAVOS"
                     
+                    inv_tx = deb if account_type == "RECEIVABLE" else cred
+                    pay_tx = cred if account_type == "RECEIVABLE" else deb
+
                     reconciliations.append({
                         "id": str(uuid.uuid4()),
                         "job_id": job_id,
                         "match_type": "CENT_DIFFERENCE",
-                        "invoice_trans_id": cred["id"],
-                        "payment_trans_id": deb["id"],
+                        "invoice_trans_id": inv_tx["id"],
+                        "payment_trans_id": pay_tx["id"],
                         "nf": nf,
-                        "supplier": cred["extracted_supplier"] or deb["extracted_supplier"],
-                        "invoice_amount": str(cred["amount"]),
-                        "payment_amount": str(deb["amount"]),
+                        "supplier": inv_tx["extracted_supplier"] or pay_tx["extracted_supplier"],
+                        "invoice_amount": str(inv_tx["amount"]),
+                        "payment_amount": str(pay_tx["amount"]),
                         "reconciled_amount": str(matched_val),
                         "difference": str(signed_diff),
                         "confidence_score": 0.98,
@@ -1007,7 +1025,7 @@ def run_reconciliation(
                             f"Conciliado com tolerância de centavos (Diferença: R$ {signed_diff:+.2f}). "
                             f"Crédito: R$ {cred['amount']} vs Débito: R$ {deb['amount']}."
                         ),
-                        "created_at": deb["trans_date"]
+                        "created_at": pay_tx["trans_date"]
                     })
 
     # 5. PASS 3: Partial and Grouped Payments for same NF
@@ -1038,22 +1056,25 @@ def run_reconciliation(
                     cred["status"] = "CONCILIADO" if cred["remaining_amount"] == 0 else "PARCIAL"
                     deb["status"] = "CONCILIADO" if deb["remaining_amount"] == 0 else "PARCIAL"
                     
+                    inv_tx = deb if account_type == "RECEIVABLE" else cred
+                    pay_tx = cred if account_type == "RECEIVABLE" else deb
+
                     reconciliations.append({
                         "id": str(uuid.uuid4()),
                         "job_id": job_id,
                         "match_type": "GROUPED",
-                        "invoice_trans_id": cred["id"],
-                        "payment_trans_id": deb["id"],
+                        "invoice_trans_id": inv_tx["id"],
+                        "payment_trans_id": pay_tx["id"],
                         "nf": nf,
-                        "supplier": cred["extracted_supplier"] or deb["extracted_supplier"],
-                        "invoice_amount": str(cred["amount"]),
-                        "payment_amount": str(deb["amount"]),
+                        "supplier": inv_tx["extracted_supplier"] or pay_tx["extracted_supplier"],
+                        "invoice_amount": str(inv_tx["amount"]),
+                        "payment_amount": str(pay_tx["amount"]),
                         "reconciled_amount": str(alloc),
                         "difference": "0.00",
                         "confidence_score": 0.95,
                         "status": "CONFIRMED",
                         "match_notes": f"Baixa agrupada/parcial por NF {nf}.",
-                        "created_at": deb["trans_date"]
+                        "created_at": pay_tx["trans_date"]
                     })
         elif enable_partial:
             for cred in c_list:
@@ -1069,28 +1090,31 @@ def run_reconciliation(
                     cred["status"] = "CONCILIADO" if cred["remaining_amount"] == 0 else "PARCIAL"
                     deb["status"] = "CONCILIADO" if deb["remaining_amount"] == 0 else "PARCIAL"
                     
+                    inv_tx = deb if account_type == "RECEIVABLE" else cred
+                    pay_tx = cred if account_type == "RECEIVABLE" else deb
+
                     reconciliations.append({
                         "id": str(uuid.uuid4()),
                         "job_id": job_id,
                         "match_type": "PARTIAL",
-                        "invoice_trans_id": cred["id"],
-                        "payment_trans_id": deb["id"],
+                        "invoice_trans_id": inv_tx["id"],
+                        "payment_trans_id": pay_tx["id"],
                         "nf": nf,
-                        "supplier": cred["extracted_supplier"] or deb["extracted_supplier"],
-                        "invoice_amount": str(cred["amount"]),
-                        "payment_amount": str(deb["amount"]),
+                        "supplier": inv_tx["extracted_supplier"] or pay_tx["extracted_supplier"],
+                        "invoice_amount": str(inv_tx["amount"]),
+                        "payment_amount": str(pay_tx["amount"]),
                         "reconciled_amount": str(alloc),
                         "difference": str(cred["amount"] - deb["amount"]),
                         "confidence_score": 0.90,
                         "status": "CONFIRMED",
-                        "match_notes": f"Amortização parcial de título via NF {nf}. Saldo restante: R$ {cred['remaining_amount']}.",
-                        "created_at": deb["trans_date"]
+                        "match_notes": f"Amortização parcial de título via NF {nf}. Saldo restante: R$ {inv_tx['remaining_amount']}.",
+                        "created_at": pay_tx["trans_date"]
                     })
 
 
     # 6. PASS 4: Reevaluate remaining exact candidates
     if enable_exact:
-        v5_exact_pass(job_id, transactions, reconciliations)
+        v5_exact_pass(job_id, transactions, reconciliations, account_type=account_type)
 
     # Restore every reserved transaction to accounting totals.
     transactions.extend(v5_reserved)
@@ -1102,7 +1126,8 @@ def run_reconciliation(
     # 7. Final status updates for remaining open items
     for t in transactions:
         if t["remaining_amount"] > 0:
-            if t["trans_type"] == "CREDIT":
+            is_inv = t["trans_type"] == inv_trans_type
+            if is_inv:
                 t["status"] = "PARCIAL" if t["matched_amount"] > 0 else "EM_ABERTO"
             else:
                 t["status"] = "PARCIAL" if t["matched_amount"] > 0 else "SEM_PROVISAO"
@@ -1148,7 +1173,8 @@ def run_reconciliation(
 
     v5_validate_allocations(
         transactions,
-        reconciliations
+        reconciliations,
+        account_type=account_type
     )
 
     # 8. Compute Summary KPIs
@@ -1156,7 +1182,7 @@ def run_reconciliation(
     tot_debits = sum((t["amount"] for t in transactions if t["trans_type"] == "DEBIT"), Decimal('0.00'))
     tot_reconciled = sum((Decimal(r["reconciled_amount"]) for r in reconciliations), Decimal('0.00'))
     
-    open_invoices = [t for t in transactions if t["trans_type"] == "CREDIT" and t["remaining_amount"] > 0]
+    open_invoices = [t for t in transactions if t["trans_type"] == inv_trans_type and t["remaining_amount"] > 0]
     tot_open_val = sum((t["remaining_amount"] for t in open_invoices), Decimal('0.00'))
     
     divergences = [r for r in reconciliations if r["match_type"] == "CENT_DIFFERENCE"]
@@ -1164,17 +1190,21 @@ def run_reconciliation(
     
     unmapped_debits = [
         t for t in transactions
-        if t["trans_type"] == "DEBIT"
+        if t["trans_type"] == pay_trans_type
         and t["remaining_amount"] > 0
     ]
     tot_unmapped_debits = sum((t["remaining_amount"] for t in unmapped_debits), Decimal('0.00'))
     
     # Composição do Saldo Final
-    # Na ausência de saldo anterior (ou quando saldo anterior = 0),
-    # o saldo final exercido é rigorosamente composto por:
-    # (+) Notas em Aberto
-    # (+) Divergências de Centavos
-    # (-) Débitos/Pagamentos sem provisão
+    if account_type == "RECEIVABLE":
+        composed_final = str(tot_open_val + tot_cent_diff - tot_unmapped_debits)
+        period_net_movement = str(tot_debits - tot_credits)
+        rate_base = tot_debits
+    else:
+        composed_final = str(tot_unmapped_debits - tot_open_val - tot_cent_diff)
+        period_net_movement = str(tot_credits - tot_debits)
+        rate_base = tot_credits
+
     balance_composition = {
         "open_invoices_total": str(tot_open_val),
         "open_invoices_count": len(open_invoices),
@@ -1182,17 +1212,17 @@ def run_reconciliation(
         "cent_differences_count": len(divergences),
         "unmapped_debits_total": str(tot_unmapped_debits),
         "unmapped_debits_count": len(unmapped_debits),
-        "composed_final_balance": str(tot_unmapped_debits - tot_open_val - tot_cent_diff),
-        "period_net_movement": str(tot_debits - tot_credits)
+        "composed_final_balance": composed_final,
+        "period_net_movement": period_net_movement
     }
     
     summary = {
         "total_transactions": len(transactions),
-        "total_invoices_count": len([t for t in transactions if t["trans_type"] == "CREDIT"]),
-        "total_payments_count": len([t for t in transactions if t["trans_type"] == "DEBIT"]),
+        "total_invoices_count": len([t for t in transactions if t["trans_type"] == inv_trans_type]),
+        "total_payments_count": len([t for t in transactions if t["trans_type"] == pay_trans_type]),
         "total_credits_value": str(tot_credits),
         "total_debits_value": str(tot_debits),
-        "period_net_movement": str(tot_debits - tot_credits),
+        "period_net_movement": period_net_movement,
         "total_reconciled_value": str(tot_reconciled),
         "reconciled_count": len([r for r in reconciliations if r["match_type"] == "EXACT_1_TO_1"]),
         "cent_differences_count": len(divergences),
@@ -1201,7 +1231,7 @@ def run_reconciliation(
         "open_invoices_count": len(open_invoices),
         "total_open_value": str(tot_open_val),
         "unreconciled_payments_count": len(unmapped_debits),
-        "reconciliation_rate_pct": round(float(tot_reconciled / tot_credits * 100) if tot_credits else 0.0, 2),
+        "reconciliation_rate_pct": round(float(tot_reconciled / rate_base * 100) if rate_base else 0.0, 2),
         "balance_composition": balance_composition
     }
 

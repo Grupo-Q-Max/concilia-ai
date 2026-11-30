@@ -22,6 +22,7 @@ import { displayNf } from "@/components/SmartSuggestions";
 interface ManualMatchModalProps {
   openInvoices: Transaction[];
   unmappedPayments: Transaction[];
+  accountType?: "RECEIVABLE" | "PAYABLE" | string;
   // CONCILIA_V5_MANUAL_UI_30A3C4A
   onConfirmMatch: (
     invId: string,
@@ -34,8 +35,10 @@ interface ManualMatchModalProps {
 export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
   openInvoices,
   unmappedPayments,
+  accountType = "PAYABLE",
   onConfirmMatch
 }) => {
+  const isReceivable = accountType === "RECEIVABLE";
   const [selectedInv, setSelectedInv] = useState<string | null>(null);
   const [selectedPay, setSelectedPay] = useState<string | null>(null);
   
@@ -252,7 +255,9 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
             <span>Conciliação Manual Assistida</span>
           </h3>
           <p className="text-xs text-slate-500 mt-1">
-            Selecione uma nota de provisão em aberto e um pagamento pendente para efetuar a baixa manual controlada.
+            {isReceivable
+              ? "Selecione uma nota/faturamento a receber e um recebimento pendente para efetuar a baixa manual controlada."
+              : "Selecione uma nota de provisão em aberto e um pagamento pendente para efetuar a baixa manual controlada."}
           </p>
         </div>
 
@@ -308,11 +313,11 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
 
       {/* Grid de Seleção */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        {/* Coluna 1: Notas Fiscais em Aberto */}
+        {/* Coluna 1: Notas Fiscais em Aberto / Faturamento a Receber */}
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <h4 className="text-xs font-bold uppercase tracking-wider text-amber-900 flex items-center space-x-1.5">
-              <span>1. Notas Fiscais em Aberto</span>
+              <span>{isReceivable ? "1. Faturamento / Notas a Receber" : "1. Notas Fiscais em Aberto"}</span>
               <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">
                 {filteredInvoices.length} de {openInvoices.length}
               </span>
@@ -324,7 +329,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="Buscar por NF, fornecedor ou valor..."
+              placeholder={isReceivable ? "Buscar por NF, cliente ou valor..." : "Buscar por NF, fornecedor ou valor..."}
               value={searchInv}
               onChange={(e) => setSearchInv(e.target.value)}
               className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500 bg-slate-50/50"
@@ -405,23 +410,23 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
           </div>
         </div>
 
-        {/* Coluna 2: Pagamentos Pendentes */}
+        {/* Coluna 2: Pagamentos / Recebimentos Pendentes */}
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <h4 className="text-xs font-bold uppercase tracking-wider text-blue-900 flex items-center space-x-1.5">
-              <span>2. Pagamentos Pendentes</span>
+              <span>{isReceivable ? "2. Recebimentos Pendentes" : "2. Pagamentos Pendentes"}</span>
               <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-blue-100 text-blue-800">
                 {filteredPayments.length} de {unmappedPayments.length}
               </span>
             </h4>
           </div>
 
-          {/* Campo de Busca de Pagamentos */}
+          {/* Campo de Busca de Pagamentos / Recebimentos */}
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="Buscar por fornecedor, histórico ou valor..."
+              placeholder={isReceivable ? "Buscar por cliente, histórico ou valor..." : "Buscar por fornecedor, histórico ou valor..."}
               value={searchPay}
               onChange={(e) => setSearchPay(e.target.value)}
               className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-slate-50/50"
@@ -431,7 +436,9 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
           <div className="max-h-96 overflow-y-auto space-y-2 pr-1 border border-slate-200 rounded-lg p-2 bg-slate-50">
             {filteredPayments.length === 0 ? (
               <div className="p-8 text-center text-slate-400 text-xs">
-                {filterSameAmount ? "Nenhum pagamento com valor idêntico às notas em aberto." : "Nenhum pagamento sem provisão pendente."}
+                {isReceivable
+                  ? (filterSameAmount ? "Nenhum recebimento com valor idêntico às notas em aberto." : "Nenhum recebimento sem nota pendente.")
+                  : (filterSameAmount ? "Nenhum pagamento com valor idêntico às notas em aberto." : "Nenhum pagamento sem provisão pendente.")}
               </div>
             ) : (
               filteredPayments.map((pay) => {

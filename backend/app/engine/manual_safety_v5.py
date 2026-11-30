@@ -103,7 +103,7 @@ def validate_manual_transaction_v5(transaction):
     }
 
 
-def validate_manual_links_v5(conn, job_id, transaction):
+def validate_manual_links_v5(conn, job_id, transaction, account_type=None):
 
     t = dict(transaction)
 
@@ -117,21 +117,34 @@ def validate_manual_links_v5(conn, job_id, transaction):
             "Lancamento pertence a outro documento."
         )
 
-    if t["trans_type"] == "CREDIT":
+    if account_type is None:
+        j_row = conn.execute("SELECT account_type FROM jobs WHERE id=?", (job_id,)).fetchone()
+        account_type = j_row["account_type"] if j_row and "account_type" in j_row.keys() else "PAYABLE"
 
-        field = "invoice_trans_id"
-        opposite = "payment_trans_id"
-        opposite_type = "DEBIT"
-
-    elif t["trans_type"] == "DEBIT":
-
-        field = "payment_trans_id"
-        opposite = "invoice_trans_id"
-        opposite_type = "CREDIT"
-
+    if account_type == "RECEIVABLE":
+        if t["trans_type"] == "DEBIT":
+            field = "invoice_trans_id"
+            opposite = "payment_trans_id"
+            opposite_type = "CREDIT"
+        elif t["trans_type"] == "CREDIT":
+            field = "payment_trans_id"
+            opposite = "invoice_trans_id"
+            opposite_type = "DEBIT"
+        else:
+            raise ValueError("Natureza contabil invalida.")
+        pay_type = "CREDIT"
     else:
-
-        raise ValueError("Natureza contabil invalida.")
+        if t["trans_type"] == "CREDIT":
+            field = "invoice_trans_id"
+            opposite = "payment_trans_id"
+            opposite_type = "DEBIT"
+        elif t["trans_type"] == "DEBIT":
+            field = "payment_trans_id"
+            opposite = "invoice_trans_id"
+            opposite_type = "CREDIT"
+        else:
+            raise ValueError("Natureza contabil invalida.")
+        pay_type = "DEBIT"
 
     records = conn.execute(
         f"""
@@ -192,7 +205,7 @@ def validate_manual_links_v5(conn, job_id, transaction):
 
         total += amount
 
-    if t["trans_type"] == "DEBIT":
+    if t["trans_type"] == pay_type:
 
         opening_links = conn.execute(
             """

@@ -331,6 +331,7 @@ export default function Home() {
         <Sidebar
           currentTab={currentTab}
           onSelectTab={setCurrentTab}
+          accountType={jobSummary?.job?.account_type || "PAYABLE"}
           counts={counts}
         />
 
@@ -428,6 +429,7 @@ export default function Home() {
                 onRefresh={refreshActiveJob}
                 initialBalance={jobSummary?.job?.initial_balance}
                 composition={jobSummary?.summary?.composition_v3}
+                accountType={jobSummary?.job?.account_type || "PAYABLE"}
             />
         )}
         <details className="rounded-2xl border border-slate-200 bg-white p-5">
@@ -438,6 +440,7 @@ export default function Home() {
                 <ManualMatchModal
                   openInvoices={openItems}
                   unmappedPayments={divergencesData?.unmapped_debits || []}
+                  accountType={jobSummary?.job?.account_type || "PAYABLE"}
                   onConfirmMatch={handleManualMatchConfirm}
                 />
             </div>

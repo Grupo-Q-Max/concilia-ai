@@ -18,6 +18,8 @@ export interface JobData {
   total_debits: string;
   period_net_movement: string;
   status: string;
+  account_type?: "RECEIVABLE" | "PAYABLE";
+  counterparty_label?: string;
   math_validation_status: string;
   math_explanation?: any;
   summary: any;

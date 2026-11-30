@@ -18,6 +18,8 @@ class JobSummaryResponse(BaseModel):
     total_debits: str
     period_net_movement: str
     status: str
+    account_type: Optional[str] = "PAYABLE"
+    counterparty_label: Optional[str] = "Fornecedor"
     math_validation_status: str
     math_explanation: Optional[Dict[str, Any]] = None
     summary: Dict[str, Any]

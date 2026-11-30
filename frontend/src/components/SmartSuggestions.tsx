@@ -54,6 +54,7 @@ interface Props {
     onRefresh: () => Promise<void>;
     initialBalance?: string;
     composition?: any;
+    accountType?: string;
 }
 
 const money = (value: string | number) =>
@@ -119,8 +120,10 @@ export const displayNf = (nf?: string, history?: string): string => {
 };
 
 export default function SmartSuggestions({
-    jobId, onRefresh, revision, initialBalance, composition
+    jobId, onRefresh, revision, initialBalance, composition, accountType = "PAYABLE"
 }: Props) {
+    const isReceivable = accountType === "RECEIVABLE";
+    const counterpartyLabel = isReceivable ? "Cliente" : "Fornecedor";
 
     const [subTab, setSubTab] = useState<"current" | "opening">("current");
     const [items, setItems] = useState<Suggestion[]>([]);
@@ -445,6 +448,7 @@ export default function SmartSuggestions({
                     jobId={jobId}
                     initialBalance={initialBalance || "0.00"}
                     composition={composition}
+                    accountType={accountType}
                     onRefresh={onRefresh}
                 />
             ) : (
@@ -517,7 +521,7 @@ export default function SmartSuggestions({
                         <input
                             value={search}
                             onChange={e => setSearch(e.target.value)}
-                            placeholder="Buscar NF ou fornecedor"
+                            placeholder={`Buscar NF ou ${counterpartyLabel.toLowerCase()}`}
                             className="w-full bg-transparent text-sm outline-none placeholder:text-slate-400"
                         />
                     </div>
@@ -755,7 +759,7 @@ export default function SmartSuggestions({
                 const isExpanded = expandedIds.has(s.id);
                 const isThisApproving = approvingId === s.id;
                 const nfDisplay = displayNf(s.invoice_nf, s.invoice_history);
-                const supplierName = s.invoice_supplier || s.payment_supplier || s.invoice_history || "Sem fornecedor identificado";
+                const supplierName = s.invoice_supplier || s.payment_supplier || s.invoice_history || `Sem ${counterpartyLabel.toLowerCase()} identificado`;
 
                 return (
                     <article
@@ -907,7 +911,7 @@ export default function SmartSuggestions({
                                                 </span>
                                             </div>
                                             <p className="text-sm font-semibold text-slate-800">
-                                                {t.supplier || "Fornecedor nao identificado"}
+                                                {t.supplier || `${counterpartyLabel} nao identificado`}
                                             </p>
                                             <p className="text-xs text-slate-500">
                                                 {t.date ? formatDate(t.date) : "Sem data"}

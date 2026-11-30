@@ -38,6 +38,7 @@ type Props = {
   jobId: string;
   initialBalance: string;
   composition: any;
+  accountType?: string;
   onRefresh: () => Promise<void>;
 };
 
@@ -59,8 +60,12 @@ export default function OpeningReconciliation({
   jobId,
   initialBalance,
   composition,
+  accountType = "PAYABLE",
   onRefresh
 }: Props) {
+  const isReceivable = accountType === "RECEIVABLE";
+  const counterpartyLabel = isReceivable ? "Cliente" : "Fornecedor";
+  const paymentLabel = isReceivable ? "Recebimento" : "Pagamento";
 
   const [data, setData] = useState<OpeningDataV5 | null>(null);
   const [payments, setPayments] = useState<Transaction[]>([]);
@@ -441,7 +446,7 @@ export default function OpeningReconciliation({
             Conciliacao entre exercicios
           </h3>
           <p className="text-xs text-slate-500">
-            Notas anteriores e pagamentos do exercicio atual.
+            Notas anteriores e {paymentLabel.toLowerCase()}s do exercício atual.
           </p>
         </div>
 
@@ -479,10 +484,10 @@ export default function OpeningReconciliation({
           </div>
           <div>
             <h4 className="font-bold text-slate-800 text-base">
-              Anexar Planilha de Saldo Anterior do Fornecedor
+              Anexar Planilha de Saldo Anterior ({counterpartyLabel}s)
             </h4>
             <p className="text-xs text-slate-500 max-w-lg mx-auto mt-1">
-              Envie a planilha de títulos anteriores (.xls, .xlsx, .csv). O sistema fará o cruzamento inteligente com os pagamentos do razão atual e listará as baixas para aprovação.
+              Envie a planilha de títulos anteriores (.xls, .xlsx, .csv). O sistema fará o cruzamento inteligente com os {paymentLabel.toLowerCase()}s do razão atual e listará as baixas para aprovação.
             </p>
           </div>
           <div className="pt-2">
@@ -547,7 +552,7 @@ export default function OpeningReconciliation({
 
                 <thead>
                   <tr className="text-left">
-                    {["NF", "Fornecedor / Historico", "Original", "Baixado", "Residual", "Status"].map(h => (
+                    {["NF", `${counterpartyLabel} / Histórico`, "Original", "Baixado", "Residual", "Status"].map(h => (
                       <th key={h} className="p-2">{h}</th>
                     ))}
                   </tr>
@@ -583,7 +588,7 @@ export default function OpeningReconciliation({
 
               <input
                 value={search}
-                placeholder="Buscar NF ou fornecedor"
+                placeholder={`Buscar NF ou ${counterpartyLabel.toLowerCase()}`}
                 onChange={e => {
                   setSearch(e.target.value);
                   setLimit(30);
@@ -751,7 +756,7 @@ export default function OpeningReconciliation({
                 {item.current_conflict && (
                   <p className="text-amber-600 text-xs">
                     Existe uma nota do exercicio atual que
-                    tambem pode corresponder ao pagamento.
+                    tambem pode corresponder ao {paymentLabel.toLowerCase()}.
                   </p>
                 )}
 
@@ -760,7 +765,7 @@ export default function OpeningReconciliation({
                   <div className="border rounded-lg p-3 space-y-1">
 
                     <p className="text-xs text-slate-500">
-                      Provisao anterior
+                      {isReceivable ? "Título / NF anterior" : "Provisão anterior"}
                     </p>
 
                     <b>NF {displayNf(item.opening_nf || inv?.extracted_nf, inv?.history)}</b>
@@ -782,7 +787,7 @@ export default function OpeningReconciliation({
                   <div className="border rounded-lg p-3 space-y-1">
 
                     <p className="text-xs text-slate-500">
-                      Pagamento atual
+                      {paymentLabel} atual
                     </p>
 
                     <b>NF {displayNf(item.payment_nf || pay?.extracted_nf, pay?.history)}</b>
@@ -819,7 +824,7 @@ export default function OpeningReconciliation({
                   </div>
 
                   <div>
-                    <p className="text-xs">Pagamento residual</p>
+                    <p className="text-xs">{paymentLabel} residual</p>
                     <b>{fmt(item.payment_after)}</b>
                   </div>
 
@@ -867,6 +872,7 @@ export default function OpeningReconciliation({
         jobId={jobId}
         initialBalance={initialBalance}
         initialFile={selectedUploadFile}
+        accountType={accountType}
         onSuccess={async () => {
           await onRefresh();
           await load();

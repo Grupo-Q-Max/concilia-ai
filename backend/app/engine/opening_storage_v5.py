@@ -44,9 +44,13 @@ def opening_hash(rows):
     ).hexdigest()
 
 
-def opening_state(conn, job_id):
+def opening_state(conn, job_id, account_type=None):
 
     ensure_opening_storage(conn)
+
+    if account_type is None:
+        j_row = conn.execute("SELECT account_type FROM jobs WHERE id=?", (job_id,)).fetchone()
+        account_type = j_row["account_type"] if j_row and "account_type" in j_row.keys() else "PAYABLE"
 
     record = conn.execute(
         "SELECT payload FROM opening_compositions WHERE job_id=?",
@@ -96,12 +100,18 @@ def opening_state(conn, job_id):
         value = money(item["value"])
         matched = totals.get(index, Decimal("0.00"))
 
-        if matched and (value >= 0 or matched > abs(value)):
-            raise ValueError(
-                "Baixas excedem o saldo original da nota."
-            )
-
-        residual = value + matched
+        if account_type == "RECEIVABLE":
+            if matched and (value <= 0 or matched > value):
+                raise ValueError(
+                    "Baixas excedem o saldo original da nota."
+                )
+            residual = value - matched
+        else:
+            if matched and (value >= 0 or matched > abs(value)):
+                raise ValueError(
+                    "Baixas excedem o saldo original da nota."
+                )
+            residual = value + matched
 
         raw_nf = item.get("extracted_nf")
         if not raw_nf or str(raw_nf).strip() in ("S/N", "0"):
@@ -131,7 +141,10 @@ def opening_state(conn, job_id):
 
 def opening_suggestions(conn, job_id):
 
-    original, rows, links = opening_state(conn, job_id)
+    j_row = conn.execute("SELECT account_type FROM jobs WHERE id=?", (job_id,)).fetchone()
+    account_type = j_row["account_type"] if j_row and "account_type" in j_row.keys() else "PAYABLE"
+
+    original, rows, links = opening_state(conn, job_id, account_type=account_type)
 
     if original is None:
         return []
@@ -143,7 +156,7 @@ def opening_suggestions(conn, job_id):
         )
     ]
 
-    suggestions = opening_candidates(rows, transactions)
+    suggestions = opening_candidates(rows, transactions, account_type=account_type)
 
     existing = {
         (r["opening_index"], r["payment_trans_id"])
@@ -182,7 +195,10 @@ def register_opening_match(
 
     # Caller owns the transaction and must commit or rollback.
 
-    original, rows, links = opening_state(conn, job_id)
+    j_row = conn.execute("SELECT account_type FROM jobs WHERE id=?", (job_id,)).fetchone()
+    account_type = j_row["account_type"] if j_row and "account_type" in j_row.keys() else "PAYABLE"
+
+    original, rows, links = opening_state(conn, job_id, account_type=account_type)
 
     if original is None:
         raise ValueError("Planilha complementar nao anexada.")
@@ -195,8 +211,12 @@ def register_opening_match(
 
     inv = rows[opening_index]
 
-    if money(inv["value"]) >= 0:
-        raise ValueError("Nota anterior sem saldo credor.")
+    if account_type == "RECEIVABLE":
+        if money(inv["value"]) <= 0:
+            raise ValueError("Nota anterior sem saldo a receber.")
+    else:
+        if money(inv["value"]) >= 0:
+            raise ValueError("Nota anterior sem saldo credor.")
 
     pay_row = conn.execute(
         """
@@ -211,8 +231,10 @@ def register_opening_match(
 
     pay = dict(pay_row)
 
-    if pay["trans_type"] != "DEBIT":
-        raise ValueError("Lancamento nao e pagamento.")
+    expected_pay_type = "CREDIT" if account_type == "RECEIVABLE" else "DEBIT"
+    if pay["trans_type"] != expected_pay_type:
+        err_msg = "Lancamento nao e recebimento." if account_type == "RECEIVABLE" else "Lancamento nao e pagamento."
+        raise ValueError(err_msg)
 
     if pay.get("is_duplicate") or pay.get("is_reversal"):
         raise ValueError("Pagamento exige revisao.")
