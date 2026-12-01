@@ -155,33 +155,13 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
   const invObj = openInvoices.find((i) => i.id === selectedInv);
   const payObj = unmappedPayments.find((p) => p.id === selectedPay);
 
-  // Auto-sugestão ao clicar numa nota ou pagamento se tiver valor idêntico
+  // Seleção manual livre e independente: clicar em um lado NUNCA sobrescreve o que o usuário já escolheu do outro lado.
   const handleSelectInvoice = (invId: string) => {
-    setSelectedInv(invId);
-    const chosen = openInvoices.find((i) => i.id === invId);
-    if (chosen) {
-      const amt = parseFloat(String(chosen.remaining_amount || chosen.amount || "0")).toFixed(2);
-      const matchingPay = unmappedPayments.find(
-        (p) => parseFloat(String(p.remaining_amount || p.amount || "0")).toFixed(2) === amt
-      );
-      if (matchingPay) {
-        setSelectedPay(matchingPay.id);
-      }
-    }
+    setSelectedInv((prev) => (prev === invId ? null : invId));
   };
 
   const handleSelectPayment = (payId: string) => {
-    setSelectedPay(payId);
-    const chosen = unmappedPayments.find((p) => p.id === payId);
-    if (chosen) {
-      const amt = parseFloat(String(chosen.remaining_amount || chosen.amount || "0")).toFixed(2);
-      const matchingInv = openInvoices.find(
-        (i) => parseFloat(String(i.remaining_amount || i.amount || "0")).toFixed(2) === amt
-      );
-      if (matchingInv) {
-        setSelectedInv(matchingInv.id);
-      }
-    }
+    setSelectedPay((prev) => (prev === payId ? null : payId));
   };
 
   const handleMatch = async () => {
@@ -518,12 +498,24 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
             <div className="p-3.5 bg-amber-50/90 rounded-lg border border-amber-300 text-xs space-y-2">
               <div className="flex justify-between items-center font-bold text-amber-950 border-b border-amber-200 pb-1.5">
                 <span className="text-sm">Nota Fiscal: NF {displayNf(invObj.extracted_nf, invObj.history)}</span>
-                <span className="font-mono text-sm text-amber-900">{formatMoney(invObj.remaining_amount)}</span>
+                <div className="flex items-center space-x-2">
+                  <span className="font-mono text-sm text-amber-900">{formatMoney(invObj.remaining_amount)}</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedInv(null)}
+                    className="text-[10px] font-semibold text-amber-700 hover:text-amber-950 underline"
+                    title="Desmarcar esta nota"
+                  >
+                    desmarcar
+                  </button>
+                </div>
               </div>
-              <p className="font-semibold text-slate-800">{invObj.extracted_supplier || "Fornecedor não identificado"}</p>
+              <p className="font-semibold text-slate-800">{invObj.extracted_supplier || (isReceivable ? "Cliente não identificado" : "Fornecedor não identificado")}</p>
               <p className="text-[11px] text-slate-600">Data de Emissão: <strong className="font-mono">{invObj.trans_date}</strong></p>
               <div className="mt-1">
-                <span className="text-[10px] font-bold text-amber-900 uppercase tracking-wider">Histórico Integral da Provisão:</span>
+                <span className="text-[10px] font-bold text-amber-900 uppercase tracking-wider">
+                  {isReceivable ? "Histórico Integral da Nota:" : "Histórico Integral da Provisão:"}
+                </span>
                 <div className="mt-1 p-2 bg-white rounded border border-amber-200 font-mono text-[11px] text-slate-900 break-words whitespace-pre-wrap select-text leading-relaxed">
                   {invObj.history}
                 </div>
@@ -535,17 +527,29 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
             </div>
           )}
 
-          {/* Detalhes Pagamento Selecionado */}
+          {/* Detalhes Pagamento / Recebimento Selecionado */}
           {payObj ? (
             <div className="p-3.5 bg-blue-50/90 rounded-lg border border-blue-300 text-xs space-y-2">
               <div className="flex justify-between items-center font-bold text-blue-950 border-b border-blue-200 pb-1.5">
-                <span className="text-sm">Pagamento: Lançamento #{payObj.row_index}</span>
-                <span className="font-mono text-sm text-blue-900">{formatMoney(payObj.remaining_amount)}</span>
+                <span className="text-sm">{isReceivable ? "Recebimento" : "Pagamento"}: Lançamento #{payObj.row_index}</span>
+                <div className="flex items-center space-x-2">
+                  <span className="font-mono text-sm text-blue-900">{formatMoney(payObj.remaining_amount)}</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPay(null)}
+                    className="text-[10px] font-semibold text-blue-700 hover:text-blue-950 underline"
+                    title="Desmarcar este lançamento"
+                  >
+                    desmarcar
+                  </button>
+                </div>
               </div>
-              <p className="font-semibold text-slate-800">{payObj.extracted_supplier || "Sem fornecedor identificado"}</p>
-              <p className="text-[11px] text-slate-600">Data do Pagamento: <strong className="font-mono">{payObj.trans_date}</strong></p>
+              <p className="font-semibold text-slate-800">{payObj.extracted_supplier || "Sem nome identificado"}</p>
+              <p className="text-[11px] text-slate-600">{isReceivable ? "Data do Recebimento:" : "Data do Pagamento:"} <strong className="font-mono">{payObj.trans_date}</strong></p>
               <div className="mt-1">
-                <span className="text-[10px] font-bold text-blue-900 uppercase tracking-wider">Histórico Integral do Pagamento:</span>
+                <span className="text-[10px] font-bold text-blue-900 uppercase tracking-wider">
+                  {isReceivable ? "Histórico Integral do Recebimento:" : "Histórico Integral do Pagamento:"}
+                </span>
                 <div className="mt-1 p-2 bg-white rounded border border-blue-200 font-mono text-[11px] text-slate-900 break-words whitespace-pre-wrap select-text leading-relaxed">
                   {payObj.history}
                 </div>
@@ -553,7 +557,9 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
             </div>
           ) : (
             <div className="p-6 rounded-lg border-2 border-dashed border-blue-200 text-center text-blue-700 text-xs italic flex items-center justify-center">
-              Selecione um pagamento na coluna 2 para revisar os detalhes.
+              {isReceivable
+                ? "Selecione um recebimento na coluna 2 para revisar os detalhes."
+                : "Selecione um pagamento na coluna 2 para revisar os detalhes."}
             </div>
           )}
         </div>
