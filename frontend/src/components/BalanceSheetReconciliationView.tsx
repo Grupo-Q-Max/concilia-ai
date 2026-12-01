@@ -22,10 +22,12 @@ import {
   RotateCcw,
   Paperclip,
   Eye,
-  FolderArchive
+  FolderArchive,
+  X
 } from "lucide-react";
 import {
   uploadBalanceSheet,
+  uploadDywidagBalanceSheets,
   exportBalanceSheetExcel,
   exportBalanceSheetZip,
   getStoredAuthUser,
@@ -157,11 +159,27 @@ export default function BalanceSheetReconciliationView() {
   const [groupFilter, setGroupFilter] = useState<"ALL" | "1" | "2">("ALL");
   const [statusFilter, setStatusFilter] = useState<"ALL" | "PENDING" | "RECONCILED" | "NO_DOC">("ALL");
   const [balanceteSearch, setBalanceteSearch] = useState("");
+  const [balanceteTypeFilter, setBalanceteTypeFilter] = useState<"ALL" | "ANALYTICAL" | "SYNTHETIC">("ALL");
   const [fichaSidebarSearch, setFichaSidebarSearch] = useState("");
   const [dragOverBalancete, setDragOverBalancete] = useState(false);
+  const [lastRemovedAccount, setLastRemovedAccount] = useState<{
+    code: string;
+    classification: string;
+    description: string;
+  } | null>(null);
+
+  // DYWIDAG dual-file upload mode state
+  const [uploadMode, setUploadMode] = useState<"standard" | "dywidag">("standard");
+  const [showDywidagPanel, setShowDywidagPanel] = useState(false);
+  const [dywidagCompletoFile, setDywidagCompletoFile] = useState<File | null>(null);
+  const [dywidagAnaliticoFile, setDywidagAnaliticoFile] = useState<File | null>(null);
+  const [dragOverCompleto, setDragOverCompleto] = useState(false);
+  const [dragOverAnalitico, setDragOverAnalitico] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const quickAttachInputRef = useRef<HTMLInputElement>(null);
+  const dywidagCompletoInputRef = useRef<HTMLInputElement>(null);
+  const dywidagAnaliticoInputRef = useRef<HTMLInputElement>(null);
 
   // Auto-clear success messages
   useEffect(() => {
@@ -310,7 +328,112 @@ export default function BalanceSheetReconciliationView() {
     setSubTab("fichas");
   };
 
-  // Handle Balancete Upload (shared by file input & drag-and-drop)
+  // Apply parsed balance sheet response (shared by Standard 1-file & DYWIDAG 2-file flows)
+  const applyParsedBalanceSheetData = async (
+    data: any,
+    displayFilename: string,
+    mode: "STANDARD" | "DYWIDAG"
+  ) => {
+    const parsedMeta = data.metadata || {
+      company_name: (data as any).company_name || "",
+      cnpj: (data as any).cnpj || "",
+      period: (data as any).period || "",
+      source_mode: mode,
+    };
+
+    const rawAccounts: BalanceSheetAccount[] = (data.accounts || (data as any).all_rows || []).map((a: any) => {
+      const clsStr = String(a.classification || "").trim();
+      const firstSeg = Number(clsStr.split(".")[0]) || 0;
+      return {
+        code: String(a.code || "").trim(),
+        classification: clsStr,
+        description: String(a.description || "").trim(),
+        initial_balance: Number(a.initial_balance) || 0,
+        debit: Number(a.debit) || 0,
+        credit: Number(a.credit) || 0,
+        final_balance: Number(a.final_balance ?? a.current_balance) || 0,
+        indicator: (a.indicator || a.nature || (Number(a.final_balance ?? a.current_balance) >= 0 ? "D" : "C")) as "D" | "C",
+        is_analytical: Boolean(a.is_analytical),
+        group: Number(a.group) || firstSeg,
+      };
+    });
+
+    const anaList = rawAccounts.filter(
+      (a) =>
+        a.is_analytical &&
+        (a.group === 1 || a.group === 2) &&
+        Math.round((Number(a.final_balance) || 0) * 100) !== 0
+    );
+
+    if (rawAccounts.length === 0 || anaList.length === 0) {
+      const totalG12 = rawAccounts.filter((a) => a.group === 1 || a.group === 2).length;
+      const detail =
+        rawAccounts.length > 0
+          ? ` (${rawAccounts.length} contas lidas, ${totalG12} nos grupos 1/2, mas nenhuma analítica com saldo atual diferente de zero).`
+          : ".";
+      throw new Error(
+        mode === "DYWIDAG"
+          ? `Nenhuma conta analítica de Ativo (grupo 1) ou Passivo (grupo 2) com saldo atual/base diferente de zero foi encontrada nos arquivos DYWIDAG${detail} Verifique se os arquivos COMPLETO e ANALÍTICO foram anexados nos campos corretos.`
+          : `Nenhuma conta analítica de Ativo (grupo 1) ou Passivo (grupo 2) com saldo atual diferente de zero foi encontrada neste arquivo${detail} Verifique se o arquivo é um Balancete (.xls, .xlsx, .xml ou .csv).`
+      );
+    }
+
+    const todayIso = getTodayIso();
+    const refDate = parsedMeta.period && parsedMeta.period.includes("-")
+      ? parsedMeta.period.split("-").pop()?.trim() || formatBrDate(todayIso)
+      : formatBrDate(todayIso);
+
+    setMetadata((prev) => ({
+      ...prev,
+      company_name: parsedMeta.company_name || (mode === "DYWIDAG" ? "DYWIDAG" : prev.company_name),
+      cnpj: parsedMeta.cnpj || (mode === "DYWIDAG" ? "" : prev.cnpj),
+      period: parsedMeta.period || prev.period,
+      reconciliation_date: todayIso,
+      preparer: prev.preparer || getStoredAuthUser()?.name || "",
+      source_mode: mode,
+    }));
+
+    setAccounts(rawAccounts);
+    setUploadedFilename(displayFilename);
+
+    // Initialize clean fichas (ready for Excel export without forcing manual filling on the site)
+    const newFichas: Record<string, BalanceSheetFicha> = {};
+    anaList.forEach((acc) => {
+      newFichas[acc.code] = {
+        code: acc.code,
+        classification: acc.classification,
+        description: acc.description,
+        balance_sheet_balance: acc.final_balance,
+        indicator: acc.indicator,
+        items: [
+          {
+            id: "fixed_1",
+            date: refDate,
+            description: "SALDO CONFORME DOC. SUPORTE",
+            debit: 0,
+            credit: 0,
+          },
+        ],
+        documents: [],
+        observations: "",
+        support_doc_note: "",
+      };
+    });
+
+    // Clear any previous binary documents when loading a brand-new balancete
+    await clearFichaDocsByPrefix(`${storageKey}::`);
+    setFichas(newFichas);
+    setSelectedAccountCode(anaList[0].code);
+    setSubTab("painel");
+    setShowDywidagPanel(false);
+    setSuccessMsg(
+      mode === "DYWIDAG"
+        ? `Mapa DYWIDAG carregado! ${rawAccounts.length} contas no Balancete Completo e ${anaList.length} fichas de conciliação criadas a partir do Analítico (Saldo Atual/Base).`
+        : `Balancete carregado! ${anaList.length} fichas de conciliação criadas (Ativo e Passivo). Você já pode conferir ou clicar em "Exportar Mapa Excel".`
+    );
+  };
+
+  // Handle Standard Single-File Balancete Upload (shared by file input & drag-and-drop)
   const processBalanceteFile = async (file: File) => {
     setLoading(true);
     setError(null);
@@ -318,101 +441,41 @@ export default function BalanceSheetReconciliationView() {
 
     try {
       const data = await uploadBalanceSheet(file);
-      const parsedMeta = data.metadata || {
-        company_name: (data as any).company_name || "",
-        cnpj: (data as any).cnpj || "",
-        period: (data as any).period || "",
-      };
-
-      const rawAccounts: BalanceSheetAccount[] = (data.accounts || (data as any).all_rows || []).map((a: any) => {
-        const clsStr = String(a.classification || "").trim();
-        const firstSeg = Number(clsStr.split(".")[0]) || 0;
-        return {
-          code: String(a.code || "").trim(),
-          classification: clsStr,
-          description: String(a.description || "").trim(),
-          initial_balance: Number(a.initial_balance) || 0,
-          debit: Number(a.debit) || 0,
-          credit: Number(a.credit) || 0,
-          final_balance: Number(a.final_balance ?? a.current_balance) || 0,
-          indicator: (a.indicator || a.nature || (Number(a.final_balance ?? a.current_balance) >= 0 ? "D" : "C")) as "D" | "C",
-          is_analytical: Boolean(a.is_analytical),
-          group: Number(a.group) || firstSeg,
-        };
-      });
-
-      const anaList = rawAccounts.filter(
-        (a) =>
-          a.is_analytical &&
-          (a.group === 1 || a.group === 2) &&
-          Math.round((Number(a.final_balance) || 0) * 100) !== 0
-      );
-
-      if (rawAccounts.length === 0 || anaList.length === 0) {
-        const totalG12 = rawAccounts.filter((a) => a.group === 1 || a.group === 2).length;
-        const detail =
-          rawAccounts.length > 0
-            ? ` (${rawAccounts.length} contas lidas, ${totalG12} nos grupos 1/2, mas nenhuma analítica com saldo atual diferente de zero).`
-            : ".";
-        throw new Error(
-          `Nenhuma conta analítica de Ativo (grupo 1) ou Passivo (grupo 2) com saldo atual diferente de zero foi encontrada neste arquivo${detail} Verifique se o arquivo é um Balancete (.xls, .xlsx ou .csv).`
-        );
-      }
-
-      const todayIso = getTodayIso();
-      const refDate = parsedMeta.period && parsedMeta.period.includes("-")
-        ? parsedMeta.period.split("-").pop()?.trim() || formatBrDate(todayIso)
-        : formatBrDate(todayIso);
-
-      setMetadata((prev) => ({
-        ...prev,
-        company_name: parsedMeta.company_name || prev.company_name,
-        cnpj: parsedMeta.cnpj || prev.cnpj,
-        period: parsedMeta.period || prev.period,
-        reconciliation_date: todayIso,
-        preparer: prev.preparer || getStoredAuthUser()?.name || "",
-      }));
-
-      setAccounts(rawAccounts);
-      setUploadedFilename(file.name);
-
-      // Initialize clean fichas (ready for Excel export without forcing manual filling on the site)
-      const newFichas: Record<string, BalanceSheetFicha> = {};
-      anaList.forEach((acc) => {
-        newFichas[acc.code] = {
-          code: acc.code,
-          classification: acc.classification,
-          description: acc.description,
-          balance_sheet_balance: acc.final_balance,
-          indicator: acc.indicator,
-          items: [
-            {
-              id: "fixed_1",
-              date: refDate,
-              description: "SALDO CONFORME DOC. SUPORTE",
-              debit: 0,
-              credit: 0,
-            },
-          ],
-          documents: [],
-          observations: "",
-          support_doc_note: "",
-        };
-      });
-
-      // Clear any previous binary documents when loading a brand-new balancete
-      await clearFichaDocsByPrefix(`${storageKey}::`);
-      setFichas(newFichas);
-      setSelectedAccountCode(anaList[0].code);
-      setSubTab("painel");
-      setSuccessMsg(
-        `Balancete carregado! ${anaList.length} fichas de conciliação criadas (Ativo e Passivo). Você já pode conferir ou clicar em "Exportar Mapa Excel".`
-      );
+      await applyParsedBalanceSheetData(data, file.name, "STANDARD");
     } catch (err: any) {
       setError(err.message || "Erro ao ler o balancete.");
     } finally {
       setLoading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  // Handle DYWIDAG Dual-File Upload (Completo + Analítico)
+  const processDywidagFiles = async () => {
+    if (!dywidagCompletoFile || !dywidagAnaliticoFile) {
+      setError("Anexe os dois arquivos (COMPLETO e ANALÍTICO) para gerar o Mapa DYWIDAG.");
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    setSuccessMsg(null);
+
+    try {
+      const data = await uploadDywidagBalanceSheets(dywidagCompletoFile, dywidagAnaliticoFile);
+      await applyParsedBalanceSheetData(
+        data,
+        `${dywidagCompletoFile.name} + ${dywidagAnaliticoFile.name}`,
+        "DYWIDAG"
+      );
+      setDywidagCompletoFile(null);
+      setDywidagAnaliticoFile(null);
+    } catch (err: any) {
+      setError(err.message || "Erro ao processar os arquivos DYWIDAG.");
+    } finally {
+      setLoading(false);
+      if (dywidagCompletoInputRef.current) dywidagCompletoInputRef.current.value = "";
+      if (dywidagAnaliticoInputRef.current) dywidagAnaliticoInputRef.current.value = "";
     }
   };
 
@@ -428,6 +491,9 @@ export default function BalanceSheetReconciliationView() {
     setFichas({});
     setSelectedAccountCode("");
     setUploadedFilename("");
+    setDywidagCompletoFile(null);
+    setDywidagAnaliticoFile(null);
+    setShowDywidagPanel(false);
     setMetadata({
       company_name: "",
       cnpj: "",
@@ -436,6 +502,7 @@ export default function BalanceSheetReconciliationView() {
       preparer: getStoredAuthUser()?.name || "",
       reviewer: "",
       review_date: "",
+      source_mode: undefined,
     });
     try {
       localStorage.removeItem(storageKey);
@@ -765,6 +832,89 @@ export default function BalanceSheetReconciliationView() {
     }
   };
 
+  // Toggle whether an account is Analítica (generates a Ficha) or Sintética (excluded from Fichas)
+  const handleToggleAccountAnalytical = (
+    targetCode: string,
+    targetClassification: string,
+    nextAnalytical: boolean
+  ) => {
+    const targetAcc = accounts.find(
+      (a) => a.code === targetCode && a.classification === targetClassification
+    ) || accounts.find((a) => a.code === targetCode);
+
+    if (!targetAcc) return;
+
+    const updatedAccounts = accounts.map((a) =>
+      a.code === targetAcc.code && a.classification === targetAcc.classification
+        ? { ...a, is_analytical: nextAnalytical }
+        : a
+    );
+    setAccounts(updatedAccounts);
+
+    if (nextAnalytical) {
+      // Ensure a Ficha object exists (preserving any previously entered items/docs if re-enabled)
+      const todayIso = getTodayIso();
+      const refDate =
+        metadata.period && metadata.period.includes("-")
+          ? metadata.period.split("-").pop()?.trim() || formatBrDate(todayIso)
+          : formatBrDate(todayIso);
+
+      setFichas((prev) => {
+        if (prev[targetAcc.code]) return prev;
+        return {
+          ...prev,
+          [targetAcc.code]: {
+            code: targetAcc.code,
+            classification: targetAcc.classification,
+            description: targetAcc.description,
+            balance_sheet_balance: targetAcc.final_balance,
+            indicator: targetAcc.indicator,
+            items: [
+              {
+                id: "fixed_1",
+                date: refDate,
+                description: "SALDO CONFORME DOC. SUPORTE",
+                debit: 0,
+                credit: 0,
+              },
+            ],
+            documents: [],
+            observations: "",
+            support_doc_note: "",
+          },
+        };
+      });
+      setLastRemovedAccount(null);
+      const isZero = Math.round((Number(targetAcc.final_balance) || 0) * 100) === 0;
+      setSuccessMsg(
+        isZero
+          ? `Conta ${targetAcc.code} (${targetAcc.classification}) marcada como Analítica (como o saldo atual é 0,00, ela não gera aba de ficha).`
+          : `Conta ${targetAcc.code} (${targetAcc.classification}) marcada como Analítica — Ficha de Conciliação incluída.`
+      );
+    } else {
+      // If removing the currently selected ficha, move smoothly to the next available ficha
+      if (selectedAccountCode === targetAcc.code) {
+        const remaining = updatedAccounts.filter(
+          (a) =>
+            a.is_analytical &&
+            (a.group === 1 || a.group === 2) &&
+            Math.round((Number(a.final_balance) || 0) * 100) !== 0
+        );
+        const curIdx = analyticalAccounts.findIndex((a) => a.code === targetAcc.code);
+        const nextAcc = remaining[curIdx] || remaining[curIdx - 1] || remaining[0];
+        setSelectedAccountCode(nextAcc ? nextAcc.code : "");
+      }
+      setLastRemovedAccount({
+        code: targetAcc.code,
+        classification: targetAcc.classification,
+        description: targetAcc.description,
+      });
+      setSuccessMsg(
+        `Conta ${targetAcc.code} (${targetAcc.classification} — ${targetAcc.description}) marcada como Sintética e removida da criação de fichas.`
+      );
+    }
+  };
+
   // Filtered lists
   const filteredPainelAccounts = useMemo(() => {
     const term = searchTerm.trim().toLowerCase();
@@ -790,14 +940,21 @@ export default function BalanceSheetReconciliationView() {
 
   const filteredBalanceteRows = useMemo(() => {
     const term = balanceteSearch.trim().toLowerCase();
-    if (!term) return accounts;
-    return accounts.filter(
-      (acc) =>
+    return accounts.filter((acc) => {
+      if (balanceteTypeFilter === "ANALYTICAL" && !(acc.is_analytical && analyticalCodesSet.has(acc.code))) {
+        return false;
+      }
+      if (balanceteTypeFilter === "SYNTHETIC" && acc.is_analytical) {
+        return false;
+      }
+      if (!term) return true;
+      return (
         acc.code.toLowerCase().includes(term) ||
         acc.classification.toLowerCase().includes(term) ||
         acc.description.toLowerCase().includes(term)
-    );
-  }, [accounts, balanceteSearch]);
+      );
+    });
+  }, [accounts, balanceteSearch, balanceteTypeFilter, analyticalCodesSet]);
 
   const filteredSidebarAccounts = useMemo(() => {
     const term = fichaSidebarSearch.trim().toLowerCase();
@@ -837,6 +994,194 @@ export default function BalanceSheetReconciliationView() {
     return val.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   };
 
+  const renderDywidagUploader = (isInlinePanel = false) => (
+    <div
+      className={`bg-white rounded-2xl border ${
+        isInlinePanel ? "border-indigo-200 shadow-sm p-5" : "border-slate-200 shadow-sm p-6 sm:p-8 max-w-3xl mx-auto"
+      } space-y-5`}
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-center space-x-3">
+          <div className="w-10 h-10 rounded-xl bg-indigo-50 border border-indigo-200 flex items-center justify-center text-indigo-700 shrink-0">
+            <Layers className="w-5 h-5" />
+          </div>
+          <div>
+            <div className="flex items-center space-x-2">
+              <h3 className="text-sm sm:text-base font-black text-slate-900">
+                Importação DYWIDAG (2 Arquivos)
+              </h3>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-800">
+                XML / Excel • Saldo Base = Saldo Atual
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Anexe o <strong>Balancete Completo</strong> (todas as contas) e o <strong>Balancete Analítico</strong> (contas que receberão Ficha de Conciliação).
+            </p>
+          </div>
+        </div>
+        {isInlinePanel && (
+          <button
+            type="button"
+            onClick={() => setShowDywidagPanel(false)}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition"
+            title="Fechar painel DYWIDAG"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {/* SLOT 1: COMPLETO */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOverCompleto(true);
+          }}
+          onDragLeave={() => setDragOverCompleto(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOverCompleto(false);
+            const f = e.dataTransfer.files?.[0];
+            if (f) setDywidagCompletoFile(f);
+          }}
+          onClick={() => dywidagCompletoInputRef.current?.click()}
+          className={`cursor-pointer rounded-xl border-2 border-dashed p-5 transition flex flex-col justify-between min-h-[155px] ${
+            dragOverCompleto
+              ? "border-indigo-500 bg-indigo-50/50 scale-[1.01]"
+              : dywidagCompletoFile
+              ? "border-emerald-400 bg-emerald-50/30"
+              : "border-slate-300 hover:border-indigo-400 hover:bg-slate-50/60"
+          }`}
+        >
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider bg-slate-800 text-white">
+                Arquivo 1 • Completo
+              </span>
+              {dywidagCompletoFile && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setDywidagCompletoFile(null);
+                    if (dywidagCompletoInputRef.current) dywidagCompletoInputRef.current.value = "";
+                  }}
+                  className="text-slate-400 hover:text-rose-600 p-1 rounded"
+                  title="Remover arquivo Completo"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            <p className="text-xs font-bold text-slate-800">Balancete Completo (Todas as contas)</p>
+            <p className="text-[11px] text-slate-500 leading-relaxed">
+              Popula integralmente a <strong>Aba Balancete</strong> com contas sintéticas e analíticas (ex: <code className="text-[10px] bg-slate-100 px-1 rounded">COMPLETO DYWIDAG.xml</code>).
+            </p>
+          </div>
+
+          <div className="mt-4 pt-3 border-t border-slate-200/70">
+            {dywidagCompletoFile ? (
+              <div className="flex items-center space-x-2 text-emerald-700 text-xs font-bold truncate">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span className="truncate">{dywidagCompletoFile.name}</span>
+                <span className="text-[10px] font-mono text-emerald-600 shrink-0">
+                  ({formatFileSize(dywidagCompletoFile.size)})
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center space-x-1.5 text-indigo-600 text-xs font-bold">
+                <Upload className="w-3.5 h-3.5 shrink-0" />
+                <span>Clique ou arraste o arquivo COMPLETO (.xml, .xls, .xlsx)</span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* SLOT 2: ANALÍTICO */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOverAnalitico(true);
+          }}
+          onDragLeave={() => setDragOverAnalitico(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOverAnalitico(false);
+            const f = e.dataTransfer.files?.[0];
+            if (f) setDywidagAnaliticoFile(f);
+          }}
+          onClick={() => dywidagAnaliticoInputRef.current?.click()}
+          className={`cursor-pointer rounded-xl border-2 border-dashed p-5 transition flex flex-col justify-between min-h-[155px] ${
+            dragOverAnalitico
+              ? "border-indigo-500 bg-indigo-50/50 scale-[1.01]"
+              : dywidagAnaliticoFile
+              ? "border-emerald-400 bg-emerald-50/30"
+              : "border-slate-300 hover:border-indigo-400 hover:bg-slate-50/60"
+          }`}
+        >
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="px-2 py-0.5 rounded-md text-[10px] font-black uppercase tracking-wider bg-indigo-600 text-white">
+                Arquivo 2 • Analítico
+              </span>
+              {dywidagAnaliticoFile && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setDywidagAnaliticoFile(null);
+                    if (dywidagAnaliticoInputRef.current) dywidagAnaliticoInputRef.current.value = "";
+                  }}
+                  className="text-slate-400 hover:text-rose-600 p-1 rounded"
+                  title="Remover arquivo Analítico"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            <p className="text-xs font-bold text-slate-800">Balancete Analítico (Contas das Fichas)</p>
+            <p className="text-[11px] text-slate-500 leading-relaxed">
+              Define exatamente quais contas de Ativo (1) e Passivo/PL (2) terão <strong>Ficha de Conciliação</strong> criada (ex: <code className="text-[10px] bg-slate-100 px-1 rounded">ANALITICO DYWIDAG.xml</code>).
+            </p>
+          </div>
+
+          <div className="mt-4 pt-3 border-t border-slate-200/70">
+            {dywidagAnaliticoFile ? (
+              <div className="flex items-center space-x-2 text-emerald-700 text-xs font-bold truncate">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span className="truncate">{dywidagAnaliticoFile.name}</span>
+                <span className="text-[10px] font-mono text-emerald-600 shrink-0">
+                  ({formatFileSize(dywidagAnaliticoFile.size)})
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center space-x-1.5 text-indigo-600 text-xs font-bold">
+                <Upload className="w-3.5 h-3.5 shrink-0" />
+                <span>Clique ou arraste o arquivo ANALÍTICO (.xml, .xls, .xlsx)</span>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-1">
+        <p className="text-[11px] text-slate-500">
+          O período é lido automaticamente da aba <code className="bg-slate-100 px-1 rounded">Parametros</code> e a coluna <strong>Saldo Atual / Saldo Base</strong> é usada como saldo de conciliação.
+        </p>
+        <button
+          type="button"
+          onClick={processDywidagFiles}
+          disabled={loading || !dywidagCompletoFile || !dywidagAnaliticoFile}
+          className="w-full sm:w-auto inline-flex items-center justify-center space-x-2 px-6 py-2.5 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 transition shadow-sm disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+        >
+          {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+          <span>{loading ? "Processando DYWIDAG..." : "Gerar Mapa DYWIDAG"}</span>
+        </button>
+      </div>
+    </div>
+  );
+
   return (
     <div className="space-y-5">
       {/* Hidden File Inputs */}
@@ -844,7 +1189,27 @@ export default function BalanceSheetReconciliationView() {
         type="file"
         ref={fileInputRef}
         onChange={handleFileUpload}
-        accept=".xlsx,.xls,.xlsm,.csv"
+        accept=".xlsx,.xls,.xlsm,.csv,.xml"
+        className="hidden"
+      />
+      <input
+        type="file"
+        ref={dywidagCompletoInputRef}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) setDywidagCompletoFile(f);
+        }}
+        accept=".xml,.xlsx,.xls,.xlsm,.csv"
+        className="hidden"
+      />
+      <input
+        type="file"
+        ref={dywidagAnaliticoInputRef}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) setDywidagAnaliticoFile(f);
+        }}
+        accept=".xml,.xlsx,.xls,.xlsm,.csv"
         className="hidden"
       />
       <input
@@ -869,13 +1234,18 @@ export default function BalanceSheetReconciliationView() {
               <FileSpreadsheet className="w-6 h-6" />
             </div>
             <div>
-              <div className="flex items-center space-x-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-lg font-black text-slate-900 tracking-tight">
                   Mapa de Conciliação Contábil
                 </h1>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
                   Grupos 1 e 2 • Excel c/ Links
                 </span>
+                {metadata.source_mode === "DYWIDAG" && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-800">
+                    Modo DYWIDAG
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
                 {metadata.company_name
@@ -891,8 +1261,29 @@ export default function BalanceSheetReconciliationView() {
               disabled={loading || exporting || exportingZip}
               className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl text-xs font-bold bg-blue-600 text-white hover:bg-blue-700 transition shadow-sm disabled:opacity-50 whitespace-nowrap"
             >
-              {loading ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Upload className="w-4 h-4 shrink-0" />}
+              {loading && uploadMode === "standard" ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Upload className="w-4 h-4 shrink-0" />}
               <span>{accounts.length > 0 ? "Anexar Outro Balancete" : "Anexar Balancete (.xls / .xlsx)"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (accounts.length === 0) {
+                  setUploadMode("dywidag");
+                  setSubTab("painel");
+                } else {
+                  setShowDywidagPanel((v) => !v);
+                }
+              }}
+              disabled={loading || exporting || exportingZip}
+              className={`inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition shadow-sm disabled:opacity-50 whitespace-nowrap ${
+                (accounts.length === 0 && uploadMode === "dywidag") || showDywidagPanel
+                  ? "bg-indigo-600 text-white hover:bg-indigo-700"
+                  : "bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+              }`}
+            >
+              <Layers className="w-4 h-4 shrink-0" />
+              <span>DYWIDAG (2 Arquivos)</span>
             </button>
 
             {accounts.length > 0 && (
@@ -946,12 +1337,37 @@ export default function BalanceSheetReconciliationView() {
           </div>
         )}
         {successMsg && (
-          <div className="mt-4 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between text-xs text-emerald-800">
-            <div className="flex items-center space-x-2">
+          <div className="mt-4 p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3 text-xs text-emerald-800">
+            <div className="flex items-center space-x-2 min-w-0">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>{successMsg}</span>
+              <span className="truncate sm:whitespace-normal">{successMsg}</span>
             </div>
-            <button onClick={() => setSuccessMsg(null)} className="text-emerald-600 hover:text-emerald-900 font-bold px-1">×</button>
+            <div className="flex items-center space-x-2 shrink-0">
+              {lastRemovedAccount && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleToggleAccountAnalytical(
+                      lastRemovedAccount.code,
+                      lastRemovedAccount.classification,
+                      true
+                    )
+                  }
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-white text-emerald-800 border border-emerald-300 hover:bg-emerald-100 transition whitespace-nowrap"
+                >
+                  Desfazer
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  setSuccessMsg(null);
+                  setLastRemovedAccount(null);
+                }}
+                className="text-emerald-600 hover:text-emerald-900 font-bold px-1"
+              >
+                ×
+              </button>
+            </div>
           </div>
         )}
 
@@ -992,47 +1408,86 @@ export default function BalanceSheetReconciliationView() {
         </div>
       </div>
 
+      {/* PAINEL INLINE DYWIDAG QUANDO JÁ EXISTE UM BALANCETE CARREGADO */}
+      {accounts.length > 0 && showDywidagPanel && renderDywidagUploader(true)}
+
       {/* ===================================================================== */}
       {/* ABA 1: PAINEL E RESUMO (UPLOAD + ÍNDICE CLICÁVEL DAS FICHAS CRIADAS)  */}
       {/* ===================================================================== */}
       {subTab === "painel" && (
         <>
           {accounts.length === 0 ? (
-            <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragOverBalancete(true);
-              }}
-              onDragLeave={() => setDragOverBalancete(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragOverBalancete(false);
-                const dropped = e.dataTransfer.files?.[0];
-                if (dropped) void processBalanceteFile(dropped);
-              }}
-              className={`bg-white rounded-2xl border-2 border-dashed p-8 sm:p-12 text-center max-w-2xl mx-auto space-y-4 transition ${
-                dragOverBalancete ? "border-blue-500 bg-blue-50/40 scale-[1.01]" : "border-slate-300"
-              }`}
-            >
-              <div className="w-16 h-16 rounded-2xl bg-blue-50 border border-blue-100 flex items-center justify-center text-blue-600 mx-auto">
-                <Upload className="w-8 h-8" />
+            <div className="space-y-4">
+              {/* Seletor de Modo: Padrão (1 Arquivo) vs DYWIDAG (2 Arquivos) */}
+              <div className="flex items-center justify-center">
+                <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 border border-slate-200 shadow-inner">
+                  <button
+                    type="button"
+                    onClick={() => setUploadMode("standard")}
+                    className={`inline-flex items-center space-x-2 px-4 py-2 rounded-lg text-xs font-bold transition ${
+                      uploadMode === "standard"
+                        ? "bg-white text-blue-700 shadow-sm border border-slate-200/80"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>Padrão (1 Arquivo)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setUploadMode("dywidag")}
+                    className={`inline-flex items-center space-x-2 px-4 py-2 rounded-lg text-xs font-bold transition ${
+                      uploadMode === "dywidag"
+                        ? "bg-indigo-600 text-white shadow-sm"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>DYWIDAG (2 Arquivos)</span>
+                  </button>
+                </div>
               </div>
-              <div>
-                <h3 className="text-base font-bold text-slate-800">
-                  Arraste ou selecione seu Balancete para gerar o Mapa
-                </h3>
-                <p className="text-xs text-slate-500 mt-1.5 max-w-md mx-auto leading-relaxed">
-                  Envie o balancete em <strong>.xls</strong>, <strong>.xlsx</strong> ou <strong>.csv</strong> (Q-MAX e demais ERPs). O sistema extrai automaticamente a <strong>Capa</strong>, monta a <strong>Aba Balancete</strong> e cria <strong>uma aba de Ficha de Conciliação para cada conta de Ativo (1) e Passivo (2)</strong> com links clicáveis e suporte a Objetos OLE no Excel.
-                </p>
-              </div>
-              <button
-                onClick={() => fileInputRef.current?.click()}
-                disabled={loading}
-                className="inline-flex items-center space-x-2 px-6 py-3 rounded-xl text-xs font-bold bg-blue-600 text-white hover:bg-blue-700 transition shadow-sm"
-              >
-                {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
-                <span>Selecionar Arquivo do Balancete</span>
-              </button>
+
+              {uploadMode === "dywidag" ? (
+                renderDywidagUploader(false)
+              ) : (
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOverBalancete(true);
+                  }}
+                  onDragLeave={() => setDragOverBalancete(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOverBalancete(false);
+                    const dropped = e.dataTransfer.files?.[0];
+                    if (dropped) void processBalanceteFile(dropped);
+                  }}
+                  className={`bg-white rounded-2xl border-2 border-dashed p-8 sm:p-12 text-center max-w-2xl mx-auto space-y-4 transition ${
+                    dragOverBalancete ? "border-blue-500 bg-blue-50/40 scale-[1.01]" : "border-slate-300"
+                  }`}
+                >
+                  <div className="w-16 h-16 rounded-2xl bg-blue-50 border border-blue-100 flex items-center justify-center text-blue-600 mx-auto">
+                    <Upload className="w-8 h-8" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-slate-800">
+                      Arraste ou selecione seu Balancete para gerar o Mapa
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-1.5 max-w-md mx-auto leading-relaxed">
+                      Envie o balancete em <strong>.xls</strong>, <strong>.xlsx</strong>, <strong>.xml</strong> ou <strong>.csv</strong> (Q-MAX e demais ERPs). O sistema extrai automaticamente a <strong>Capa</strong>, monta a <strong>Aba Balancete</strong> e cria <strong>uma aba de Ficha de Conciliação para cada conta de Ativo (1) e Passivo (2)</strong> com links clicáveis e suporte a Objetos OLE no Excel.
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={loading}
+                    className="inline-flex items-center space-x-2 px-6 py-3 rounded-xl text-xs font-bold bg-blue-600 text-white hover:bg-blue-700 transition shadow-sm"
+                  >
+                    {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+                    <span>Selecionar Arquivo do Balancete</span>
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             <div className="space-y-5">
@@ -1265,13 +1720,23 @@ export default function BalanceSheetReconciliationView() {
                               )}
                             </td>
                             <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                              <button
-                                onClick={() => openAccountFicha(acc.code)}
-                                className="inline-flex items-center space-x-1 text-blue-600 hover:text-blue-800 font-bold"
-                              >
-                                <span>Abrir Ficha</span>
-                                <ExternalLink className="w-3 h-3" />
-                              </button>
+                              <div className="inline-flex items-center space-x-2">
+                                <button
+                                  onClick={() => openAccountFicha(acc.code)}
+                                  className="inline-flex items-center space-x-1 text-blue-600 hover:text-blue-800 font-bold"
+                                >
+                                  <span>Abrir Ficha</span>
+                                  <ExternalLink className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleAccountAnalytical(acc.code, acc.classification, false)}
+                                  title="Tirar da lista de criação de fichas (marcar como Sintética)"
+                                  className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         );
@@ -1418,24 +1883,46 @@ export default function BalanceSheetReconciliationView() {
             </div>
           ) : (
             <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-              <div className="p-4 border-b border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="p-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                 <div>
                   <h2 className="text-sm font-bold text-slate-900">
                     Balancete Anexado — {metadata.company_name}
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Clique no <strong>Código</strong> azul ou no link <strong>Abrir Ficha</strong> de qualquer conta analítica (Ativo 1 / Passivo 2) para ir direto à sua Ficha de Conciliação.
+                    Clique em <strong>Analítica / Sintética</strong> em qualquer conta de Ativo (1) ou Passivo/PL (2) para escolher se ela deve gerar Ficha de Conciliação.
                   </p>
                 </div>
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    placeholder="Filtrar no balancete..."
-                    value={balanceteSearch}
-                    onChange={(e) => setBalanceteSearch(e.target.value)}
-                    className="pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 w-56"
-                  />
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center space-x-1 text-xs">
+                    {[
+                      { id: "ALL", label: `Todas (${accounts.length})` },
+                      { id: "ANALYTICAL", label: `Com Ficha (${analyticalAccounts.length})` },
+                      { id: "SYNTHETIC", label: "Sintéticas" },
+                    ].map((ft) => (
+                      <button
+                        key={ft.id}
+                        type="button"
+                        onClick={() => setBalanceteTypeFilter(ft.id as "ALL" | "ANALYTICAL" | "SYNTHETIC")}
+                        className={`px-2.5 py-1.5 rounded-lg font-semibold transition whitespace-nowrap ${
+                          balanceteTypeFilter === ft.id
+                            ? "bg-blue-600 text-white shadow-sm"
+                            : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        }`}
+                      >
+                        {ft.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      placeholder="Filtrar no balancete..."
+                      value={balanceteSearch}
+                      onChange={(e) => setBalanceteSearch(e.target.value)}
+                      className="pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 w-52"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -1451,6 +1938,7 @@ export default function BalanceSheetReconciliationView() {
                       <th className="py-2.5 px-3 text-right">Crédito</th>
                       <th className="py-2.5 px-4 text-right">Saldo Atual</th>
                       <th className="py-2.5 px-2 text-center">D/C</th>
+                      <th className="py-2.5 px-3 text-center">Tipo / Ficha</th>
                       <th className="py-2.5 px-4 text-center">Link Ficha</th>
                     </tr>
                   </thead>
@@ -1458,6 +1946,9 @@ export default function BalanceSheetReconciliationView() {
                     {filteredBalanceteRows.map((acc, idx) => {
                       const hasFicha = acc.is_analytical && analyticalCodesSet.has(acc.code);
                       const isSynthetic = !acc.is_analytical;
+                      const grp = Number(acc.group) || Number(String(acc.classification || "").split(".")[0]) || 0;
+                      const isEligibleGroup = grp === 1 || grp === 2;
+                      const isZeroBalance = Math.round((Number(acc.final_balance) || 0) * 100) === 0;
                       return (
                         <tr
                           key={`${acc.code}_${acc.classification}_${idx}`}
@@ -1487,11 +1978,47 @@ export default function BalanceSheetReconciliationView() {
                             {fmtCurrency(acc.final_balance)}
                           </td>
                           <td className="py-2 px-2 text-center font-bold text-slate-700">{acc.indicator}</td>
+                          <td className="py-2 px-3 text-center font-sans">
+                            {isEligibleGroup ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleToggleAccountAnalytical(acc.code, acc.classification, !acc.is_analytical)
+                                }
+                                title={
+                                  acc.is_analytical
+                                    ? "Clique para marcar como Sintética e remover da criação de fichas"
+                                    : isZeroBalance
+                                    ? "Clique para marcar como Analítica (contas com saldo 0,00 não geram aba de ficha)"
+                                    : "Clique para marcar como Analítica e criar Ficha de Conciliação"
+                                }
+                                className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[10px] font-bold border transition whitespace-nowrap ${
+                                  hasFicha
+                                    ? "bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-300"
+                                    : acc.is_analytical && isZeroBalance
+                                    ? "bg-amber-50 text-amber-800 border-amber-200 hover:bg-slate-100 hover:text-slate-700"
+                                    : "bg-slate-100 text-slate-600 border-slate-200 hover:bg-emerald-50 hover:text-emerald-700 hover:border-emerald-300"
+                                }`}
+                              >
+                                <span>
+                                  {hasFicha
+                                    ? "Analítica • Com Ficha"
+                                    : acc.is_analytical && isZeroBalance
+                                    ? "Analítica • Saldo Zero"
+                                    : "Sintética • Sem Ficha"}
+                                </span>
+                              </button>
+                            ) : (
+                              <span className="text-[10px] text-slate-400 font-semibold whitespace-nowrap">
+                                Resultado (Gr. {grp})
+                              </span>
+                            )}
+                          </td>
                           <td className="py-2 px-4 text-center font-sans">
                             {hasFicha ? (
                               <button
                                 onClick={() => openAccountFicha(acc.code)}
-                                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 text-[11px] font-bold transition"
+                                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 text-[11px] font-bold transition whitespace-nowrap"
                               >
                                 <span>Ficha {acc.code}</span>
                                 <ExternalLink className="w-3 h-3" />
@@ -1517,8 +2044,26 @@ export default function BalanceSheetReconciliationView() {
       {subTab === "fichas" && (
         <>
           {!currentAccount || !currentFicha ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500">
-              Anexe um balancete na aba <strong>1. Painel e Resumo</strong> para gerar as fichas conta a conta.
+            <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-500 space-y-3">
+              {accounts.length > 0 ? (
+                <>
+                  <p>
+                    Nenhuma conta está marcada como <strong>Analítica (Com Ficha)</strong> no momento.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setSubTab("balancete")}
+                    className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-blue-600 text-white hover:bg-blue-700 transition"
+                  >
+                    <span>Escolher contas na Aba Balancete</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              ) : (
+                <p>
+                  Anexe um balancete na aba <strong>1. Painel e Resumo</strong> para gerar as fichas conta a conta.
+                </p>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -1567,6 +2112,13 @@ export default function BalanceSheetReconciliationView() {
                       className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-slate-200 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                     />
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setSubTab("balancete")}
+                    className="mt-2 w-full inline-flex items-center justify-center space-x-1 px-2.5 py-1 rounded-lg text-[10px] font-bold bg-white text-slate-600 border border-slate-200 hover:border-blue-300 hover:text-blue-700 transition"
+                  >
+                    <span>Gerenciar Analíticas / Sintéticas no Balancete</span>
+                  </button>
                 </div>
 
                 <div className="overflow-y-auto divide-y divide-slate-100 flex-1">
@@ -1575,10 +2127,18 @@ export default function BalanceSheetReconciliationView() {
                     const m = getFichaMetrics(acc.code);
                     const docCount = fichas[acc.code]?.documents?.length || 0;
                     return (
-                      <button
+                      <div
                         key={acc.code}
                         onClick={() => setSelectedAccountCode(acc.code)}
-                        className={`w-full text-left px-3 py-2.5 transition flex items-start justify-between gap-2 ${
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setSelectedAccountCode(acc.code);
+                          }
+                        }}
+                        className={`group w-full text-left px-3 py-2.5 transition flex items-start justify-between gap-2 cursor-pointer ${
                           isActive
                             ? "bg-blue-50 border-l-4 border-l-blue-600"
                             : "hover:bg-slate-50 border-l-4 border-l-transparent"
@@ -1597,7 +2157,7 @@ export default function BalanceSheetReconciliationView() {
                             {acc.description}
                           </p>
                         </div>
-                        <div className="flex items-center space-x-1.5 shrink-0 mt-1">
+                        <div className="flex items-center space-x-1 shrink-0 mt-0.5">
                           {docCount > 0 && (
                             <span
                               className="inline-flex items-center text-[10px] font-bold text-blue-600"
@@ -1622,8 +2182,19 @@ export default function BalanceSheetReconciliationView() {
                                 : "Pendente de conciliação"
                             }
                           />
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleAccountAnalytical(acc.code, acc.classification, false);
+                            }}
+                            title="Tirar da lista de fichas (marcar como Sintética)"
+                            className="p-0.5 rounded text-slate-300 opacity-70 group-hover:opacity-100 hover:text-rose-600 hover:bg-rose-50 transition"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
                         </div>
-                      </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -1633,7 +2204,7 @@ export default function BalanceSheetReconciliationView() {
               <div className="lg:col-span-9 space-y-4">
                 {/* Navegação rápida entre abas + retorno */}
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center space-x-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       onClick={() => setSubTab("balancete")}
                       className="inline-flex items-center space-x-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition"
@@ -1646,6 +2217,21 @@ export default function BalanceSheetReconciliationView() {
                       className="inline-flex items-center space-x-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition"
                     >
                       <span>Painel</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleToggleAccountAnalytical(
+                          currentAccount.code,
+                          currentAccount.classification,
+                          false
+                        )
+                      }
+                      title="Marcar esta conta como Sintética e removê-la da criação de fichas e da exportação Excel"
+                      className="inline-flex items-center space-x-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 transition"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Tirar das Fichas (Sintética)</span>
                     </button>
                   </div>
 

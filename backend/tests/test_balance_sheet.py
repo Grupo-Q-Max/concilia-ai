@@ -291,5 +291,247 @@ class TestBalanceSheetEngine(unittest.TestCase):
             if os.path.exists(out_path):
                 os.remove(out_path)
 
+    def _build_protheus_xml(self, rows, balance_col_header="Saldo atual", data_ini="01/10/2026", data_fim="31/10/2026"):
+        """Helper to build a realistic TOTVS Protheus Excel 2003 XML SpreadsheetML string."""
+        row_xml_parts = [
+            f"""<Row ss:Index="7">
+<Cell ss:Index="1"><Data ss:Type="String"><![CDATA[Conta]]></Data></Cell>
+<Cell ss:Index="2"><Data ss:Type="String"><![CDATA[Descricao]]></Data></Cell>
+<Cell ss:Index="3"><Data ss:Type="String"><![CDATA[Saldo anterior]]></Data></Cell>
+<Cell ss:Index="4"><Data ss:Type="String"><![CDATA[Debito]]></Data></Cell>
+<Cell ss:Index="5"><Data ss:Type="String"><![CDATA[Credito]]></Data></Cell>
+<Cell ss:Index="6"><Data ss:Type="String"><![CDATA[Mov  periodo]]></Data></Cell>
+<Cell ss:Index="7"><Data ss:Type="String"><![CDATA[{balance_col_header}]]></Data></Cell>
+</Row>"""
+        ]
+        for idx, (conta, desc, ant, deb, cred, mov, atu) in enumerate(rows, start=8):
+            row_xml_parts.append(
+                f"""<Row ss:Index="{idx}">
+<Cell ss:Index="1"><Data ss:Type="String"><![CDATA[{conta}]]></Data></Cell>
+<Cell ss:Index="2"><Data ss:Type="String"><![CDATA[{desc}]]></Data></Cell>
+<Cell ss:Index="3"><Data ss:Type="Number">{ant}</Data></Cell>
+<Cell ss:Index="4"><Data ss:Type="Number">{deb}</Data></Cell>
+<Cell ss:Index="5"><Data ss:Type="Number">{cred}</Data></Cell>
+<Cell ss:Index="6"><Data ss:Type="Number">{mov}</Data></Cell>
+<Cell ss:Index="7"><Data ss:Type="Number">{atu}</Data></Cell>
+</Row>"""
+            )
+        # Add repeated page header + footer totals with sparse ss:Index cells
+        row_xml_parts.append(
+            f"""<Row>
+<Cell ss:Index="1"><Data ss:Type="String"><![CDATA[Conta]]></Data></Cell>
+<Cell ss:Index="2"><Data ss:Type="String"><![CDATA[Descricao]]></Data></Cell>
+<Cell ss:Index="7"><Data ss:Type="String"><![CDATA[{balance_col_header}]]></Data></Cell>
+</Row>
+<Row>
+<Cell ss:Index="1"><Data ss:Type="String"><![CDATA[T O T A I S  D O  P E R I O D O: ]]></Data></Cell>
+</Row>
+<Row>
+<Cell ss:Index="4"><Data ss:Type="Number">10000</Data></Cell>
+<Cell ss:Index="5"><Data ss:Type="Number">10000</Data></Cell>
+<Cell ss:Index="6"><Data ss:Type="Number">0</Data></Cell>
+</Row>"""
+        )
+        return f"""<?xml version="1.0" encoding="UTF-8" ?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Worksheet ss:Name="Parametros">
+<Table>
+<Row ss:Index="9">
+<Cell ss:Index="1"><Data ss:Type="String"><![CDATA[Pergunta 01 : Data Inicial ?]]></Data></Cell>
+<Cell ss:Index="2"><Data ss:Type="String"><![CDATA[{data_ini}]]></Data></Cell>
+</Row>
+<Row ss:Index="10">
+<Cell ss:Index="1"><Data ss:Type="String"><![CDATA[Pergunta 02 : Data Final ?]]></Data></Cell>
+<Cell ss:Index="2"><Data ss:Type="String"><![CDATA[{data_fim}]]></Data></Cell>
+</Row>
+</Table>
+</Worksheet>
+<Worksheet ss:Name="01-0101 - Balancete de Verific">
+<Table>
+{"".join(row_xml_parts)}
+</Table>
+</Worksheet>
+</Workbook>"""
+
+    def test_parse_dywidag_dual_xml_and_export(self):
+        """Tests DYWIDAG dual-file XML parser (Completo + Analítico, Saldo Base alias, mixed depths) and Excel export."""
+        from app.engine.balance_sheet_parser import parse_dywidag_balance_sheets
+
+        completo_rows = [
+            ("1", "ATIVO", 1000.0, 500.0, 200.0, 300.0, 1300.0),
+            ("1.1", "ATIVO CIRCULANTE", 1000.0, 500.0, 200.0, 300.0, 1300.0),
+            ("1.1.01.01.001", "CAIXA ZERADO", 0.0, 100.0, 100.0, 0.0, 0.0),
+            ("1.1.01.01.002", "CAIXA - MATRIZ", 200.0, 100.0, 0.0, 100.0, 300.0),
+            ("1.1.02.01.001.0001", "CLIENTES NACIONAIS", 800.0, 300.0, 100.0, 200.0, 1000.0),
+            ("2", "PASSIVO", -1000.0, 0.0, 300.0, -300.0, -1300.0),
+            ("2.1", "PASSIVO CIRCULANTE", -1000.0, 0.0, 300.0, -300.0, -1300.0),
+            ("2.1.01.01.001.0001", "FORNECEDORES NACIONAIS", -1000.0, 0.0, 300.0, -300.0, -1300.0),
+            ("3", "RECEITAS", 0.0, 0.0, 500.0, -500.0, -500.0),
+            ("3.1.01.01.001", "RECEITA DE VENDAS", 0.0, 0.0, 500.0, -500.0, -500.0),
+        ]
+        analitico_rows = [
+            ("1.1.01.01.001", "CAIXA ZERADO", 0.0, 100.0, 100.0, 0.0, 0.0),
+            ("1.1.01.01.002", "CAIXA - MATRIZ", 200.0, 100.0, 0.0, 100.0, 300.0),
+            ("1.1.02.01.001.0001", "CLIENTES NACIONAIS", 800.0, 300.0, 100.0, 200.0, 1000.0),
+            ("2.1.01.01.001.0001", "FORNECEDORES NACIONAIS", -1000.0, 0.0, 300.0, -300.0, -1300.0),
+            ("3.1.01.01.001", "RECEITA DE VENDAS", 0.0, 0.0, 500.0, -500.0, -500.0),
+        ]
+
+        comp_xml = self._build_protheus_xml(completo_rows, balance_col_header="Saldo atual")
+        ana_xml = self._build_protheus_xml(analitico_rows, balance_col_header="Saldo base")
+
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".xml", encoding="utf-8", delete=False) as f1:
+            f1.write(comp_xml)
+            comp_path = f1.name
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".xml", encoding="utf-8", delete=False) as f2:
+            f2.write(ana_xml)
+            ana_path = f2.name
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f3:
+            out_xlsx = f3.name
+
+        try:
+            parsed = parse_dywidag_balance_sheets(comp_path, ana_path)
+            self.assertEqual(parsed["metadata"]["company_name"], "DYWIDAG")
+            self.assertEqual(parsed["metadata"]["period"], "01/10/2026 - 31/10/2026")
+            self.assertEqual(parsed["metadata"]["source_mode"], "DYWIDAG")
+
+            # Completo contains all 10 accounts (groups 1, 2, 3)
+            self.assertEqual(len(parsed["accounts"]), 10)
+            # Analytical G1/G2 contains 4 accounts (including the 0-balance one; 3 non-zero)
+            ana_codes = [a["code"] for a in parsed["analytical_accounts"]]
+            self.assertEqual(
+                ana_codes,
+                ["1.1.01.01.001", "1.1.01.01.002", "1.1.02.01.001.0001", "2.1.01.01.001.0001"],
+            )
+            by_code = {a["code"]: a for a in parsed["analytical_accounts"]}
+            self.assertAlmostEqual(by_code["1.1.01.01.002"]["final_balance"], 300.0, places=2)
+            self.assertAlmostEqual(by_code["1.1.02.01.001.0001"]["final_balance"], 1000.0, places=2)
+            self.assertAlmostEqual(by_code["2.1.01.01.001.0001"]["final_balance"], -1300.0, places=2)
+            self.assertEqual(by_code["2.1.01.01.001.0001"]["indicator"], "C")
+            self.assertTrue(parsed["summary"]["is_balanced"])
+
+            # Export to Excel and verify dotted tabs + clickable hyperlinks + zero-balance skipped
+            project_data = {
+                "metadata": parsed["metadata"],
+                "accounts": parsed["accounts"],
+                "fichas": [
+                    {
+                        "code": a["code"],
+                        "classification": a["classification"],
+                        "description": a["description"],
+                        "balance_sheet_balance": a["final_balance"],
+                        "indicator": a["indicator"],
+                        "items": [],
+                        "documents": [],
+                    }
+                    for a in parsed["analytical_accounts"]
+                ],
+            }
+            export_balance_sheet_map_to_excel(project_data, out_xlsx)
+            wb = openpyxl.load_workbook(out_xlsx, data_only=False)
+            self.assertIn("1.1.01.01.002", wb.sheetnames)
+            self.assertIn("1.1.02.01.001.0001", wb.sheetnames)
+            self.assertIn("2.1.01.01.001.0001", wb.sheetnames)
+            # Zero-balance account must NOT get a ficha tab
+            self.assertNotIn("1.1.01.01.001", wb.sheetnames)
+
+            ws_bal = wb["Balancete"]
+            # Find row for 1.1.01.01.002 and verify hyperlink points to its tab
+            found_link = False
+            for r in range(6, ws_bal.max_row + 1):
+                if ws_bal.cell(r, 3).value == "1.1.01.01.002":
+                    hl = ws_bal.cell(r, 10).hyperlink
+                    self.assertIsNotNone(hl)
+                    hl_dest = (hl.location or "") + (hl.target or "")
+                    self.assertIn("1.1.01.01.002", hl_dest)
+                    found_link = True
+                    break
+            self.assertTrue(found_link)
+        finally:
+            for p in (comp_path, ana_path, out_xlsx):
+                if os.path.exists(p):
+                    os.remove(p)
+
+    def test_upload_dywidag_api_endpoint(self):
+        """Tests POST /api/balance-sheet/upload-dywidag via FastAPI TestClient."""
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        comp_xml = self._build_protheus_xml(
+            [
+                ("1", "ATIVO", 0.0, 500.0, 0.0, 500.0, 500.0),
+                ("1.1.01.01.002", "CAIXA - MATRIZ", 0.0, 500.0, 0.0, 500.0, 500.0),
+                ("2", "PASSIVO", 0.0, 0.0, 500.0, -500.0, -500.0),
+                ("2.1.01.01.001", "FORNECEDORES", 0.0, 0.0, 500.0, -500.0, -500.0),
+            ],
+            balance_col_header="Saldo base",
+        )
+        ana_xml = self._build_protheus_xml(
+            [
+                ("1.1.01.01.002", "CAIXA - MATRIZ", 0.0, 500.0, 0.0, 500.0, 500.0),
+                ("2.1.01.01.001", "FORNECEDORES", 0.0, 0.0, 500.0, -500.0, -500.0),
+            ],
+            balance_col_header="Saldo base",
+        )
+
+        client = TestClient(app)
+        resp = client.post(
+            "/api/balance-sheet/upload-dywidag",
+            files={
+                "completo_file": ("COMPLETO_DYWIDAG.xml", comp_xml.encode("utf-8"), "application/xml"),
+                "analitico_file": ("ANALITICO_DYWIDAG.xml", ana_xml.encode("utf-8"), "application/xml"),
+            },
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        data = resp.json()
+        self.assertEqual(data["metadata"]["source_mode"], "DYWIDAG")
+        self.assertEqual(data["metadata"]["period"], "01/10/2026 - 31/10/2026")
+        self.assertEqual(len(data["accounts"]), 4)
+        self.assertEqual(len(data["analytical_accounts"]), 2)
+
+    def test_non_dot_aligned_hierarchy_marks_synthetics_correctly(self):
+        """Ensures masks like 1.1.1 -> 1.1.10.1 -> 1.1.10.100.000 mark 1.1.1, 1.1.10.1 and 1.1.10.2 as synthetic."""
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["IGREJA EVANGELICA TESTE", "", "", "", "", "", ""])
+        ws.append(["CNPJ: 22.779.787/0001-74", "01/01/2026 - 30/09/2026"])
+        ws.append(["Código", "Classificação", "Descrição da Conta", "Saldo Anterior", "Débito", "Crédito", "Saldo Atual"])
+        ws.append([1, "1", "ATIVO", 0.0, 1000.0, 0.0, 1000.0])
+        ws.append([2, "1.1", "ATIVO CIRCULANTE", 0.0, 1000.0, 0.0, 1000.0])
+        ws.append([3, "1.1.1", "DISPONÍVEL", 0.0, 1000.0, 0.0, 1000.0])
+        ws.append([4, "1.1.10.1", "CAIXA", 0.0, 400.0, 0.0, 400.0])
+        ws.append([5, "1.1.10.100.000", "CAIXA - SP", 0.0, 150.0, 0.0, 150.0])
+        ws.append([10048, "1.1.10.100.001", "CAIXA - FUNDO BOTUCATU", 0.0, 250.0, 0.0, 250.0])
+        ws.append([7, "1.1.10.2", "BANCOS CONTA MOVIMENTO", 0.0, 600.0, 0.0, 600.0])
+        ws.append([537, "1.1.10.200.000", "BANCO CAIXA", 0.0, 200.0, 0.0, 200.0])
+        ws.append([10052, "1.1.10.200.002", "BANCO CORA", 0.0, 400.0, 0.0, 400.0])
+        ws.append([149, "2", "PASSIVO", 0.0, 0.0, 1000.0, -1000.0])
+        ws.append([150, "2.1", "PASSIVO CIRCULANTE", 0.0, 0.0, 1000.0, -1000.0])
+        ws.append([152, "2.1.10.1", "EMPRÉSTIMOS", 0.0, 0.0, 1000.0, -1000.0])
+        ws.append([153, "2.1.10.100.000", "EMPRÉSTIMO BANCO X", 0.0, 0.0, 1000.0, -1000.0])
+
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            wb.save(tmp_path)
+            parsed = parse_qmax_balance_sheet(tmp_path)
+            ana_classes = {a["classification"] for a in parsed["analytical_accounts"]}
+            # Synthetics MUST NOT be analytical
+            self.assertNotIn("1.1.1", ana_classes)
+            self.assertNotIn("1.1.10.1", ana_classes)
+            self.assertNotIn("1.1.10.2", ana_classes)
+            self.assertNotIn("2.1.10.1", ana_classes)
+            # Only true leaf analytical accounts should be included
+            self.assertEqual(
+                ana_classes,
+                {"1.1.10.100.000", "1.1.10.100.001", "1.1.10.200.000", "1.1.10.200.002", "2.1.10.100.000"},
+            )
+            self.assertTrue(parsed["summary"]["is_balanced"])
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+
 if __name__ == "__main__":
     unittest.main()

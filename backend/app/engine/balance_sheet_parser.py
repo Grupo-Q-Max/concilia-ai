@@ -209,7 +209,7 @@ def _detect_column_indices(header_row: List[Any], next_row: Optional[List[Any]] 
             elif ("CRÉDITO" in txt or "CREDITO" in txt or txt in ("CRED", "CRED.", "CRÉD", "CRÉD.")) and "credit" not in target:
                 target["credit"] = idx
                 hits += 1
-            elif ("ATUAL" in txt or "FINAL" in txt or "FECHAMENTO" in txt) and "current" not in target:
+            elif ("ATUAL" in txt or "FINAL" in txt or "FECHAMENTO" in txt or "SALDO BASE" in txt or ("SALDO" in txt and "BASE" in txt) or txt in ("BASE", "SLD BASE", "SLD. BASE")) and "current" not in target:
                 target["current"] = idx
                 hits += 1
         return hits
@@ -239,7 +239,7 @@ def _is_header_row(row: List[Any]) -> bool:
         return True
     has_acct = any(k in line_txt for k in ("CÓDIGO", "CODIGO", "CÓD", "COD.", "CONTA", "REDUZ"))
     has_desc = any(k in line_txt for k in ("DESCRIÇÃO", "DESCRICAO", "DESCRI", "NOME", "TÍTULO", "TITULO"))
-    has_bal = any(k in line_txt for k in ("SALDO", "ANTERIOR", "DÉBITO", "DEBITO", "CRÉDITO", "CREDITO", "ATUAL", "FINAL"))
+    has_bal = any(k in line_txt for k in ("SALDO", "ANTERIOR", "DÉBITO", "DEBITO", "CRÉDITO", "CREDITO", "ATUAL", "FINAL", "SALDO BASE"))
     return (has_acct and has_desc) or (has_acct and has_bal) or (has_desc and has_bal)
 
 
@@ -287,13 +287,131 @@ def _read_xls_all_sheets(file_path: str) -> List[Tuple[str, List[List[Any]]]]:
         return sheets
 
 
-def _read_spreadsheet_rows(file_path: str) -> List[List[Any]]:
+def _read_xml_spreadsheetml_sheets(file_path: str) -> List[Tuple[str, List[List[Any]]]]:
     """
-    Universally loads the best balance sheet worksheet from .xlsx, .xls, .xlsm,
-    .csv, HTML-disguised .xls, or XML SpreadsheetML files.
+    Parses Excel 2003 XML SpreadsheetML (e.g., TOTVS Protheus exports) preserving
+    separate <Worksheet> tabs, 1-based ss:Index cell offsets, and ss:MergeAcross.
+    """
+    with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+        content = f.read()
+    if "<Workbook" not in content or "<Table" not in content:
+        return []
+
+    tree = ET.fromstring(content)
+    ss_uri = "urn:schemas-microsoft-com:office:spreadsheet"
+    ss_idx_attr = f"{{{ss_uri}}}Index"
+    ss_name_attr = f"{{{ss_uri}}}Name"
+    ss_merge_attr = f"{{{ss_uri}}}MergeAcross"
+
+    def _local_tag(el: ET.Element) -> str:
+        tag = el.tag
+        if "}" in tag:
+            return tag.split("}", 1)[1]
+        return tag
+
+    def _attr_val(el: ET.Element, fq_name: str, short_name: str) -> Optional[str]:
+        val = el.attrib.get(fq_name)
+        if val is None:
+            val = el.attrib.get(short_name)
+        return val
+
+    worksheets = [el for el in tree.iter() if _local_tag(el) == "Worksheet"]
+    if not worksheets:
+        worksheets = [tree]
+
+    out_sheets: List[Tuple[str, List[List[Any]]]] = []
+    for ws_idx, ws_el in enumerate(worksheets):
+        ws_name = _attr_val(ws_el, ss_name_attr, "Name") or f"xml_{ws_idx}"
+        rows: List[List[Any]] = []
+        for row_el in ws_el.iter():
+            if _local_tag(row_el) != "Row":
+                continue
+            r_vals: List[Any] = []
+            cur_col = 0
+            for cell_el in row_el:
+                if _local_tag(cell_el) != "Cell":
+                    continue
+                idx_str = _attr_val(cell_el, ss_idx_attr, "Index")
+                if idx_str and idx_str.isdigit():
+                    target_col = int(idx_str) - 1
+                    if target_col > cur_col:
+                        r_vals.extend([""] * (target_col - cur_col))
+                    cur_col = target_col
+
+                data_text = ""
+                for child in cell_el:
+                    if _local_tag(child) == "Data":
+                        data_text = child.text if child.text is not None else ""
+                        break
+                r_vals.append(data_text)
+                cur_col += 1
+
+                merge_str = _attr_val(cell_el, ss_merge_attr, "MergeAcross")
+                if merge_str and merge_str.isdigit():
+                    m_cnt = int(merge_str)
+                    if m_cnt > 0:
+                        r_vals.extend([""] * m_cnt)
+                        cur_col += m_cnt
+            rows.append(r_vals)
+        if rows:
+            out_sheets.append((ws_name, rows))
+    return out_sheets
+
+
+def _extract_params_metadata(sheets: List[Tuple[str, List[List[Any]]]]) -> Dict[str, str]:
+    """
+    Extracts report metadata (period, cnpj, company_name) from Protheus/ERP
+    'Parametros' worksheets when present.
+    """
+    meta: Dict[str, str] = {"company_name": "", "cnpj": "", "period": ""}
+    date_start = ""
+    date_end = ""
+
+    for name, rows in sheets:
+        if "parametro" not in name.lower():
+            continue
+        for row in rows:
+            if not row:
+                continue
+            label = str(row[0] or "").replace("\xa0", " ").strip()
+            val = str(row[1] or "").replace("\xa0", " ").strip() if len(row) > 1 else ""
+            upper_label = label.upper()
+
+            if "DATA INICIAL" in upper_label and not date_start:
+                m = re.search(r"\b\d{2}/\d{2}/\d{4}\b", val)
+                if m:
+                    date_start = m.group(0)
+            elif "DATA FINAL" in upper_label and not date_end:
+                m = re.search(r"\b\d{2}/\d{2}/\d{4}\b", val)
+                if m:
+                    date_end = m.group(0)
+
+            row_str = f"{label} {val}"
+            if not meta["cnpj"]:
+                cm = re.search(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b", row_str)
+                if cm:
+                    meta["cnpj"] = cm.group(0)
+
+            if not meta["company_name"] and any(k in upper_label for k in ("RAZAO SOCIAL", "RAZÃO SOCIAL", "NOME EMPRESA", "EMPRESA")):
+                if val and len(val) > 3 and not re.match(r"^\d+$", val):
+                    meta["company_name"] = val
+
+    if date_start and date_end:
+        meta["period"] = f"{date_start} - {date_end}"
+    elif date_end:
+        meta["period"] = date_end
+    elif date_start:
+        meta["period"] = date_start
+
+    return meta
+
+
+def _read_spreadsheet_sheets(file_path: str) -> List[Tuple[str, List[List[Any]]]]:
+    """
+    Universally loads all worksheets from .xlsx, .xls, .xlsm, .xml (SpreadsheetML),
+    .csv, or HTML-disguised .xls files.
     """
     ext = Path(file_path).suffix.lower()
-    sheets: List[Tuple[str, List[List[Any]]]] = []
 
     def try_openpyxl() -> List[Tuple[str, List[List[Any]]]]:
         wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
@@ -320,20 +438,7 @@ def _read_spreadsheet_rows(file_path: str) -> List[List[Any]]:
         return [(f"html_{i}", df.values.tolist()) for i, df in enumerate(dfs)]
 
     def try_xml_spreadsheetml() -> List[Tuple[str, List[List[Any]]]]:
-        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-            content = f.read()
-        if "<Workbook" not in content or "<Table" not in content:
-            return []
-        tree = ET.fromstring(content)
-        rows = []
-        ns = {"ss": "urn:schemas-microsoft-com:office:spreadsheet"}
-        for row in tree.findall(".//ss:Row", ns) or tree.findall(".//{urn:schemas-microsoft-com:office:spreadsheet}Row"):
-            r_vals = []
-            for cell in row.findall(".//ss:Cell", ns) or row.findall(".//{urn:schemas-microsoft-com:office:spreadsheet}Cell"):
-                data = cell.find(".//ss:Data", ns) or cell.find(".//{urn:schemas-microsoft-com:office:spreadsheet}Data")
-                r_vals.append(data.text if data is not None else "")
-            rows.append(r_vals)
-        return [("xml", rows)] if rows else []
+        return _read_xml_spreadsheetml_sheets(file_path)
 
     def try_csv() -> List[Tuple[str, List[List[Any]]]]:
         for enc in ("utf-8-sig", "cp1252", "latin-1", "utf-16"):
@@ -350,7 +455,9 @@ def _read_spreadsheet_rows(file_path: str) -> List[List[Any]]:
         return []
 
     readers = []
-    if ext in (".xlsx", ".xlsm"):
+    if ext == ".xml":
+        readers = [try_xml_spreadsheetml, try_html, try_openpyxl, try_calamine, try_csv]
+    elif ext in (".xlsx", ".xlsm"):
         readers = [try_openpyxl, try_calamine]
         if xlrd is not None:
             readers.append(lambda: _read_xls_all_sheets(file_path))
@@ -360,28 +467,29 @@ def _read_spreadsheet_rows(file_path: str) -> List[List[Any]]:
             readers.append(lambda: _read_xls_all_sheets(file_path))
         readers.extend([try_calamine, try_openpyxl, try_html, try_xml_spreadsheetml, try_csv])
     else:
-        readers = [try_csv, try_openpyxl, try_calamine, try_html, try_xml_spreadsheetml]
+        readers = [try_csv, try_xml_spreadsheetml, try_openpyxl, try_calamine, try_html]
 
     last_err: Optional[Exception] = None
     for reader_fn in readers:
         try:
             cand = reader_fn()
             if cand and any(rows for _, rows in cand):
-                sheets = cand
-                break
+                return cand
         except Exception as exc:
             last_err = exc
             continue
 
-    if not sheets:
-        if last_err:
-            raise last_err
-        return []
+    if last_err:
+        raise last_err
+    return []
 
+
+def _select_best_sheet_rows(sheets: List[Tuple[str, List[List[Any]]]]) -> List[List[Any]]:
+    """Selects the worksheet with the strongest balance sheet structure."""
+    if not sheets:
+        return []
     if len(sheets) == 1:
         return sheets[0][1]
-
-    # Prefer sheet with highest balance-sheet classification score (tie-break: sheet name containing 'balancete')
     best_sheet = max(
         sheets,
         key=lambda item: (
@@ -391,6 +499,14 @@ def _read_spreadsheet_rows(file_path: str) -> List[List[Any]]:
         ),
     )
     return best_sheet[1]
+
+
+def _read_spreadsheet_rows(file_path: str) -> List[List[Any]]:
+    """
+    Universally loads the best balance sheet worksheet from .xlsx, .xls, .xlsm,
+    .xml (SpreadsheetML), .csv, or HTML-disguised .xls files.
+    """
+    return _select_best_sheet_rows(_read_spreadsheet_sheets(file_path))
 
 
 def _calibrate_columns_from_data(
@@ -430,25 +546,38 @@ def _calibrate_columns_from_data(
         and (_extract_group_number(_normalize_classification(r[class_col])) or 99) <= 5
     ]
 
-    # 2. Code column: must NOT equal class_col
+    # 2. Code column: must NOT equal class_col or any detected description/monetary column
+    reserved_non_code = {
+        detected[k] for k in ("description", "initial", "debit", "credit", "current")
+        if k in detected and detected[k] is not None
+    }
+    desc_hint = detected.get("description")
     code_col = detected.get("code")
-    if code_col == class_col:
+    if code_col == class_col or code_col in reserved_non_code:
         code_col = None
     if code_col is None:
-        # Look for an integer-like column before or right after class_col
+        # Look for an integer-like reduced code column strictly before description/monetary columns
         best_code_col = None
         best_code_hits = 0
-        for col_i in range(min(4, max_cols)):
-            if col_i == class_col:
+        upper_bound = min(4, max_cols, desc_hint if desc_hint is not None else max_cols)
+        for col_i in range(upper_bound):
+            if col_i == class_col or col_i in reserved_non_code:
                 continue
-            hits = sum(
-                1 for r in acct_rows
-                if len(r) > col_i and re.match(r"^\d{1,10}$", _clean_code(r[col_i]))
+            vals = [str(r[col_i]).strip() for r in acct_rows if len(r) > col_i and r[col_i] not in (None, "")]
+            if not vals:
+                continue
+            # Reject monetary columns (decimals, negatives, commas)
+            has_decimal_or_neg = any(
+                ("." in v and not re.match(r"^\d+\.0+$", v)) or "," in v or v.startswith("-")
+                for v in vals
             )
-            if hits > best_code_hits:
-                best_code_hits = hits
+            if has_decimal_or_neg:
+                continue
+            int_hits = sum(1 for v in vals if re.match(r"^[1-9]\d{0,9}$", _clean_code(v)))
+            if int_hits > best_code_hits and int_hits >= max(1, len(vals) // 4):
+                best_code_hits = int_hits
                 best_code_col = col_i
-        code_col = best_code_col if best_code_col is not None else (0 if class_col != 0 else -1)
+        code_col = best_code_col if best_code_col is not None else -1
 
     # 3. Analyze every remaining column across acct_rows: numeric count, D/C count, text length
     num_counts: Dict[int, int] = {}
@@ -570,19 +699,32 @@ def _apply_dc_indicator(val: Decimal, dc_cell: Any) -> Decimal:
     return val
 
 
-def parse_qmax_balance_sheet(file_path: str) -> Dict[str, Any]:
+def _parse_rows_to_accounts(
+    raw_rows: List[List[Any]],
+    params_meta: Optional[Dict[str, str]] = None,
+    preserve_dotted_code: bool = False,
+) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
     """
-    Parses a Q-MAX or standard Brazilian accounting balance sheet spreadsheet
-    (.xls, .xlsx, .xlsm, .csv, HTML/XML-disguised .xls).
+    Core table parser shared by standard single-file balancetes and DYWIDAG
+    dual-file (Completo + Analítico) Protheus/ERP exports.
+    Returns (extracted_metadata, raw_accounts_list).
     """
-    raw_rows = _read_spreadsheet_rows(file_path)
+    # 1. Localização da Tabela de Contas primeiro (evita confundir linha de cabeçalho com nome da empresa)
+    header_idx = -1
+    start_row = 0
+    for idx, row in enumerate(raw_rows[:40]):
+        if _is_header_row(row):
+            header_idx = idx
+            start_row = idx + 1
+            break
 
-    # 1. Extração do Cabeçalho (primeiras linhas)
+    # 2. Extração do Cabeçalho (somente nas linhas ANTES da tabela de contas)
     company_name = ""
     cnpj = ""
     period = ""
 
-    for idx in range(min(12, len(raw_rows))):
+    meta_scan_limit = header_idx if header_idx >= 0 else min(12, len(raw_rows))
+    for idx in range(min(12, meta_scan_limit)):
         row = raw_rows[idx]
         row_str = " ".join(str(cell or "") for cell in row).replace("\xa0", " ").strip()
 
@@ -615,7 +757,7 @@ def parse_qmax_balance_sheet(file_path: str) -> Dict[str, Any]:
                         and not upper_v.startswith((
                             "EMPRESA:", "CNPJ", "PERÍODO", "PERIODO", "BALANCETE",
                             "PÁGINA", "PAGINA", "DATA", "HORA", "SISTEMA", "EMISSÃO", "EMISSAO",
-                            "CÓDIGO", "CODIGO", "CLASSIF", "CONTA",
+                            "CÓDIGO", "CODIGO", "CLASSIF", "CONTA", "DESCRI", "SALDO",
                         ))
                         and not re.search(r"\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}", val)
                         and not re.search(r"\d{2}/\d{2}/\d{4}", val)
@@ -624,8 +766,8 @@ def parse_qmax_balance_sheet(file_path: str) -> Dict[str, Any]:
                         company_name = val
                         break
 
-    if not company_name:
-        for idx in range(min(6, len(raw_rows))):
+    if not company_name and meta_scan_limit > 0:
+        for idx in range(min(6, meta_scan_limit)):
             for cell in raw_rows[idx]:
                 s = str(cell or "").replace("\xa0", " ").strip()
                 if (
@@ -633,22 +775,19 @@ def parse_qmax_balance_sheet(file_path: str) -> Dict[str, Any]:
                     and len(s) > 5
                     and not re.search(r"\d{2}/\d{2}/\d{4}", s)
                     and not re.search(r"\d{2}\.\d{3}\.\d{3}", s)
-                    and not s.upper().startswith(("BALANCETE", "CÓDIGO", "CODIGO", "CLASSIF"))
+                    and not s.upper().startswith(("BALANCETE", "CÓDIGO", "CODIGO", "CLASSIF", "DESCRI", "SALDO", "CONTA"))
                 ):
                     company_name = s
                     break
             if company_name:
                 break
 
-    # 2. Localização da Tabela de Contas e Calibração Inteligente de Colunas
-    header_idx = -1
-    start_row = 0
-    for idx, row in enumerate(raw_rows[:40]):
-        if _is_header_row(row):
-            header_idx = idx
-            start_row = idx + 1
-            break
+    if params_meta:
+        company_name = company_name or params_meta.get("company_name", "")
+        cnpj = cnpj or params_meta.get("cnpj", "")
+        period = period or params_meta.get("period", "")
 
+    # 3. Calibração Inteligente de Colunas
     detected_cols: Dict[str, int] = {}
     if header_idx >= 0 and header_idx < len(raw_rows):
         next_r = raw_rows[header_idx + 1] if (header_idx + 1) < len(raw_rows) else None
@@ -664,7 +803,7 @@ def parse_qmax_balance_sheet(file_path: str) -> Dict[str, Any]:
 
     col_map, dc_cols = _calibrate_columns_from_data(raw_rows, start_row, detected_cols)
 
-    # 3. Leitura das Linhas de Contas
+    # 4. Leitura das Linhas de Contas
     all_accounts: List[Dict[str, Any]] = []
 
     for r_idx in range(start_row, len(raw_rows)):
@@ -676,7 +815,13 @@ def parse_qmax_balance_sheet(file_path: str) -> Dict[str, Any]:
         upper_row = row_str.upper()
 
         # Ignora rodapés/cabeçalhos repetidos de página sem interromper o balancete
-        if "SISTEMA LICENCIADO" in upper_row or _is_header_row(row):
+        if (
+            "SISTEMA LICENCIADO" in upper_row
+            or "T O T A I S" in upper_row
+            or "TOTAIS DO PERIODO" in upper_row
+            or "TOTAIS DO PERÍODO" in upper_row
+            or _is_header_row(row)
+        ):
             continue
 
         # Condição de parada: Resumo do Balancete ou Total Geral (somente após já ter lido contas)
@@ -736,7 +881,12 @@ def parse_qmax_balance_sheet(file_path: str) -> Dict[str, Any]:
 
         desc_clean = re.sub(r"\s+", " ", desc_raw).strip()
         indicator = "D" if current_val >= Decimal("0.00") else "C"
-        unique_code = code_raw or class_raw.replace(".", "")
+        if code_raw:
+            unique_code = code_raw
+        elif preserve_dotted_code:
+            unique_code = class_raw
+        else:
+            unique_code = class_raw.replace(".", "")
 
         all_accounts.append({
             "code": unique_code,
@@ -749,21 +899,69 @@ def parse_qmax_balance_sheet(file_path: str) -> Dict[str, Any]:
             "current_balance": float(current_val),
             "indicator": indicator,
             "nature": indicator,
-            "is_analytical": False,  # Resolved structurally below
+            "is_analytical": False,
             "group": group_int,
             "group_name": "ATIVO" if group_int == 1 else ("PASSIVO & PL" if group_int == 2 else f"GRUPO {group_int}"),
             "is_zero_movement": (debit_val == Decimal("0.00") and credit_val == Decimal("0.00") and current_val == Decimal("0.00")),
             "_has_explicit_code": bool(code_raw),
         })
 
+    return {"company_name": company_name, "cnpj": cnpj, "period": period}, all_accounts
+
+
+def parse_qmax_balance_sheet(file_path: str) -> Dict[str, Any]:
+    """
+    Parses a Q-MAX or standard Brazilian accounting balance sheet spreadsheet
+    (.xls, .xlsx, .xlsm, .xml, .csv, HTML/XML-disguised .xls).
+    """
+    sheets = _read_spreadsheet_sheets(file_path)
+    params_meta = _extract_params_metadata(sheets)
+    raw_rows = _select_best_sheet_rows(sheets)
+
+    extracted_meta, all_accounts = _parse_rows_to_accounts(
+        raw_rows,
+        params_meta=params_meta,
+        preserve_dotted_code=False,
+    )
+    company_name = extracted_meta["company_name"]
+    cnpj = extracted_meta["cnpj"]
+    period = extracted_meta["period"]
+
     # 4. Detecção Estrutural de Contas Analíticas (compatível com QUALQUER máscara de plano de contas!)
     # Uma conta é sintética se outra conta do balancete começa com "<classificacao>."
     all_classes = [a["classification"] for a in all_accounts]
+    all_classes_set = set(all_classes)
     parent_classes = set()
     for cls in all_classes:
         parts = cls.split(".")
         for k in range(1, len(parts)):
             parent_classes.add(".".join(parts[:k]))
+
+    # Também detecta hierarquia por prefixo de dígitos quando a máscara do ERP não alinha nos pontos
+    # (ex.: 1.1.1 -> 1.1.10.1 -> 1.1.10.100.000 e 1.1.10.2 -> 1.1.10.200.000)
+    digits_by_cls = {cls: cls.replace(".", "") for cls in all_classes_set}
+    depth_by_cls = {cls: len(cls.split(".")) for cls in all_classes_set}
+    for cls in all_classes_set:
+        parts = cls.split(".")
+        if len(parts) < 2:
+            continue
+        direct_dot_parent = ".".join(parts[:-1])
+        if direct_dot_parent in all_classes_set:
+            continue
+        c_digits = digits_by_cls[cls]
+        c_depth = depth_by_cls[cls]
+        best_parent = None
+        best_len = 0
+        for cand in all_classes_set:
+            if cand == cls or depth_by_cls[cand] >= c_depth:
+                continue
+            cand_digits = digits_by_cls[cand]
+            if len(cand_digits) < len(c_digits) and c_digits.startswith(cand_digits):
+                if len(cand_digits) > best_len:
+                    best_len = len(cand_digits)
+                    best_parent = cand
+        if best_parent:
+            parent_classes.add(best_parent)
 
     # Verifica se existem contas no padrão estrito Q-MAX (5-6 dígitos no último nível) nos grupos 1/2
     strict_g12_matches = [
@@ -842,6 +1040,7 @@ def parse_qmax_balance_sheet(file_path: str) -> Dict[str, Any]:
             "company_name": clean_company,
             "cnpj": clean_cnpj,
             "period": clean_period,
+            "source_mode": "STANDARD",
         },
         "accounts": all_accounts,
         "analytical_accounts": analytical_accounts,
@@ -853,6 +1052,149 @@ def parse_qmax_balance_sheet(file_path: str) -> Dict[str, Any]:
             "total_asset_final": float(total_active),
             "total_liability_final": float(total_passive),
             "is_balanced": is_balanced,
+        },
+        # Backward-compatible fields
+        "company_name": clean_company,
+        "cnpj": clean_cnpj,
+        "period": clean_period,
+        "total_rows": len(all_accounts),
+        "analytical_count": len(analytical_accounts),
+        "all_rows": all_accounts,
+        "totals": {
+            "total_active": str(total_active),
+            "total_passive": str(total_passive),
+            "difference": str(diff_integrity),
+            "is_balanced": is_balanced,
+        },
+    }
+
+
+def parse_dywidag_balance_sheets(completo_path: str, analitico_path: str) -> Dict[str, Any]:
+    """
+    Parses the DYWIDAG dual-file monthly balance sheet layout (TOTVS Protheus XML
+    SpreadsheetML, .xlsx, .xls, .xlsm, or .csv):
+    - `completo_path`: full trial balance with all synthetic and analytical accounts
+      (populates the 'Balancete' worksheet).
+    - `analitico_path`: analytical accounts file defining the exact set of accounts
+      that receive 'Fichas de Conciliação' (Groups 1 and 2, using 'Saldo atual' / 'Saldo base').
+    """
+    comp_sheets = _read_spreadsheet_sheets(completo_path)
+    ana_sheets = _read_spreadsheet_sheets(analitico_path)
+
+    comp_params = _extract_params_metadata(comp_sheets)
+    ana_params = _extract_params_metadata(ana_sheets)
+    merged_params = {
+        "company_name": comp_params.get("company_name") or ana_params.get("company_name") or "",
+        "cnpj": comp_params.get("cnpj") or ana_params.get("cnpj") or "",
+        "period": comp_params.get("period") or ana_params.get("period") or "",
+    }
+
+    comp_meta, completo_accounts = _parse_rows_to_accounts(
+        _select_best_sheet_rows(comp_sheets),
+        params_meta=merged_params,
+        preserve_dotted_code=True,
+    )
+    ana_meta, analitico_rows = _parse_rows_to_accounts(
+        _select_best_sheet_rows(ana_sheets),
+        params_meta=merged_params,
+        preserve_dotted_code=True,
+    )
+
+    if not completo_accounts:
+        raise ValueError(
+            "Nenhuma conta foi encontrada no arquivo COMPLETO. "
+            "Verifique se o arquivo enviado no campo 'Balancete Completo' é um balancete válido (.xml, .xls, .xlsx ou .csv)."
+        )
+    if not analitico_rows:
+        raise ValueError(
+            "Nenhuma conta analítica foi encontrada no arquivo ANALÍTICO. "
+            "Verifique se o arquivo enviado no campo 'Balancete Analítico' contém as contas analíticas (.xml, .xls, .xlsx ou .csv)."
+        )
+
+    # Index authoritative analytical accounts from ANALITICO by normalized classification
+    analitico_by_cls: Dict[str, Dict[str, Any]] = {}
+    for row_acc in analitico_rows:
+        row_acc.pop("_has_explicit_code", None)
+        cls = row_acc["classification"]
+        if cls and cls not in analitico_by_cls:
+            analitico_by_cls[cls] = row_acc
+
+    # Mark analytical accounts on COMPLETO and deduplicate by classification if repeated across pages
+    all_accounts: List[Dict[str, Any]] = []
+    seen_completo_cls: set = set()
+    for acc in completo_accounts:
+        acc.pop("_has_explicit_code", None)
+        cls = acc["classification"]
+        if cls in seen_completo_cls:
+            continue
+        seen_completo_cls.add(cls)
+        if cls in analitico_by_cls:
+            acc["is_analytical"] = True
+            # Ensure balance aligns with ANALITICO's Saldo atual / Saldo base if COMPLETO had 0
+            ana_ref = analitico_by_cls[cls]
+            if round(acc["final_balance"], 2) == 0 and round(ana_ref["final_balance"], 2) != 0:
+                acc["final_balance"] = ana_ref["final_balance"]
+                acc["current_balance"] = ana_ref["current_balance"]
+                acc["indicator"] = ana_ref["indicator"]
+                acc["nature"] = ana_ref["nature"]
+        else:
+            acc["is_analytical"] = False
+        all_accounts.append(acc)
+
+    # Append any Group 1/2 analytical account present in ANALITICO but missing from COMPLETO
+    for cls, ana_acc in analitico_by_cls.items():
+        if cls not in seen_completo_cls and ana_acc["group"] in (1, 2):
+            ana_copy = dict(ana_acc)
+            ana_copy["is_analytical"] = True
+            all_accounts.append(ana_copy)
+            seen_completo_cls.add(cls)
+
+    analytical_accounts: List[Dict[str, Any]] = []
+    total_active = Decimal("0.00")
+    total_passive = Decimal("0.00")
+    asset_ana_count = 0
+    liab_ana_count = 0
+
+    for acc in all_accounts:
+        if not acc["is_analytical"]:
+            continue
+        g = acc["group"]
+        cur_dec = Decimal(str(round(acc["final_balance"], 2)))
+        if g == 1:
+            total_active += cur_dec
+            asset_ana_count += 1
+            analytical_accounts.append(acc)
+        elif g == 2:
+            total_passive += cur_dec
+            liab_ana_count += 1
+            analytical_accounts.append(acc)
+
+    diff_integrity = abs(total_active) - abs(total_passive)
+    is_balanced = abs(diff_integrity) < Decimal("0.05")
+
+    clean_company = comp_meta.get("company_name") or ana_meta.get("company_name") or "DYWIDAG"
+    clean_cnpj = comp_meta.get("cnpj") or ana_meta.get("cnpj") or ""
+    clean_period = comp_meta.get("period") or ana_meta.get("period") or ""
+
+    return {
+        "metadata": {
+            "company_name": clean_company,
+            "cnpj": clean_cnpj,
+            "period": clean_period,
+            "source_mode": "DYWIDAG",
+        },
+        "accounts": all_accounts,
+        "analytical_accounts": analytical_accounts,
+        "summary": {
+            "total_accounts": len(all_accounts),
+            "analytical_count": len(analytical_accounts),
+            "asset_analytical_count": asset_ana_count,
+            "liability_analytical_count": liab_ana_count,
+            "total_asset_final": float(total_active),
+            "total_liability_final": float(total_passive),
+            "is_balanced": is_balanced,
+            "completo_count": len(all_accounts),
+            "analitico_source_count": len(analitico_by_cls),
         },
         # Backward-compatible fields
         "company_name": clean_company,

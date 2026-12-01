@@ -3871,8 +3871,8 @@ async def balance_sheet_upload_endpoint(
     import tempfile
 
     suffix = Path(file.filename or "balancete.xlsx").suffix.lower()
-    if suffix not in (".xlsx", ".xls", ".xlsm", ".csv"):
-        raise HTTPException(400, "Formato do balancete não suportado. Envie um arquivo Excel (.xlsx, .xls, .xlsm) ou CSV.")
+    if suffix not in (".xlsx", ".xls", ".xlsm", ".csv", ".xml"):
+        raise HTTPException(400, "Formato do balancete não suportado. Envie um arquivo Excel (.xlsx, .xls, .xlsm), XML (.xml) ou CSV.")
 
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_f:
         content = await file.read()
@@ -3883,12 +3883,59 @@ async def balance_sheet_upload_endpoint(
         parsed = parse_qmax_balance_sheet(tmp_path)
         return parsed
     except Exception as exc:
-        raise HTTPException(400, f"Falha ao ler o balancete Q-MAX: {str(exc)}")
+        raise HTTPException(400, f"Falha ao ler o balancete: {str(exc)}")
     finally:
         try:
             os.remove(tmp_path)
         except OSError:
             pass
+
+
+@router.post("/balance-sheet/upload-dywidag")
+async def balance_sheet_upload_dywidag_endpoint(
+    completo_file: UploadFile = File(...),
+    analitico_file: UploadFile = File(...),
+):
+    """
+    Realiza o upload e parsing do Mapa de Conciliação no modo DYWIDAG (2 arquivos):
+    - `completo_file`: Balancete Completo com todas as contas (popula a aba Balancete)
+    - `analitico_file`: Balancete Analítico com as contas que receberão Fichas de Conciliação
+      (usando 'Saldo atual' / 'Saldo base' nos grupos 1 e 2)
+    Aceita XML SpreadsheetML (Protheus), .xlsx, .xls, .xlsm e .csv.
+    """
+    from app.engine.balance_sheet_parser import parse_dywidag_balance_sheets
+    import tempfile
+
+    allowed_exts = (".xml", ".xlsx", ".xls", ".xlsm", ".csv")
+    comp_suffix = Path(completo_file.filename or "completo.xml").suffix.lower()
+    ana_suffix = Path(analitico_file.filename or "analitico.xml").suffix.lower()
+
+    if comp_suffix not in allowed_exts:
+        raise HTTPException(400, "Formato do arquivo COMPLETO não suportado. Envie .xml, .xlsx, .xls, .xlsm ou .csv.")
+    if ana_suffix not in allowed_exts:
+        raise HTTPException(400, "Formato do arquivo ANALÍTICO não suportado. Envie .xml, .xlsx, .xls, .xlsm ou .csv.")
+
+    tmp_comp = ""
+    tmp_ana = ""
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=comp_suffix) as f1:
+            f1.write(await completo_file.read())
+            tmp_comp = f1.name
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ana_suffix) as f2:
+            f2.write(await analitico_file.read())
+            tmp_ana = f2.name
+
+        parsed = parse_dywidag_balance_sheets(tmp_comp, tmp_ana)
+        return parsed
+    except Exception as exc:
+        raise HTTPException(400, f"Falha ao ler os arquivos DYWIDAG: {str(exc)}")
+    finally:
+        for p in (tmp_comp, tmp_ana):
+            if p:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
 
 @router.post("/balance-sheet/export-excel")

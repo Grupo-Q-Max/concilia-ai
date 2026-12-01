@@ -1092,6 +1092,7 @@ export interface BalanceSheetMetadata {
   preparer?: string;
   reviewer?: string;
   review_date?: string;
+  source_mode?: "STANDARD" | "DYWIDAG";
 }
 
 export interface FichaDocument {
@@ -1156,6 +1157,46 @@ export async function uploadBalanceSheet(file: File): Promise<{
       if (parsed.detail) detail = parsed.detail;
     } catch {}
     throw new Error(detail || `Erro ao processar balancete (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function uploadDywidagBalanceSheets(
+  completoFile: File,
+  analiticoFile: File
+): Promise<{
+  metadata: BalanceSheetMetadata;
+  accounts: BalanceSheetAccount[];
+  analytical_accounts: BalanceSheetAccount[];
+  summary: {
+    total_accounts: number;
+    analytical_count: number;
+    asset_analytical_count: number;
+    liability_analytical_count: number;
+    total_asset_final: number;
+    total_liability_final: number;
+    is_balanced: boolean;
+    completo_count?: number;
+    analitico_source_count?: number;
+  };
+}> {
+  const form = new FormData();
+  form.append("completo_file", completoFile);
+  form.append("analitico_file", analiticoFile);
+
+  const res = await authFetch(`${API_BASE}/balance-sheet/upload-dywidag`, {
+    method: "POST",
+    body: form,
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao processar arquivos DYWIDAG (HTTP ${res.status}).`);
   }
   return res.json();
 }
