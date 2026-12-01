@@ -19,17 +19,87 @@ import {
   Loader2,
   FileText,
   Sparkles,
-  RotateCcw
+  RotateCcw,
+  Paperclip,
+  Eye,
+  FolderArchive
 } from "lucide-react";
 import {
   uploadBalanceSheet,
   exportBalanceSheetExcel,
+  exportBalanceSheetZip,
   getStoredAuthUser,
   BalanceSheetAccount,
   BalanceSheetMetadata,
   BalanceSheetFicha,
+  FichaDocument,
   FichaItem
 } from "@/lib/api";
+import {
+  saveFichaDocData,
+  getFichaDocData,
+  deleteFichaDocData,
+  clearFichaDocsByPrefix,
+  readFileAsBase64DataUrl,
+  formatFileSize,
+} from "@/lib/fichaDocStore";
+
+const MAX_DOC_FILE_BYTES = 25 * 1024 * 1024; // 25 MB per supporting document
+
+function getDocVisualStyle(filename: string): {
+  badge: string;
+  badgeClass: string;
+  borderClass: string;
+  softBgClass: string;
+} {
+  const ext = (filename.split(".").pop() || "").toLowerCase();
+  if (ext === "pdf") {
+    return {
+      badge: "PDF",
+      badgeClass: "bg-red-600 text-white",
+      borderClass: "border-red-300",
+      softBgClass: "bg-red-50",
+    };
+  }
+  if (["xlsx", "xls", "xlsm", "csv"].includes(ext)) {
+    return {
+      badge: "XLS",
+      badgeClass: "bg-emerald-600 text-white",
+      borderClass: "border-emerald-300",
+      softBgClass: "bg-emerald-50",
+    };
+  }
+  if (["docx", "doc", "rtf"].includes(ext)) {
+    return {
+      badge: "DOC",
+      badgeClass: "bg-blue-600 text-white",
+      borderClass: "border-blue-300",
+      softBgClass: "bg-blue-50",
+    };
+  }
+  if (["png", "jpg", "jpeg", "gif", "webp", "bmp"].includes(ext)) {
+    return {
+      badge: "IMG",
+      badgeClass: "bg-violet-600 text-white",
+      borderClass: "border-violet-300",
+      softBgClass: "bg-violet-50",
+    };
+  }
+  if (["xml", "ofx", "json"].includes(ext)) {
+    return {
+      badge: ext.toUpperCase().slice(0, 4),
+      badgeClass: "bg-amber-600 text-white",
+      borderClass: "border-amber-300",
+      softBgClass: "bg-amber-50",
+    };
+  }
+  return {
+    badge: (ext.toUpperCase().slice(0, 4) || "ARQ"),
+    badgeClass: "bg-slate-700 text-white",
+    borderClass: "border-slate-300",
+    softBgClass: "bg-slate-50",
+  };
+}
 
 type SubTab = "painel" | "capa" | "balancete" | "fichas";
 
@@ -52,9 +122,12 @@ export default function BalanceSheetReconciliationView() {
   const [subTab, setSubTab] = useState<SubTab>("painel");
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportingZip, setExportingZip] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [uploadedFilename, setUploadedFilename] = useState<string>("");
+  const [dragOverDoc, setDragOverDoc] = useState(false);
+  const [quickAttachCode, setQuickAttachCode] = useState<string | null>(null);
 
   // Isolated per-user localStorage key
   const storageKey = useMemo(() => {
@@ -85,6 +158,7 @@ export default function BalanceSheetReconciliationView() {
   const [fichaSidebarSearch, setFichaSidebarSearch] = useState("");
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const quickAttachInputRef = useRef<HTMLInputElement>(null);
 
   // Auto-clear success messages
   useEffect(() => {
@@ -132,13 +206,15 @@ export default function BalanceSheetReconciliationView() {
 
   // Analytical accounts from Groups 1 (Ativo) and 2 (Passivo / PL)
   const analyticalAccounts = useMemo(() => {
-    return accounts.filter(
-      (a) =>
+    return accounts.filter((a) => {
+      const grp = Number(a.group) || Number(String(a.classification || "").split(".")[0]) || 0;
+      return (
         a.is_analytical &&
-        (a.classification.startsWith("1") || a.classification.startsWith("2")) &&
+        (grp === 1 || grp === 2) &&
         // Saldo Atual zerado: não cria aba/ficha de conciliação
         Math.round((Number(a.final_balance) || 0) * 100) !== 0
-    );
+      );
+    });
   }, [accounts]);
 
   const analyticalCodesSet = useMemo(() => {
@@ -165,9 +241,11 @@ export default function BalanceSheetReconciliationView() {
     const diffDebit = Math.round((concDebit - bsDebit) * 100) / 100;
     const diffCredit = Math.round((concCredit - bsCredit) * 100) / 100;
     const isBalanced = diffDebit === 0 && diffCredit === 0;
-    // Regra: sem documento suporte anexado, a observação é obrigatória
+    // Regra: sem documento suporte anexado/informado, a observação é obrigatória
     const hasSupport =
-      (ficha?.documents?.length || 0) > 0 || (ficha?.observations || "").trim().length > 0;
+      (ficha?.documents?.length || 0) > 0 ||
+      (ficha?.support_doc_note || "").trim().length > 0 ||
+      (ficha?.observations || "").trim().length > 0;
     const isReconciled = isBalanced && hasSupport;
 
     return {
@@ -192,14 +270,17 @@ export default function BalanceSheetReconciliationView() {
     let passivoCount = 0;
     let totalAtivo = 0;
     let totalPassivo = 0;
+    let totalAttachedDocs = 0;
 
     analyticalAccounts.forEach((acc) => {
       const m = getFichaMetrics(acc.code);
       if (m?.isReconciled) reconciled += 1;
-      if (acc.classification.startsWith("1")) {
+      totalAttachedDocs += fichas[acc.code]?.documents?.length || 0;
+      const grp = Number(acc.group) || Number(String(acc.classification || "").split(".")[0]) || 0;
+      if (grp === 1) {
         ativoCount += 1;
         totalAtivo += Number(acc.final_balance) || 0;
-      } else if (acc.classification.startsWith("2")) {
+      } else if (grp === 2) {
         passivoCount += 1;
         totalPassivo += Number(acc.final_balance) || 0;
       }
@@ -215,6 +296,7 @@ export default function BalanceSheetReconciliationView() {
       passivoCount,
       totalAtivo,
       totalPassivo,
+      totalAttachedDocs,
       percent,
     };
   }, [analyticalAccounts, fichas]);
@@ -242,29 +324,38 @@ export default function BalanceSheetReconciliationView() {
         period: (data as any).period || "",
       };
 
-      const rawAccounts: BalanceSheetAccount[] = (data.accounts || (data as any).all_rows || []).map((a: any) => ({
-        code: String(a.code || "").trim(),
-        classification: String(a.classification || "").trim(),
-        description: String(a.description || "").trim(),
-        initial_balance: Number(a.initial_balance) || 0,
-        debit: Number(a.debit) || 0,
-        credit: Number(a.credit) || 0,
-        final_balance: Number(a.final_balance ?? a.current_balance) || 0,
-        indicator: (a.indicator || a.nature || (Number(a.final_balance ?? a.current_balance) >= 0 ? "D" : "C")) as "D" | "C",
-        is_analytical: Boolean(a.is_analytical),
-        group: Number(a.group) || Number(String(a.classification || "0")[0]) || 0,
-      }));
+      const rawAccounts: BalanceSheetAccount[] = (data.accounts || (data as any).all_rows || []).map((a: any) => {
+        const clsStr = String(a.classification || "").trim();
+        const firstSeg = Number(clsStr.split(".")[0]) || 0;
+        return {
+          code: String(a.code || "").trim(),
+          classification: clsStr,
+          description: String(a.description || "").trim(),
+          initial_balance: Number(a.initial_balance) || 0,
+          debit: Number(a.debit) || 0,
+          credit: Number(a.credit) || 0,
+          final_balance: Number(a.final_balance ?? a.current_balance) || 0,
+          indicator: (a.indicator || a.nature || (Number(a.final_balance ?? a.current_balance) >= 0 ? "D" : "C")) as "D" | "C",
+          is_analytical: Boolean(a.is_analytical),
+          group: Number(a.group) || firstSeg,
+        };
+      });
 
       const anaList = rawAccounts.filter(
         (a) =>
           a.is_analytical &&
-          (a.classification.startsWith("1") || a.classification.startsWith("2")) &&
+          (a.group === 1 || a.group === 2) &&
           Math.round((Number(a.final_balance) || 0) * 100) !== 0
       );
 
       if (rawAccounts.length === 0 || anaList.length === 0) {
+        const totalG12 = rawAccounts.filter((a) => a.group === 1 || a.group === 2).length;
+        const detail =
+          rawAccounts.length > 0
+            ? ` (${rawAccounts.length} contas lidas, ${totalG12} nos grupos 1/2, mas nenhuma analítica com saldo atual diferente de zero).`
+            : ".";
         throw new Error(
-          "Nenhuma conta analítica de Ativo (grupo 1) ou Passivo (grupo 2) com saldo atual diferente de zero foi encontrada neste arquivo. Verifique se é um Balancete Q-MAX (.xls ou .xlsx)."
+          `Nenhuma conta analítica de Ativo (grupo 1) ou Passivo (grupo 2) com saldo atual diferente de zero foi encontrada neste arquivo${detail} Verifique se o arquivo é um Balancete (.xls, .xlsx ou .csv).`
         );
       }
 
@@ -305,9 +396,12 @@ export default function BalanceSheetReconciliationView() {
           ],
           documents: [],
           observations: "",
+          support_doc_note: "",
         };
       });
 
+      // Clear any previous binary documents when loading a brand-new balancete
+      await clearFichaDocsByPrefix(`${storageKey}::`);
       setFichas(newFichas);
       setSelectedAccountCode(anaList[0].code);
       setSubTab("painel");
@@ -340,10 +434,65 @@ export default function BalanceSheetReconciliationView() {
     try {
       localStorage.removeItem(storageKey);
     } catch {}
+    clearFichaDocsByPrefix(`${storageKey}::`).catch(() => {});
     setSubTab("painel");
   };
 
-  // Export complete Excel Map (Capa + Fichas de Conciliação + Balancete + 1 aba por conta com links e fórmulas)
+  // Hydrate binary payloads from IndexedDB into projectData before Excel/ZIP export
+  const buildHydratedExportPayload = async () => {
+    let embeddedDocsCount = 0;
+    const orderedFichas = await Promise.all(
+      analyticalAccounts.map(async (acc) => {
+        const existing = fichas[acc.code];
+        const baseFicha: BalanceSheetFicha = existing || {
+          code: acc.code,
+          classification: acc.classification,
+          description: acc.description,
+          balance_sheet_balance: acc.final_balance,
+          indicator: acc.indicator,
+          items: [],
+          documents: [],
+          observations: "",
+          support_doc_note: "",
+        };
+
+        const hydratedDocs = await Promise.all(
+          (baseFicha.documents || []).map(async (doc) => {
+            if (doc.base64) {
+              embeddedDocsCount += 1;
+              return doc;
+            }
+            const stored = await getFichaDocData(`${storageKey}::${doc.id}`);
+            if (stored) {
+              embeddedDocsCount += 1;
+              return { ...doc, base64: stored };
+            }
+            return doc;
+          })
+        );
+
+        return {
+          ...baseFicha,
+          documents: hydratedDocs,
+        };
+      })
+    );
+
+    return {
+      embeddedDocsCount,
+      orderedFichas,
+      projectData: {
+        metadata: {
+          ...metadata,
+          reconciliation_date: formatBrDate(metadata.reconciliation_date),
+        },
+        accounts,
+        fichas: orderedFichas,
+      },
+    };
+  };
+
+  // Export complete Excel Map (Capa + Fichas de Conciliação + Balancete + 1 aba por conta com links, fórmulas e Objetos OLE embutidos)
   const handleExportExcel = async () => {
     if (accounts.length === 0) {
       setError("Importe um balancete primeiro para gerar o Mapa em Excel.");
@@ -353,29 +502,7 @@ export default function BalanceSheetReconciliationView() {
     setExporting(true);
     setError(null);
     try {
-      const orderedFichas = analyticalAccounts.map((acc) => {
-        const existing = fichas[acc.code];
-        return (
-          existing || {
-            code: acc.code,
-            classification: acc.classification,
-            description: acc.description,
-            balance_sheet_balance: acc.final_balance,
-            indicator: acc.indicator,
-            items: [],
-            documents: [],
-          }
-        );
-      });
-
-      const projectData = {
-        metadata: {
-          ...metadata,
-          reconciliation_date: formatBrDate(metadata.reconciliation_date),
-        },
-        accounts,
-        fichas: orderedFichas,
-      };
+      const { projectData, orderedFichas, embeddedDocsCount } = await buildHydratedExportPayload();
 
       const blob = await exportBalanceSheetExcel(projectData);
       const url = window.URL.createObjectURL(blob);
@@ -389,12 +516,47 @@ export default function BalanceSheetReconciliationView() {
       document.body.removeChild(a);
 
       setSuccessMsg(
-        `Mapa Excel gerado com sucesso! Contém Capa, Fichas de Conciliação, Balancete e ${orderedFichas.length} abas individuais com hiperlinks e fórmulas.`
+        embeddedDocsCount > 0
+          ? `Mapa Excel gerado com sucesso! ${orderedFichas.length} abas com hiperlinks, fórmulas e ${embeddedDocsCount} documento(s) suporte embutido(s) como Objeto clicável no Excel.`
+          : `Mapa Excel gerado com sucesso! Contém Capa, Fichas de Conciliação, Balancete e ${orderedFichas.length} abas individuais com hiperlinks e fórmulas.`
       );
     } catch (err: any) {
       setError(err.message || "Erro ao exportar o Mapa de Conciliação em Excel.");
     } finally {
       setExporting(false);
+    }
+  };
+
+  // Export ZIP package (Excel com Objetos embutidos + pasta documentos_suporte/)
+  const handleExportZip = async () => {
+    if (accounts.length === 0) {
+      setError("Importe um balancete primeiro para gerar o pacote ZIP.");
+      return;
+    }
+
+    setExportingZip(true);
+    setError(null);
+    try {
+      const { projectData, embeddedDocsCount } = await buildHydratedExportPayload();
+
+      const blob = await exportBalanceSheetZip(projectData);
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const safeName = (metadata.company_name || "Empresa").replace(/[^a-zA-Z0-9]/g, "_").slice(0, 35);
+      a.download = `Mapa_Conciliacao_${safeName}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+
+      setSuccessMsg(
+        `Pacote ZIP gerado com sucesso! Inclui o Mapa Excel e ${embeddedDocsCount} arquivo(s) na pasta documentos_suporte/.`
+      );
+    } catch (err: any) {
+      setError(err.message || "Erro ao exportar pacote ZIP.");
+    } finally {
+      setExportingZip(false);
     }
   };
 
@@ -447,29 +609,100 @@ export default function BalanceSheetReconciliationView() {
     });
   };
 
-  const handleAddDocuments = (code: string, files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    const nowIso = new Date().toLocaleString("pt-BR");
-    const docs = Array.from(files).map((file, i) => ({
-      id: `doc_${Date.now()}_${i}`,
-      name: file.name,
-      size: file.size,
-      type: file.type,
-      uploaded_at: nowIso,
-    }));
+  const handleUpdateSupportDocNote = (code: string, value: string) => {
     setFichas((prev) => {
       const f = prev[code];
       if (!f) return prev;
-      return { ...prev, [code]: { ...f, documents: [...(f.documents || []), ...docs] } };
+      return { ...prev, [code]: { ...f, support_doc_note: value } };
     });
   };
 
+  const handleAddDocuments = async (code: string, files: FileList | File[] | null) => {
+    if (!files || files.length === 0) return;
+    const fileList = Array.from(files);
+    const nowIso = new Date().toLocaleString("pt-BR");
+    const addedDocs: FichaDocument[] = [];
+    const rejected: string[] = [];
+
+    for (let i = 0; i < fileList.length; i++) {
+      const file = fileList[i];
+      if (file.size > MAX_DOC_FILE_BYTES) {
+        rejected.push(`${file.name} (acima de 25 MB)`);
+        continue;
+      }
+      try {
+        const dataUrl = await readFileAsBase64DataUrl(file);
+        const docId = `doc_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`;
+        await saveFichaDocData(`${storageKey}::${docId}`, dataUrl);
+        addedDocs.push({
+          id: docId,
+          name: file.name,
+          size: file.size,
+          type: file.type,
+          uploaded_at: nowIso,
+          has_binary: true,
+        });
+      } catch {
+        rejected.push(file.name);
+      }
+    }
+
+    if (addedDocs.length > 0) {
+      setFichas((prev) => {
+        const f = prev[code];
+        if (!f) return prev;
+        return { ...prev, [code]: { ...f, documents: [...(f.documents || []), ...addedDocs] } };
+      });
+      setSuccessMsg(
+        `${addedDocs.length} objeto(s)/arquivo(s) anexado(s) à conta ${code} — será(ão) embutido(s) como Objeto clicável no Excel.`
+      );
+    }
+    if (rejected.length > 0) {
+      setError(`Não foi possível anexar: ${rejected.join(", ")}.`);
+    }
+  };
+
   const handleRemoveDocument = (code: string, docId: string) => {
+    deleteFichaDocData(`${storageKey}::${docId}`).catch(() => {});
     setFichas((prev) => {
       const f = prev[code];
       if (!f) return prev;
       return { ...prev, [code]: { ...f, documents: (f.documents || []).filter((d) => d.id !== docId) } };
     });
+  };
+
+  const handleOpenDocument = async (doc: FichaDocument) => {
+    try {
+      const dataUrl = doc.base64 || (await getFichaDocData(`${storageKey}::${doc.id}`));
+      if (!dataUrl) {
+        setError(`Arquivo "${doc.name}" não tem conteúdo salvo localmente. Anexe novamente para abrir ou embutir no Excel.`);
+        return;
+      }
+      const res = await fetch(dataUrl);
+      const blob = await res.blob();
+      const blobUrl = window.URL.createObjectURL(blob);
+      const isInlinePreviewable =
+        blob.type.includes("pdf") || blob.type.startsWith("image/") || blob.type.startsWith("text/");
+      if (isInlinePreviewable) {
+        window.open(blobUrl, "_blank", "noopener,noreferrer");
+        setTimeout(() => window.URL.revokeObjectURL(blobUrl), 60000);
+      } else {
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = doc.name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => window.URL.revokeObjectURL(blobUrl), 10000);
+      }
+    } catch {
+      setError(`Não foi possível abrir o arquivo "${doc.name}".`);
+    }
+  };
+
+  const triggerQuickAttach = (code: string) => {
+    setQuickAttachCode(code);
+    quickAttachInputRef.current?.click();
   };
 
   const handleFillFromBalanceSheet = (code: string) => {
@@ -491,7 +724,8 @@ export default function BalanceSheetReconciliationView() {
   const filteredPainelAccounts = useMemo(() => {
     const term = searchTerm.trim().toLowerCase();
     return analyticalAccounts.filter((acc) => {
-      if (groupFilter !== "ALL" && !acc.classification.startsWith(groupFilter)) return false;
+      const grp = String(Number(acc.group) || Number(String(acc.classification || "").split(".")[0]) || 0);
+      if (groupFilter !== "ALL" && grp !== groupFilter) return false;
       if (!term) return true;
       return (
         acc.code.toLowerCase().includes(term) ||
@@ -535,12 +769,25 @@ export default function BalanceSheetReconciliationView() {
 
   return (
     <div className="space-y-5">
-      {/* Hidden File Input */}
+      {/* Hidden File Inputs */}
       <input
         type="file"
         ref={fileInputRef}
         onChange={handleFileUpload}
-        accept=".xlsx,.xls,.csv"
+        accept=".xlsx,.xls,.xlsm,.csv"
+        className="hidden"
+      />
+      <input
+        type="file"
+        ref={quickAttachInputRef}
+        multiple
+        onChange={(e) => {
+          if (quickAttachCode && e.target.files) {
+            handleAddDocuments(quickAttachCode, e.target.files);
+          }
+          e.target.value = "";
+          setQuickAttachCode(null);
+        }}
         className="hidden"
       />
 
@@ -582,16 +829,31 @@ export default function BalanceSheetReconciliationView() {
               <>
                 <button
                   onClick={handleExportExcel}
-                  disabled={loading || exporting}
+                  disabled={loading || exporting || exportingZip}
                   className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 transition shadow-sm disabled:opacity-50"
                 >
                   {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                  <span>Exportar Mapa Excel ({analyticalAccounts.length} abas)</span>
+                  <span>
+                    Exportar Mapa Excel ({analyticalAccounts.length} abas
+                    {summaryMetrics.totalAttachedDocs > 0 ? ` • ${summaryMetrics.totalAttachedDocs} obj.` : ""})
+                  </span>
                 </button>
+
+                {summaryMetrics.totalAttachedDocs > 0 && (
+                  <button
+                    onClick={handleExportZip}
+                    disabled={loading || exporting || exportingZip}
+                    title="Baixar ZIP contendo o Excel (com objetos embutidos) + pasta separada documentos_suporte/"
+                    className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-slate-800 text-white hover:bg-slate-900 transition shadow-sm disabled:opacity-50"
+                  >
+                    {exportingZip ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FolderArchive className="w-3.5 h-3.5" />}
+                    <span>ZIP + Docs</span>
+                  </button>
+                )}
 
                 <button
                   onClick={handleClearMap}
-                  disabled={loading || exporting}
+                  disabled={loading || exporting || exportingZip}
                   title="Limpar balancete atual"
                   className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-100 text-slate-600 hover:bg-slate-200 transition"
                 >
@@ -786,6 +1048,7 @@ export default function BalanceSheetReconciliationView() {
                         <th className="py-2.5 px-4">Descrição da Conta</th>
                         <th className="py-2.5 px-4 text-right">Saldo (R$)</th>
                         <th className="py-2.5 px-2 text-center">D/C</th>
+                        <th className="py-2.5 px-3 text-center">Doc. Suporte</th>
                         <th className="py-2.5 px-3 text-center">Status</th>
                         <th className="py-2.5 px-4 text-right">Aba da Ficha</th>
                       </tr>
@@ -793,6 +1056,7 @@ export default function BalanceSheetReconciliationView() {
                     <tbody className="divide-y divide-slate-100">
                       {filteredPainelAccounts.map((acc) => {
                         const m = getFichaMetrics(acc.code);
+                        const accDocs = fichas[acc.code]?.documents || [];
                         return (
                           <tr key={acc.code} className="hover:bg-blue-50/40 transition">
                             <td className="py-2.5 px-4 font-mono text-slate-700">{acc.classification}</td>
@@ -811,6 +1075,36 @@ export default function BalanceSheetReconciliationView() {
                             </td>
                             <td className="py-2.5 px-2 text-center font-mono font-bold text-slate-600">
                               {acc.indicator}
+                            </td>
+                            <td className="py-2.5 px-3 text-center">
+                              {accDocs.length > 0 ? (
+                                <div className="inline-flex items-center space-x-1">
+                                  <button
+                                    onClick={() => openAccountFicha(acc.code)}
+                                    title={accDocs.map((d) => d.name).join(" • ")}
+                                    className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition"
+                                  >
+                                    <Paperclip className="w-3 h-3" />
+                                    <span>{accDocs.length} obj.</span>
+                                  </button>
+                                  <button
+                                    onClick={() => triggerQuickAttach(acc.code)}
+                                    title="Anexar mais objetos/arquivos"
+                                    className="p-0.5 rounded text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition"
+                                  >
+                                    <Plus className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  onClick={() => triggerQuickAttach(acc.code)}
+                                  title={`Anexar objeto/arquivo suporte na conta ${acc.code}`}
+                                  className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-lg text-[10px] font-bold bg-blue-50 text-blue-700 hover:bg-blue-100 transition"
+                                >
+                                  <Paperclip className="w-3 h-3" />
+                                  <span>Anexar</span>
+                                </button>
+                              )}
                             </td>
                             <td className="py-2.5 px-3 text-center">
                               {m?.isReconciled ? (
@@ -1345,16 +1639,28 @@ export default function BalanceSheetReconciliationView() {
                     </table>
                   </div>
 
-                  {/* Documento suporte + Observações */}
+                  {/* Documento suporte (Objeto / Arquivo) + Observações */}
                   <div className="p-5 border-t border-slate-200 space-y-4 bg-white">
-                    <div>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <label className="text-xs font-black text-slate-700 uppercase tracking-wide">
-                          Documento Suporte
-                        </label>
-                        <label className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-blue-50 text-blue-700 hover:bg-blue-100 transition cursor-pointer">
-                          <Plus className="w-3 h-3" />
-                          <span>Anexar arquivo</span>
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <label className="text-xs font-black text-slate-800 uppercase tracking-wide flex items-center space-x-1.5">
+                            <Paperclip className="w-3.5 h-3.5 text-blue-600" />
+                            <span>Documento Suporte (Objeto / Arquivo)</span>
+                            {(currentFicha.documents || []).length > 0 && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 normal-case">
+                                Objeto Anexado: SIM ({currentFicha.documents.length})
+                              </span>
+                            )}
+                          </label>
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            Os arquivos anexados aqui são embutidos como <strong>Objeto clicável do Excel</strong> (ícone quadrado na área de Documento Suporte) e validam o STATUS automaticamente.
+                          </p>
+                        </div>
+
+                        <label className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-blue-600 text-white hover:bg-blue-700 transition cursor-pointer shadow-sm">
+                          <Paperclip className="w-3.5 h-3.5" />
+                          <span>Anexar Objeto / Arquivo</span>
                           <input
                             type="file"
                             multiple
@@ -1366,35 +1672,139 @@ export default function BalanceSheetReconciliationView() {
                           />
                         </label>
                       </div>
-                      {(currentFicha.documents || []).length === 0 ? (
-                        <p className="text-[11px] text-slate-400">
-                          Nenhum arquivo anexado — nesse caso a <strong>observação abaixo é obrigatória</strong>.
-                        </p>
-                      ) : (
-                        <ul className="space-y-1">
-                          {currentFicha.documents.map((doc) => (
-                            <li
-                              key={doc.id}
-                              className="flex items-center justify-between text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5"
-                            >
-                              <span className="font-medium text-slate-700 truncate">{doc.name}</span>
-                              <button
-                                onClick={() => handleRemoveDocument(currentAccount.code, doc.id)}
-                                className="text-slate-400 hover:text-rose-600 transition ml-3"
-                                title="Remover documento"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
+
+                      {/* Área de arrastar/soltar + Prévia em quadrados estilo Objeto do Excel */}
+                      <div
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          setDragOverDoc(true);
+                        }}
+                        onDragLeave={() => setDragOverDoc(false)}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          setDragOverDoc(false);
+                          if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                            handleAddDocuments(currentAccount.code, e.dataTransfer.files);
+                          }
+                        }}
+                        className={`rounded-xl border-2 border-dashed p-4 transition ${
+                          dragOverDoc
+                            ? "border-blue-500 bg-blue-50/70"
+                            : (currentFicha.documents || []).length > 0
+                            ? "border-emerald-200 bg-amber-50/30"
+                            : "border-slate-300 bg-slate-50/60"
+                        }`}
+                      >
+                        {(currentFicha.documents || []).length === 0 ? (
+                          <label className="flex flex-col items-center justify-center py-4 text-center cursor-pointer">
+                            <div className="w-10 h-10 rounded-xl bg-white border border-slate-200 shadow-sm flex items-center justify-center text-blue-600 mb-2">
+                              <Upload className="w-5 h-5" />
+                            </div>
+                            <span className="text-xs font-bold text-slate-700">
+                              Arraste o PDF, Excel, imagem ou comprovante aqui — ou clique para selecionar
+                            </span>
+                            <span className="text-[11px] text-slate-400 mt-1">
+                              Sem arquivo anexado ou referência, a <strong>observação abaixo é obrigatória</strong>.
+                            </span>
+                            <input
+                              type="file"
+                              multiple
+                              className="hidden"
+                              onChange={(e) => {
+                                handleAddDocuments(currentAccount.code, e.target.files);
+                                e.target.value = "";
+                              }}
+                            />
+                          </label>
+                        ) : (
+                          <div className="flex flex-wrap items-start gap-3">
+                            {currentFicha.documents.map((doc) => {
+                              const st = getDocVisualStyle(doc.name);
+                              return (
+                                <div
+                                  key={doc.id}
+                                  className="group relative w-36 bg-white border border-slate-300 rounded-lg p-2.5 shadow-sm hover:shadow-md hover:border-blue-400 transition flex flex-col items-center text-center"
+                                  title={`${doc.name} (${formatFileSize(doc.size)}) — Embutido como Objeto no Excel`}
+                                >
+                                  {/* Ícone quadrado estilo Objeto do Excel */}
+                                  <div
+                                    className={`w-12 h-14 rounded-md border-2 ${st.borderClass} ${st.softBgClass} flex flex-col items-center justify-end pb-1.5 relative mb-2`}
+                                  >
+                                    <span className={`px-1.5 py-0.5 rounded text-[9px] font-black tracking-wider ${st.badgeClass}`}>
+                                      {st.badge}
+                                    </span>
+                                  </div>
+
+                                  <p className="text-[11px] font-semibold text-slate-800 break-all line-clamp-2 leading-tight w-full">
+                                    {doc.name}
+                                  </p>
+                                  <span className="text-[10px] text-slate-400 font-mono mt-0.5">
+                                    {formatFileSize(doc.size)}
+                                  </span>
+
+                                  {/* Ações: Abrir/Baixar e Remover */}
+                                  <div className="mt-2 pt-1.5 border-t border-slate-100 w-full flex items-center justify-center space-x-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleOpenDocument(doc)}
+                                      className="inline-flex items-center space-x-1 text-[10px] font-bold text-blue-600 hover:text-blue-800 transition"
+                                      title="Visualizar ou baixar arquivo"
+                                    >
+                                      <Eye className="w-3 h-3" />
+                                      <span>Abrir</span>
+                                    </button>
+                                    <span className="text-slate-200">|</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveDocument(currentAccount.code, doc.id)}
+                                      className="inline-flex items-center space-x-1 text-[10px] font-bold text-slate-400 hover:text-rose-600 transition"
+                                      title="Remover documento"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      <span>Excluir</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+
+                            {/* Card compacto "+" para anexar mais objetos */}
+                            <label className="w-28 h-[152px] rounded-lg border-2 border-dashed border-slate-300 hover:border-blue-400 hover:bg-blue-50/40 transition flex flex-col items-center justify-center text-slate-500 hover:text-blue-700 cursor-pointer p-2 text-center">
+                              <Plus className="w-5 h-5 mb-1" />
+                              <span className="text-[11px] font-bold">Adicionar outro</span>
+                              <input
+                                type="file"
+                                multiple
+                                className="hidden"
+                                onChange={(e) => {
+                                  handleAddDocuments(currentAccount.code, e.target.files);
+                                  e.target.value = "";
+                                }}
+                              />
+                            </label>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Referência / Link opcional (preenche C28 mesmo sem arquivo binário) */}
+                      <div>
+                        <label className="text-[11px] font-bold text-slate-600 block mb-1">
+                          Nome / Link de Referência (opcional — exibido em C28 no Excel)
+                        </label>
+                        <input
+                          type="text"
+                          value={currentFicha.support_doc_note || ""}
+                          onChange={(e) => handleUpdateSupportDocNote(currentAccount.code, e.target.value)}
+                          placeholder="Ex: Extrato Itaú Dez/2026 ou link do SharePoint/Drive..."
+                          className="w-full px-3 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      </div>
                     </div>
 
                     <div>
                       <label className="text-xs font-black text-slate-700 uppercase tracking-wide">
                         Observações
-                        {(currentFicha.documents || []).length === 0 && (
+                        {(currentFicha.documents || []).length === 0 && !(currentFicha.support_doc_note || "").trim() && (
                           <span className="ml-2 text-rose-600 normal-case font-bold">* obrigatória sem documento suporte</span>
                         )}
                       </label>

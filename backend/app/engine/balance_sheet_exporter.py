@@ -14,6 +14,13 @@ from typing import Dict, Any, List, Optional
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.formatting.rule import CellIsRule, FormulaRule
+from openpyxl.worksheet.datavalidation import DataValidation
+
+from app.engine.ole_embedder import (
+    EmbeddedDocumentSpec,
+    decode_base64_payload,
+    embed_ole_objects_in_xlsx,
+)
 
 
 def sanitize_sheet_name(raw_name: str, used_names: set) -> str:
@@ -133,7 +140,10 @@ def export_balance_sheet_map_to_excel(
     if not fichas_list and balancete_rows:
         for acc in balancete_rows:
             cls = str(acc.get("classification", "")).strip()
-            if acc.get("is_analytical") and (cls.startswith("1") or cls.startswith("2")):
+            cls_clean = cls.lstrip("0")
+            grp = acc.get("group")
+            is_g12 = (grp in (1, 2)) or cls_clean.startswith("1") or cls_clean.startswith("2")
+            if acc.get("is_analytical") and is_g12:
                 fichas_list.append({
                     "code": acc.get("code", ""),
                     "classification": cls,
@@ -170,7 +180,7 @@ def export_balance_sheet_map_to_excel(
     FICHAS_SHEET = sanitize_sheet_name("Fichas de Conciliação", used_sheet_names)
     BALANCETE_SHEET = sanitize_sheet_name("Balancete", used_sheet_names)
 
-    # Pre-assign clean, unique sheet names for every analytical account (prefer reduced code, e.g. '5', '536', '10001')
+    # Pre-assign clean, unique sheet names and decode any binary supporting documents
     ficha_sheet_map: Dict[str, str] = {}
     for idx_f, f in enumerate(fichas_list):
         c_code = str(f.get("code") or "").strip()
@@ -180,6 +190,26 @@ def export_balance_sheet_map_to_excel(
         ficha_sheet_map[key] = sh_name
         f["_sheet_name"] = sh_name
         f["_key"] = key
+
+        # Decode binary attachments upfront to compute dynamic drop-zone & OBSERVAÇÕES row
+        decoded_docs: List[Dict[str, Any]] = []
+        for d in (f.get("documents") or []):
+            if not isinstance(d, dict):
+                continue
+            d_name = str(d.get("name") or "Documento").strip()
+            raw_bytes = decode_base64_payload(d.get("base64") or "")
+            decoded_docs.append({"name": d_name, "bytes": raw_bytes})
+        f["_decoded_docs"] = decoded_docs
+        binary_count = sum(1 for d in decoded_docs if d["bytes"])
+        icon_rows = max(1, (binary_count + 4) // 5)
+        obj_start_row = 29
+        obj_end_row = obj_start_row + icon_rows * 4  # 5 rows (29..33) for up to 5 icons
+        hint_row = obj_end_row + 1                   # Row 34
+        obs_start_row = hint_row + 2                 # Row 36
+        f["_obj_start_row"] = obj_start_row
+        f["_obj_end_row"] = obj_end_row
+        f["_hint_row"] = hint_row
+        f["_obs_row"] = obs_start_row
 
     # Pre-map row numbers in Balancete sheet (data starts at row 6)
     bal_row_by_key: Dict[str, int] = {}
@@ -263,7 +293,7 @@ def export_balance_sheet_map_to_excel(
     ws_idx = wb.create_sheet(title=FICHAS_SHEET)
     ws_idx.views.sheetView[0].showGridLines = True
 
-    ws_idx.merge_cells("B1:H1")
+    ws_idx.merge_cells("B1:I1")
     ws_idx["B1"] = "Fichas de Conciliação"
     ws_idx["B1"].font = font_banner
     ws_idx["B1"].fill = fill_olive_bar
@@ -301,7 +331,7 @@ def export_balance_sheet_map_to_excel(
     ws_idx.row_dimensions[3].height = 22
 
     # Table Headers (Row 5)
-    idx_headers = ["CONTA", "CÓDIGO", "DESCRIÇÃO DA CONTA", "D/C", "CONCILIADA?", "SALDO", "OBSERVAÇÕES"]
+    idx_headers = ["CONTA", "CÓDIGO", "DESCRIÇÃO DA CONTA", "D/C", "CONCILIADA?", "SALDO", "OBSERVAÇÕES", "DOC. SUPORTE"]
     for col_i, h in enumerate(idx_headers, start=2):
         cell = ws_idx.cell(row=5, column=col_i, value=h)
         cell.font = font_header_dark
@@ -358,16 +388,26 @@ def export_balance_sheet_map_to_excel(
         c_sal.number_format = "#,##0.00"
         c_sal.alignment = Alignment(horizontal="right")
 
-        # OBSERVAÇÕES: espelha o campo OBSERVAÇÕES da aba individual da conta (célula C31)
+        # OBSERVAÇÕES: espelha o campo OBSERVAÇÕES da aba individual da conta
+        obs_row_ref = f["_obs_row"]
         c_obs = ws_idx.cell(
             row=r_idx,
             column=8,
-            value=f'=IF(LEN(TRIM({q_sh}!C31))=0,"",{q_sh}!C31)'
+            value=f'=IF(LEN(TRIM({q_sh}!C{obs_row_ref}))=0,"",{q_sh}!C{obs_row_ref})'
         )
         c_obs.font = font_regular
         c_obs.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
-        for col_i in range(2, 9):
+        # DOC. SUPORTE: espelha nome/link (C28) ou indicação de Objeto Anexado (E28="SIM")
+        c_doc = ws_idx.cell(
+            row=r_idx,
+            column=9,
+            value=f'=IF(LEN(TRIM({q_sh}!C28))>0,{q_sh}!C28,IF(UPPER(TRIM({q_sh}!E28))="SIM","Objeto Anexado",""))'
+        )
+        c_doc.font = font_regular
+        c_doc.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
+        for col_i in range(2, 10):
             ws_idx.cell(row=r_idx, column=col_i).border = thin_border
 
         r_idx += 1
@@ -392,7 +432,8 @@ def export_balance_sheet_map_to_excel(
     ws_idx.column_dimensions["E"].width = 8
     ws_idx.column_dimensions["F"].width = 18
     ws_idx.column_dimensions["G"].width = 20
-    ws_idx.column_dimensions["H"].width = 50
+    ws_idx.column_dimensions["H"].width = 46
+    ws_idx.column_dimensions["I"].width = 34
 
     # =========================================================================
     # 3. ABA BALANCETE (BALANCETE ANEXADO + LINKS CLICÁVEIS PARA AS FICHAS)
@@ -508,6 +549,10 @@ def export_balance_sheet_map_to_excel(
             bal_status_range,
             CellIsRule(operator="equal", formula=['"PENDÊNCIA DE CONCILIAÇÃO"'], fill=fill_err, font=font_err)
         )
+        ws_bal.conditional_formatting.add(
+            bal_status_range,
+            CellIsRule(operator="equal", formula=['"PENDÊNCIA DE DOC. SUPORTE / OBSERVAÇÃO"'], fill=fill_err, font=font_err)
+        )
 
     ws_bal.freeze_panes = "B6"
     ws_bal.column_dimensions["A"].width = 4
@@ -529,6 +574,13 @@ def export_balance_sheet_map_to_excel(
     q_capa = _quote_sheet(CAPA_SHEET)
     q_bal = _quote_sheet(BALANCETE_SHEET)
     q_fichas = _quote_sheet(FICHAS_SHEET)
+    ole_specs: List[EmbeddedDocumentSpec] = []
+
+    fill_amber = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+    font_amber = Font(name="Calibri", size=10, bold=True, color="92400E")
+    fill_dropzone = PatternFill(start_color="FFFDF5", end_color="FFFDF5", fill_type="solid")
+    dashed_side = Side(style="dashed", color="94A3B8")
+    dropzone_border = Border(left=dashed_side, right=dashed_side, top=dashed_side, bottom=dashed_side)
 
     for f in fichas_list:
         c_code = str(f.get("code") or "").strip()
@@ -609,10 +661,12 @@ def export_balance_sheet_map_to_excel(
         ws_f["B9"].fill = fill_slate
         ws_f["B9"].border = thin_border
 
+        obs_start_row = f["_obs_row"]
         ws_f.merge_cells("C9:E9")
         ws_f["C9"] = (
             '=IF(AND(ROUND(D26,2)=0,ROUND(E26,2)=0),'
-            'IF(OR(LEN(TRIM(C28))>0,LEN(TRIM(C31))>0),"CONTA CONCILIADA","PENDÊNCIA DE DOC. SUPORTE / OBSERVAÇÃO"),'
+            f'IF(OR(LEN(TRIM(C28))>0,UPPER(TRIM(E28))="SIM",LEN(TRIM(C{obs_start_row}))>0),'
+            '"CONTA CONCILIADA","PENDÊNCIA DE DOC. SUPORTE / OBSERVAÇÃO"),'
             '"PENDÊNCIA DE CONCILIAÇÃO")'
         )
         ws_f["C9"].font = font_bold
@@ -742,52 +796,141 @@ def export_balance_sheet_map_to_excel(
             CellIsRule(operator="notEqual", formula=["0"], fill=fill_err, font=font_err)
         )
 
-        # DOCUMENTO SUPORTE (linha 28) e OBSERVAÇÕES (linhas 30-34)
-        # Regra: se nenhum documento suporte for informado, a observação é obrigatória
-        # (a ficha só fica "CONTA CONCILIADA" com documento suporte OU observação preenchida).
+        # DOCUMENTO SUPORTE (linha 28), ÁREA DE OBJETO/ARQUIVO ANEXADO (linhas 29..33+)
+        # e OBSERVAÇÕES (linhas 36..39+).
+        # Regra: a ficha fica "CONTA CONCILIADA" quando o saldo fecha E há:
+        #   - arquivo/objeto anexado (E28 = "SIM") OU nome/link informado (C28) OU observação (C36).
         fill_input = PatternFill(start_color="FFF9DB", end_color="FFF9DB", fill_type="solid")
-        docs = f.get("documents") or []
-        doc_names = "; ".join(
-            str(d.get("name") or "Documento") for d in docs if isinstance(d, dict)
-        )
+        decoded_docs = f.get("_decoded_docs") or []
+        doc_names_list = [d["name"] for d in decoded_docs if d.get("name")]
+        support_note = str(f.get("support_doc_note") or "").strip()
+        if support_note and support_note not in doc_names_list:
+            doc_names_list.append(support_note)
+        doc_names = "; ".join(doc_names_list)
+        has_attached_files = len(decoded_docs) > 0
 
         ws_f["B28"] = "DOCUMENTO SUPORTE:"
         ws_f["B28"].font = font_bold
         ws_f["B28"].fill = fill_slate
         ws_f["B28"].border = thin_border
-        ws_f.merge_cells("C28:E28")
+        ws_f["B28"].alignment = Alignment(horizontal="left", vertical="center")
+
         ws_f["C28"] = doc_names or None
         ws_f["C28"].font = font_regular
         ws_f["C28"].fill = fill_input
+        ws_f["C28"].border = thin_border
         ws_f["C28"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-        for col_x in ("C", "D", "E"):
-            ws_f[f"{col_x}28"].border = thin_border
-            ws_f[f"{col_x}28"].fill = fill_input
-        ws_f.row_dimensions[28].height = 22
 
-        ws_f["B29"] = "Informe o nome/link do documento. Sem documento, preencha as OBSERVAÇÕES."
-        ws_f["B29"].font = font_small
+        ws_f["D28"] = "OBJETO ANEXADO:"
+        ws_f["D28"].font = font_bold
+        ws_f["D28"].fill = fill_slate
+        ws_f["D28"].border = thin_border
+        ws_f["D28"].alignment = Alignment(horizontal="right", vertical="center")
 
-        ws_f["B31"] = "OBSERVAÇÕES:"
-        ws_f["B31"].font = font_bold
-        ws_f["B31"].fill = fill_slate
-        ws_f["B31"].border = thin_border
-        ws_f["B31"].alignment = Alignment(vertical="top")
-        ws_f.merge_cells("C31:E34")
-        ws_f["C31"] = str(f.get("observations") or "").strip() or None
-        ws_f["C31"].font = font_regular
-        ws_f["C31"].alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
-        for r_o in range(31, 35):
+        ws_f["E28"] = "SIM" if has_attached_files else "NÃO"
+        ws_f["E28"].font = font_ok if has_attached_files else font_amber
+        ws_f["E28"].fill = fill_ok if has_attached_files else fill_amber
+        ws_f["E28"].border = thin_border
+        ws_f["E28"].alignment = Alignment(horizontal="center", vertical="center")
+        ws_f.row_dimensions[28].height = 24
+
+        # Dropdown SIM / NÃO em E28 para o contador sinalizar com 1 clique quando inserir Objeto manualmente no Excel
+        dv_obj = DataValidation(type="list", formula1='"SIM,NÃO"', allow_blank=True)
+        dv_obj.promptTitle = "Objeto / Arquivo Anexado"
+        dv_obj.prompt = "Selecione SIM quando anexar o Documento Suporte como Objeto no quadro abaixo."
+        ws_f.add_data_validation(dv_obj)
+        dv_obj.add("E28")
+
+        ws_f.conditional_formatting.add(
+            "E28",
+            CellIsRule(operator="equal", formula=['"SIM"'], fill=fill_ok, font=font_ok)
+        )
+        ws_f.conditional_formatting.add(
+            "E28",
+            CellIsRule(operator="equal", formula=['"NÃO"'], fill=fill_amber, font=font_amber)
+        )
+
+        # Quadro dedicado para os ícones de Objeto/Arquivo anexado (sem sobrepor texto nem Observações!)
+        obj_start_row = f["_obj_start_row"]
+        obj_end_row = f["_obj_end_row"]
+        hint_row = f["_hint_row"]
+        obs_end_row = obs_start_row + 3
+
+        ws_f.merge_cells(f"B{obj_start_row}:B{obj_end_row}")
+        ws_f[f"B{obj_start_row}"] = "ARQUIVO / OBJETO\n(DOC. SUPORTE):"
+        ws_f[f"B{obj_start_row}"].font = font_bold
+        ws_f[f"B{obj_start_row}"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
+        ws_f.merge_cells(f"C{obj_start_row}:E{obj_end_row}")
+        ws_f[f"C{obj_start_row}"].alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+
+        for r_obj in range(obj_start_row, obj_end_row + 1):
+            ws_f.row_dimensions[r_obj].height = 20
+            ws_f[f"B{r_obj}"].fill = fill_slate
+            ws_f[f"B{r_obj}"].border = thin_border
+            for col_x in ("C", "D", "E"):
+                ws_f[f"{col_x}{r_obj}"].fill = fill_dropzone
+                # Dashed outer box border for the drop zone
+                ws_f[f"{col_x}{r_obj}"].border = Border(
+                    left=dashed_side if col_x == "C" else None,
+                    right=dashed_side if col_x == "E" else None,
+                    top=dashed_side if r_obj == obj_start_row else None,
+                    bottom=dashed_side if r_obj == obj_end_row else None,
+                )
+
+        # Register real OLE Package Objects to be embedded inside C{obj_start_row}:E{obj_end_row}
+        slot_idx = 0
+        for d_info in decoded_docs:
+            if d_info.get("bytes"):
+                ole_specs.append(
+                    EmbeddedDocumentSpec(
+                        sheet_name=sh_title,
+                        filename=d_info["name"],
+                        data=d_info["bytes"],
+                        start_row_0=obj_start_row - 1,  # 0-based (row 29 -> 28)
+                        start_col_0=2,                  # 0-based (col C -> 2)
+                        slot_index=slot_idx,
+                        max_per_row=5,
+                    )
+                )
+                slot_idx += 1
+
+        ws_f.merge_cells(f"B{hint_row}:E{hint_row}")
+        ws_f[f"B{hint_row}"] = (
+            "Arquivos anexados no Concilia AI já vêm embutidos acima (clique 2x no ícone para abrir). "
+            "No Excel, ao inserir um Objeto manualmente (Inserir > Objeto), selecione SIM em 'OBJETO ANEXADO' ou informe o nome/link em C28. "
+            "Sem documento, preencha as OBSERVAÇÕES."
+        )
+        ws_f[f"B{hint_row}"].font = Font(name="Calibri", size=9, italic=True, color="64748B")
+        ws_f[f"B{hint_row}"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws_f.row_dimensions[hint_row].height = 26
+
+        ws_f.merge_cells(f"B{obs_start_row}:B{obs_end_row}")
+        ws_f[f"B{obs_start_row}"] = "OBSERVAÇÕES:"
+        ws_f[f"B{obs_start_row}"].font = font_bold
+        ws_f[f"B{obs_start_row}"].alignment = Alignment(horizontal="left", vertical="top")
+        ws_f.merge_cells(f"C{obs_start_row}:E{obs_end_row}")
+        ws_f[f"C{obs_start_row}"] = str(f.get("observations") or "").strip() or None
+        ws_f[f"C{obs_start_row}"].font = font_regular
+        ws_f[f"C{obs_start_row}"].alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+        for r_o in range(obs_start_row, obs_end_row + 1):
+            ws_f[f"B{r_o}"].fill = fill_slate
+            ws_f[f"B{r_o}"].border = thin_border
             for col_x in ("C", "D", "E"):
                 ws_f[f"{col_x}{r_o}"].border = thin_border
                 ws_f[f"{col_x}{r_o}"].fill = fill_input
 
         ws_f.column_dimensions["A"].width = 4
-        ws_f.column_dimensions["B"].width = 18
+        ws_f.column_dimensions["B"].width = 22
         ws_f.column_dimensions["C"].width = 46
         ws_f.column_dimensions["D"].width = 20
         ws_f.column_dimensions["E"].width = 20
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     wb.save(output_path)
+
+    # Embed real Microsoft Excel OLE Package Objects (square icons, double-clickable)
+    if ole_specs:
+        embed_ole_objects_in_xlsx(output_path, ole_specs)
+
     return output_path

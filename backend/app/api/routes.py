@@ -3871,8 +3871,8 @@ async def balance_sheet_upload_endpoint(
     import tempfile
 
     suffix = Path(file.filename or "balancete.xlsx").suffix.lower()
-    if suffix not in (".xlsx", ".xls", ".csv"):
-        raise HTTPException(400, "Formato do balancete não suportado. Envie um arquivo Excel (.xlsx, .xls) ou CSV.")
+    if suffix not in (".xlsx", ".xls", ".xlsm", ".csv"):
+        raise HTTPException(400, "Formato do balancete não suportado. Envie um arquivo Excel (.xlsx, .xls, .xlsm) ou CSV.")
 
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_f:
         content = await file.read()

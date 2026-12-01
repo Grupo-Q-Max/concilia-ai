@@ -1101,6 +1101,7 @@ export interface FichaDocument {
   type: string;
   uploaded_at: string;
   base64?: string;
+  has_binary?: boolean;
 }
 
 export interface FichaItem {
@@ -1120,6 +1121,7 @@ export interface BalanceSheetFicha {
   dispensed?: boolean;
   dispense_reason?: string;
   observations?: string;
+  support_doc_note?: string;
   items: FichaItem[];
   documents: FichaDocument[];
 }

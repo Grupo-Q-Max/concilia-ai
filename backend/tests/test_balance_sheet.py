@@ -145,5 +145,116 @@ class TestBalanceSheetEngine(unittest.TestCase):
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
+    def test_parse_compact_balancete_short_mask_two_row_header_and_dc_col(self):
+        """
+        Tests a compact balancete with:
+        - 4-digit analytical mask (1.1.1.01.0001) instead of 6-digit
+        - 2-row merged header
+        - Separate D/C indicator column
+        - Million-real values (1.234.567,89)
+        - Repeated 'SISTEMA LICENCIADO' page footer between pages
+        """
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Balancete"
+        ws["A1"] = "ASSOCIACAO DO PARQUE LOGISTICO"
+        ws["A2"] = "CNPJ: 12.345.678/0001-90"
+        ws["A3"] = "Período: 01/01/2026 - 30/09/2026"
+        # Two-row header
+        ws.append([])
+        ws.append(["Código", "Conta", "Descrição", "Saldo", "Movimento", "", "Saldo", "D/C"])
+        ws.append(["", "", "", "Anterior", "Débito", "Crédito", "Atual", ""])
+        # Accounts (4-digit leaf mask)
+        ws.append(["", "1", "ATIVO", "1.000.000,00", "300.000,00", "65.432,11", "1.234.567,89", "D"])
+        ws.append(["", "1.1", "ATIVO CIRCULANTE", "1.000.000,00", "300.000,00", "65.432,11", "1.234.567,89", "D"])
+        ws.append(["", "1.1.1", "DISPONIVEL", "1.000.000,00", "300.000,00", "65.432,11", "1.234.567,89", "D"])
+        ws.append(["", "1.1.1.01", "BANCOS", "1.000.000,00", "300.000,00", "65.432,11", "1.234.567,89", "D"])
+        ws.append(["101", "1.1.1.01.0001", "BANCO ITAU C/C", "1.000.000,00", "300.000,00", "65.432,11", "1.234.567,89", "D"])
+        # Page break footer that previously caused premature break!
+        ws.append(["SISTEMA LICENCIADO PARA CONTABILIDADE XYZ - PAGINA 1"])
+        ws.append(["", "2", "PASSIVO", "1.000.000,00", "65.432,11", "300.000,00", "1.234.567,89", "C"])
+        ws.append(["", "2.1", "PASSIVO CIRCULANTE", "1.000.000,00", "65.432,11", "300.000,00", "1.234.567,89", "C"])
+        ws.append(["", "2.1.1", "OBRIGACOES", "1.000.000,00", "65.432,11", "300.000,00", "1.234.567,89", "C"])
+        ws.append(["", "2.1.1.01", "FORNECEDORES", "1.000.000,00", "65.432,11", "300.000,00", "1.234.567,89", "C"])
+        ws.append(["201", "2.1.1.01.0001", "FORNECEDORES DIVERSOS", "1.000.000,00", "65.432,11", "300.000,00", "1.234.567,89", "C"])
+
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+            tmp_path = tmp.name
+
+        try:
+            wb.save(tmp_path)
+            parsed = parse_qmax_balance_sheet(tmp_path)
+            self.assertEqual(parsed["metadata"]["cnpj"], "12.345.678/0001-90")
+            self.assertEqual(parsed["metadata"]["period"], "01/01/2026 - 30/09/2026")
+            self.assertEqual(len(parsed["analytical_accounts"]), 2)
+            by_code = {a["code"]: a for a in parsed["analytical_accounts"]}
+            self.assertIn("101", by_code)
+            self.assertIn("201", by_code)
+            self.assertAlmostEqual(by_code["101"]["final_balance"], 1234567.89, places=2)
+            self.assertAlmostEqual(by_code["201"]["final_balance"], -1234567.89, places=2)
+            self.assertTrue(parsed["summary"]["is_balanced"])
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+    def test_parse_multisheet_and_leading_zero_classification(self):
+        """Tests workbook where Balancete is on Sheet 2 and classifications use leading zeros (01.01.01.001)."""
+        wb = openpyxl.Workbook()
+        ws_cover = wb.active
+        ws_cover.title = "Capa"
+        ws_cover["A1"] = "Resumo"
+
+        ws_bal = wb.create_sheet(title="Balancete")
+        ws_bal["A1"] = "EMPRESA ZEROS LTDA"
+        ws_bal["A2"] = "01/01/2026 a 30/09/2026"
+        ws_bal.append(["Classificação", "Descrição da Conta", "Saldo Anterior", "Débito", "Crédito", "Saldo Atual"])
+        ws_bal.append(["01", "ATIVO", 0, 500, 0, "500,00D"])
+        ws_bal.append(["01.01", "CIRCULANTE", 0, 500, 0, "500,00D"])
+        ws_bal.append(["01.01.01", "CAIXA", 0, 500, 0, "500,00D"])
+        ws_bal.append(["01.01.01.001", "CAIXA MATRIZ", 0, 500, 0, "500,00D"])
+        ws_bal.append(["02", "PASSIVO", 0, 0, 500, "500,00C"])
+        ws_bal.append(["02.01", "CIRCULANTE", 0, 0, 500, "500,00C"])
+        ws_bal.append(["02.01.01", "OBRIGACOES", 0, 0, 500, "500,00C"])
+        ws_bal.append(["02.01.01.001", "CONTAS A PAGAR", 0, 0, 500, "500,00C"])
+
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+            tmp_path = tmp.name
+
+        try:
+            wb.save(tmp_path)
+            parsed = parse_qmax_balance_sheet(tmp_path)
+            self.assertEqual(len(parsed["analytical_accounts"]), 2)
+            groups = {a["group"] for a in parsed["analytical_accounts"]}
+            self.assertEqual(groups, {1, 2})
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+    def test_parse_semicolon_csv_balancete(self):
+        """Tests Brazilian semicolon-separated CSV balancete with 3-digit leaf mask."""
+        csv_content = (
+            "EMPRESA CSV LTDA;CNPJ: 11.222.333/0001-44;01/01/2026 - 30/09/2026;;;\n"
+            "Código;Classificação;Descrição;Saldo Anterior;Débito;Crédito;Saldo Atual\n"
+            ";1;ATIVO;0,00;250,50;0,00;250,50D\n"
+            ";1.1;CIRCULANTE;0,00;250,50;0,00;250,50D\n"
+            "10;1.1.001;CAIXA GERAL;0,00;250,50;0,00;250,50D\n"
+            ";2;PASSIVO;0,00;0,00;250,50;250,50C\n"
+            ";2.1;CIRCULANTE;0,00;0,00;250,50;250,50C\n"
+            "20;2.1.001;CAPITAL SOCIAL;0,00;0,00;250,50;250,50C\n"
+        )
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", encoding="utf-8", delete=False) as tmp:
+            tmp.write(csv_content)
+            tmp_path = tmp.name
+
+        try:
+            parsed = parse_qmax_balance_sheet(tmp_path)
+            self.assertEqual(len(parsed["analytical_accounts"]), 2)
+            by_code = {a["code"]: a for a in parsed["analytical_accounts"]}
+            self.assertAlmostEqual(by_code["10"]["final_balance"], 250.50, places=2)
+            self.assertAlmostEqual(by_code["20"]["final_balance"], -250.50, places=2)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
 if __name__ == "__main__":
     unittest.main()
