@@ -154,8 +154,10 @@ export default function BalanceSheetReconciliationView() {
   // Search & filters
   const [searchTerm, setSearchTerm] = useState("");
   const [groupFilter, setGroupFilter] = useState<"ALL" | "1" | "2">("ALL");
+  const [statusFilter, setStatusFilter] = useState<"ALL" | "PENDING" | "RECONCILED" | "NO_DOC">("ALL");
   const [balanceteSearch, setBalanceteSearch] = useState("");
   const [fichaSidebarSearch, setFichaSidebarSearch] = useState("");
+  const [dragOverBalancete, setDragOverBalancete] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const quickAttachInputRef = useRef<HTMLInputElement>(null);
@@ -307,11 +309,8 @@ export default function BalanceSheetReconciliationView() {
     setSubTab("fichas");
   };
 
-  // Handle Balancete Upload
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
+  // Handle Balancete Upload (shared by file input & drag-and-drop)
+  const processBalanceteFile = async (file: File) => {
     setLoading(true);
     setError(null);
     setSuccessMsg(null);
@@ -414,6 +413,12 @@ export default function BalanceSheetReconciliationView() {
       setLoading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await processBalanceteFile(file);
   };
 
   // Clear current balancete
@@ -720,12 +725,52 @@ export default function BalanceSheetReconciliationView() {
     });
   };
 
+  const handleBulkFillAllBalances = () => {
+    let filledCount = 0;
+    setFichas((prev) => {
+      const next = { ...prev };
+      analyticalAccounts.forEach((acc) => {
+        const f = next[acc.code];
+        if (!f || f.items.length === 0) return;
+        const sumTotal = f.items.reduce(
+          (s, it) => s + Math.abs(Number(it.debit) || 0) + Math.abs(Number(it.credit) || 0),
+          0
+        );
+        if (sumTotal === 0) {
+          const deb = acc.final_balance >= 0 ? Math.abs(acc.final_balance) : 0;
+          const cred = acc.final_balance < 0 ? Math.abs(acc.final_balance) : 0;
+          next[acc.code] = {
+            ...f,
+            items: f.items.map((it, idx) => (idx === 0 ? { ...it, debit: deb, credit: cred } : it)),
+          };
+          filledCount += 1;
+        }
+      });
+      return next;
+    });
+    if (filledCount > 0) {
+      setSuccessMsg(
+        `Saldos do balancete copiados automaticamente para ${filledCount} ficha(s) em branco. Agora basta anexar os documentos suporte ou preencher observações.`
+      );
+    } else {
+      setSuccessMsg("Todas as fichas já possuem valores preenchidos.");
+    }
+  };
+
   // Filtered lists
   const filteredPainelAccounts = useMemo(() => {
     const term = searchTerm.trim().toLowerCase();
     return analyticalAccounts.filter((acc) => {
       const grp = String(Number(acc.group) || Number(String(acc.classification || "").split(".")[0]) || 0);
       if (groupFilter !== "ALL" && grp !== groupFilter) return false;
+      if (statusFilter !== "ALL") {
+        const m = getFichaMetrics(acc.code);
+        const docsLen = fichas[acc.code]?.documents?.length || 0;
+        const noteLen = (fichas[acc.code]?.support_doc_note || "").trim().length;
+        if (statusFilter === "RECONCILED" && !m?.isReconciled) return false;
+        if (statusFilter === "PENDING" && m?.isReconciled) return false;
+        if (statusFilter === "NO_DOC" && (docsLen > 0 || noteLen > 0)) return false;
+      }
       if (!term) return true;
       return (
         acc.code.toLowerCase().includes(term) ||
@@ -733,7 +778,7 @@ export default function BalanceSheetReconciliationView() {
         acc.description.toLowerCase().includes(term)
       );
     });
-  }, [analyticalAccounts, groupFilter, searchTerm]);
+  }, [analyticalAccounts, fichas, groupFilter, statusFilter, searchTerm]);
 
   const filteredBalanceteRows = useMemo(() => {
     const term = balanceteSearch.trim().toLowerCase();
@@ -761,6 +806,23 @@ export default function BalanceSheetReconciliationView() {
   const currentFicha = currentAccount ? fichas[currentAccount.code] : null;
   const currentMetrics = currentAccount ? getFichaMetrics(currentAccount.code) : null;
   const currentIndex = analyticalAccounts.findIndex((a) => a.code === currentAccount?.code);
+
+  // Keyboard shortcuts (Alt + Left / Alt + Right) to navigate between accounts in Ficha view
+  useEffect(() => {
+    if (subTab !== "fichas" || analyticalAccounts.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey) return;
+      if (e.key === "ArrowRight" && currentIndex >= 0 && currentIndex < analyticalAccounts.length - 1) {
+        e.preventDefault();
+        setSelectedAccountCode(analyticalAccounts[currentIndex + 1].code);
+      } else if (e.key === "ArrowLeft" && currentIndex > 0) {
+        e.preventDefault();
+        setSelectedAccountCode(analyticalAccounts[currentIndex - 1].code);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [subTab, currentIndex, analyticalAccounts]);
 
   const fmtCurrency = (val: number | undefined) => {
     if (val === undefined || isNaN(val)) return "0,00";
@@ -815,13 +877,13 @@ export default function BalanceSheetReconciliationView() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               onClick={() => fileInputRef.current?.click()}
-              disabled={loading || exporting}
-              className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl text-xs font-bold bg-blue-600 text-white hover:bg-blue-700 transition shadow-sm disabled:opacity-50"
+              disabled={loading || exporting || exportingZip}
+              className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl text-xs font-bold bg-blue-600 text-white hover:bg-blue-700 transition shadow-sm disabled:opacity-50 whitespace-nowrap"
             >
-              {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+              {loading ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Upload className="w-4 h-4 shrink-0" />}
               <span>{accounts.length > 0 ? "Anexar Outro Balancete" : "Anexar Balancete (.xls / .xlsx)"}</span>
             </button>
 
@@ -830,9 +892,9 @@ export default function BalanceSheetReconciliationView() {
                 <button
                   onClick={handleExportExcel}
                   disabled={loading || exporting || exportingZip}
-                  className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 transition shadow-sm disabled:opacity-50"
+                  className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 transition shadow-sm disabled:opacity-50 whitespace-nowrap"
                 >
-                  {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                  {exporting ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Download className="w-4 h-4 shrink-0" />}
                   <span>
                     Exportar Mapa Excel ({analyticalAccounts.length} abas
                     {summaryMetrics.totalAttachedDocs > 0 ? ` • ${summaryMetrics.totalAttachedDocs} obj.` : ""})
@@ -844,9 +906,9 @@ export default function BalanceSheetReconciliationView() {
                     onClick={handleExportZip}
                     disabled={loading || exporting || exportingZip}
                     title="Baixar ZIP contendo o Excel (com objetos embutidos) + pasta separada documentos_suporte/"
-                    className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-slate-800 text-white hover:bg-slate-900 transition shadow-sm disabled:opacity-50"
+                    className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-slate-800 text-white hover:bg-slate-900 transition shadow-sm disabled:opacity-50 whitespace-nowrap"
                   >
-                    {exportingZip ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FolderArchive className="w-3.5 h-3.5" />}
+                    {exportingZip ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <FolderArchive className="w-3.5 h-3.5 shrink-0" />}
                     <span>ZIP + Docs</span>
                   </button>
                 )}
@@ -855,9 +917,9 @@ export default function BalanceSheetReconciliationView() {
                   onClick={handleClearMap}
                   disabled={loading || exporting || exportingZip}
                   title="Limpar balancete atual"
-                  className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-100 text-slate-600 hover:bg-slate-200 transition"
+                  className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-100 text-slate-600 hover:bg-slate-200 transition whitespace-nowrap"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
                   <span>Limpar</span>
                 </button>
               </>
@@ -928,14 +990,31 @@ export default function BalanceSheetReconciliationView() {
       {subTab === "painel" && (
         <>
           {accounts.length === 0 ? (
-            <div className="bg-white rounded-2xl border-2 border-dashed border-slate-300 p-12 text-center max-w-2xl mx-auto space-y-4">
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOverBalancete(true);
+              }}
+              onDragLeave={() => setDragOverBalancete(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOverBalancete(false);
+                const dropped = e.dataTransfer.files?.[0];
+                if (dropped) void processBalanceteFile(dropped);
+              }}
+              className={`bg-white rounded-2xl border-2 border-dashed p-8 sm:p-12 text-center max-w-2xl mx-auto space-y-4 transition ${
+                dragOverBalancete ? "border-blue-500 bg-blue-50/40 scale-[1.01]" : "border-slate-300"
+              }`}
+            >
               <div className="w-16 h-16 rounded-2xl bg-blue-50 border border-blue-100 flex items-center justify-center text-blue-600 mx-auto">
                 <Upload className="w-8 h-8" />
               </div>
               <div>
-                <h3 className="text-base font-bold text-slate-800">Coloque seu Balancete para gerar o Mapa</h3>
+                <h3 className="text-base font-bold text-slate-800">
+                  Arraste ou selecione seu Balancete para gerar o Mapa
+                </h3>
                 <p className="text-xs text-slate-500 mt-1.5 max-w-md mx-auto leading-relaxed">
-                  Envie o balancete em <strong>.xls</strong> ou <strong>.xlsx</strong> (padrão Q-MAX). O sistema extrai automaticamente a <strong>Capa</strong> (Razão Social, CNPJ, Período e Data de hoje), monta a <strong>Aba Balancete</strong> e cria <strong>uma aba de Ficha de Conciliação para cada conta de Ativo (1) e Passivo (2)</strong> com links clicáveis no Excel.
+                  Envie o balancete em <strong>.xls</strong>, <strong>.xlsx</strong> ou <strong>.csv</strong> (Q-MAX e demais ERPs). O sistema extrai automaticamente a <strong>Capa</strong>, monta a <strong>Aba Balancete</strong> e cria <strong>uma aba de Ficha de Conciliação para cada conta de Ativo (1) e Passivo (2)</strong> com links clicáveis e suporte a Objetos OLE no Excel.
                 </p>
               </div>
               <button
@@ -949,6 +1028,41 @@ export default function BalanceSheetReconciliationView() {
             </div>
           ) : (
             <div className="space-y-5">
+              {/* Barra de Progresso de Conciliação ao vivo + Ação em Massa */}
+              <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="flex-1 min-w-0 space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold text-slate-800 flex items-center space-x-2">
+                      <span>Progresso de Conciliação do Mapa</span>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-100 text-emerald-800">
+                        {summaryMetrics.reconciled} / {summaryMetrics.total} conciliadas
+                      </span>
+                      {summaryMetrics.totalAttachedDocs > 0 && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-blue-100 text-blue-800">
+                          {summaryMetrics.totalAttachedDocs} objeto(s) suporte
+                        </span>
+                      )}
+                    </span>
+                    <span className="font-mono font-black text-sm text-emerald-700">{summaryMetrics.percent}%</span>
+                  </div>
+                  <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-blue-500 to-emerald-500 rounded-full transition-all duration-500"
+                      style={{ width: `${summaryMetrics.percent}%` }}
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleBulkFillAllBalances}
+                  title="Preenche automaticamente a 1ª linha (Saldo Conforme Doc. Suporte) das fichas ainda vazias com o saldo do balancete"
+                  className="inline-flex items-center justify-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 transition whitespace-nowrap shrink-0"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Preencher Saldos nas Fichas</span>
+                </button>
+              </div>
               {/* Resumo rápido */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
@@ -1017,7 +1131,7 @@ export default function BalanceSheetReconciliationView() {
                       />
                     </div>
 
-                    <div className="flex items-center space-x-1 text-xs">
+                    <div className="flex flex-wrap items-center gap-1 text-xs">
                       {[
                         { id: "ALL", label: "Todas" },
                         { id: "1", label: "Ativo (1)" },
@@ -1026,13 +1140,34 @@ export default function BalanceSheetReconciliationView() {
                         <button
                           key={g.id}
                           onClick={() => setGroupFilter(g.id as "ALL" | "1" | "2")}
-                          className={`px-2.5 py-1.5 rounded-lg font-semibold transition ${
+                          className={`px-2.5 py-1.5 rounded-lg font-semibold transition whitespace-nowrap ${
                             groupFilter === g.id
-                              ? "bg-slate-900 text-white"
+                              ? "bg-blue-600 text-white shadow-sm"
                               : "bg-slate-100 text-slate-600 hover:bg-slate-200"
                           }`}
                         >
                           {g.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1 text-xs border-l border-slate-200 pl-2">
+                      {[
+                        { id: "ALL", label: "Todos Status" },
+                        { id: "PENDING", label: "Pendentes" },
+                        { id: "RECONCILED", label: "Conciliadas" },
+                        { id: "NO_DOC", label: "Sem Doc." },
+                      ].map((st) => (
+                        <button
+                          key={st.id}
+                          onClick={() => setStatusFilter(st.id as "ALL" | "PENDING" | "RECONCILED" | "NO_DOC")}
+                          className={`px-2.5 py-1.5 rounded-lg font-semibold transition whitespace-nowrap ${
+                            statusFilter === st.id
+                              ? "bg-emerald-600 text-white shadow-sm"
+                              : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                          }`}
+                        >
+                          {st.label}
                         </button>
                       ))}
                     </div>
@@ -1108,16 +1243,20 @@ export default function BalanceSheetReconciliationView() {
                             </td>
                             <td className="py-2.5 px-3 text-center">
                               {m?.isReconciled ? (
-                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 whitespace-nowrap">
                                   CONCILIADA
                                 </span>
+                              ) : m?.isBalanced && !m?.hasSupport ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 whitespace-nowrap">
+                                  FALTA DOC / OBS
+                                </span>
                               ) : (
-                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600">
-                                  PRONTA P/ EXCEL
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600 whitespace-nowrap">
+                                  PENDENTE
                                 </span>
                               )}
                             </td>
-                            <td className="py-2.5 px-4 text-right">
+                            <td className="py-2.5 px-4 text-right whitespace-nowrap">
                               <button
                                 onClick={() => openAccountFicha(acc.code)}
                                 className="inline-flex items-center space-x-1 text-blue-600 hover:text-blue-800 font-bold"
@@ -1129,6 +1268,24 @@ export default function BalanceSheetReconciliationView() {
                           </tr>
                         );
                       })}
+                      {filteredPainelAccounts.length === 0 && (
+                        <tr>
+                          <td colSpan={8} className="py-10 text-center text-xs text-slate-500">
+                            Nenhuma conta encontrada para os filtros aplicados.{" "}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSearchTerm("");
+                                setGroupFilter("ALL");
+                                setStatusFilter("ALL");
+                              }}
+                              className="font-bold text-blue-600 hover:underline ml-1"
+                            >
+                              Limpar filtros
+                            </button>
+                          </td>
+                        </tr>
+                      )}
                     </tbody>
                   </table>
                 </div>
@@ -1357,13 +1514,39 @@ export default function BalanceSheetReconciliationView() {
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-              {/* Lista lateral das abas criadas (conta a conta) */}
-              <div className="lg:col-span-3 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col max-h-[700px]">
+              {/* Seletor compacto de contas para Mobile/Tablet (< lg) */}
+              <div className="lg:hidden bg-white rounded-2xl border border-slate-200 p-3 shadow-sm">
+                <label className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">
+                  Selecionar Conta ({currentIndex + 1} de {analyticalAccounts.length})
+                </label>
+                <select
+                  value={currentAccount.code}
+                  onChange={(e) => setSelectedAccountCode(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 text-xs font-medium bg-slate-50"
+                >
+                  {analyticalAccounts.map((acc) => {
+                    const m = getFichaMetrics(acc.code);
+                    const hasDoc = (fichas[acc.code]?.documents?.length || 0) > 0;
+                    const flag = m?.isReconciled ? "✓ " : hasDoc ? "📎 " : "• ";
+                    return (
+                      <option key={acc.code} value={acc.code}>
+                        {flag}{acc.code} — {acc.classification} — {acc.description}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              {/* Lista lateral das abas criadas (conta a conta — desktop) */}
+              <div className="hidden lg:flex lg:col-span-3 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex-col max-h-[720px]">
                 <div className="p-3 border-b border-slate-200 bg-slate-50">
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-[11px] font-bold text-slate-700 uppercase tracking-wider flex items-center space-x-1.5">
                       <Layers className="w-3.5 h-3.5 text-blue-600" />
                       <span>Abas das Contas ({analyticalAccounts.length})</span>
+                    </span>
+                    <span className="text-[10px] font-mono font-bold text-emerald-700">
+                      {summaryMetrics.percent}%
                     </span>
                   </div>
                   <div className="relative">
@@ -1382,6 +1565,7 @@ export default function BalanceSheetReconciliationView() {
                   {filteredSidebarAccounts.map((acc) => {
                     const isActive = acc.code === currentAccount.code;
                     const m = getFichaMetrics(acc.code);
+                    const docCount = fichas[acc.code]?.documents?.length || 0;
                     return (
                       <button
                         key={acc.code}
@@ -1405,12 +1589,32 @@ export default function BalanceSheetReconciliationView() {
                             {acc.description}
                           </p>
                         </div>
-                        <span
-                          className={`shrink-0 w-2 h-2 rounded-full mt-1.5 ${
-                            m?.isReconciled ? "bg-emerald-500" : "bg-slate-300"
-                          }`}
-                          title={m?.isReconciled ? "Conciliada" : "Pendente / Pronta para Excel"}
-                        />
+                        <div className="flex items-center space-x-1.5 shrink-0 mt-1">
+                          {docCount > 0 && (
+                            <span
+                              className="inline-flex items-center text-[10px] font-bold text-blue-600"
+                              title={`${docCount} objeto(s)/arquivo(s) anexado(s)`}
+                            >
+                              <Paperclip className="w-3 h-3" />
+                            </span>
+                          )}
+                          <span
+                            className={`w-2 h-2 rounded-full ${
+                              m?.isReconciled
+                                ? "bg-emerald-500"
+                                : m?.isBalanced
+                                ? "bg-amber-400"
+                                : "bg-slate-300"
+                            }`}
+                            title={
+                              m?.isReconciled
+                                ? "Conta Conciliada"
+                                : m?.isBalanced
+                                ? "Saldo zerado — falta Doc. Suporte ou Observação"
+                                : "Pendente de conciliação"
+                            }
+                          />
+                        </div>
                       </button>
                     );
                   })}
@@ -1441,12 +1645,13 @@ export default function BalanceSheetReconciliationView() {
                     <button
                       onClick={() => currentIndex > 0 && setSelectedAccountCode(analyticalAccounts[currentIndex - 1].code)}
                       disabled={currentIndex <= 0}
+                      title="Conta anterior (Alt + ←)"
                       className="inline-flex items-center space-x-1 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 text-slate-700 hover:bg-slate-50 disabled:opacity-40 transition"
                     >
                       <ArrowLeft className="w-3.5 h-3.5" />
                       <span>Anterior</span>
                     </button>
-                    <span className="text-xs font-mono text-slate-500 px-1">
+                    <span className="text-xs font-mono text-slate-500 px-1" title="Use Alt + ← ou Alt + → para navegar">
                       {currentIndex + 1} / {analyticalAccounts.length}
                     </span>
                     <button
@@ -1455,6 +1660,7 @@ export default function BalanceSheetReconciliationView() {
                         setSelectedAccountCode(analyticalAccounts[currentIndex + 1].code)
                       }
                       disabled={currentIndex >= analyticalAccounts.length - 1}
+                      title="Próxima conta (Alt + →)"
                       className="inline-flex items-center space-x-1 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 text-slate-700 hover:bg-slate-50 disabled:opacity-40 transition"
                     >
                       <span>Próxima</span>
@@ -1629,7 +1835,7 @@ export default function BalanceSheetReconciliationView() {
                           <td className="py-2.5 px-4 text-right text-slate-900">{fmtCurrency(currentMetrics?.bsCredit)}</td>
                           <td></td>
                         </tr>
-                        <tr className={currentMetrics?.isReconciled ? "bg-emerald-50 text-emerald-900" : "bg-rose-50 text-rose-900"}>
+                        <tr className={currentMetrics?.isBalanced ? "bg-emerald-50 text-emerald-900" : "bg-rose-50 text-rose-900"}>
                           <td colSpan={2} className="py-3 px-4 font-black">CONFERÊNCIA [FICHA] − [BALANCETE]</td>
                           <td className="py-3 px-4 text-right font-black text-sm">{fmtCurrency(currentMetrics?.diffDebit)}</td>
                           <td className="py-3 px-4 text-right font-black text-sm">{fmtCurrency(currentMetrics?.diffCredit)}</td>

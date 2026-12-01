@@ -156,7 +156,7 @@ export default function BankReconciliationView({
       a.remove();
       window.URL.revokeObjectURL(url);
     } catch (err: any) {
-      alert("Erro ao baixar planilha: " + err.message);
+      setError("Erro ao baixar planilha: " + (err?.message || "falha inesperada."));
     }
   };
 

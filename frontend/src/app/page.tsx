@@ -51,10 +51,11 @@ export default function Home() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Modals
+  // Modals & responsive navigation
   const [isUploadOpen, setIsUploadOpen] = useState(false);
   const [isAuditOpen, setIsAuditOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const resetWorkspaceState = () => {
     setJobs([]);
@@ -361,7 +362,10 @@ export default function Home() {
       {/* Top Header */}
       <Header
         job={jobSummary?.job?.id === activeJobId ? jobSummary.job : undefined}
+        activeTab={currentTab}
         currentUser={currentUser}
+        mobileMenuOpen={mobileMenuOpen}
+        onToggleMobileMenu={() => setMobileMenuOpen((v) => !v)}
         onOpenUpload={() => setIsUploadOpen(true)}
         onOpenAudit={() => setIsAuditOpen(true)}
         onOpenSettings={() => setIsSettingsOpen(true)}
@@ -371,8 +375,8 @@ export default function Home() {
 
 
       {!isIndependentTab && (
-      <div className="bg-white border-b border-slate-200 px-6 py-3 flex flex-wrap items-center gap-3">
-        <label htmlFor="document-selector" className="text-xs font-bold text-slate-700">
+      <div className="bg-white border-b border-slate-200 px-4 sm:px-6 py-2.5 flex flex-wrap items-center gap-2.5">
+        <label htmlFor="document-selector" className="text-xs font-bold text-slate-700 whitespace-nowrap">
           Documento selecionado
         </label>
         <select
@@ -394,7 +398,7 @@ export default function Home() {
             setActiveJobId(e.target.value);
             setCurrentTab("dashboard");
           }}
-          className="flex-1 min-w-0 max-w-2xl border border-slate-300 rounded-lg px-3 py-2 text-sm bg-slate-50"
+          className="flex-1 min-w-[200px] max-w-2xl border border-slate-300 rounded-lg px-3 py-1.5 text-xs sm:text-sm bg-slate-50"
         >
           <option value="" disabled>Nenhum documento selecionado</option>
           {jobs.map((j) => (
@@ -403,23 +407,25 @@ export default function Home() {
             </option>
           ))}
         </select>
-        <span className="text-xs text-slate-500">
+        <span className="text-xs text-slate-500 whitespace-nowrap">
           {jobs.length} documento(s)
         </span>
-        <button
-          disabled={loading || deleting || !activeJobId}
-          onClick={() => removeHistory(activeJobId || undefined)}
-          className="border border-red-200 text-red-700 rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-40"
-        >
-          Excluir selecionado
-        </button>
-        <button
-          disabled={loading || deleting || jobs.length === 0}
-          onClick={() => removeHistory()}
-          className="bg-red-600 hover:bg-red-700 text-white rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-40"
-        >
-          Limpar historico
-        </button>
+        <div className="flex items-center gap-2 ml-auto sm:ml-0">
+          <button
+            disabled={loading || deleting || !activeJobId}
+            onClick={() => removeHistory(activeJobId || undefined)}
+            className="border border-red-200 text-red-700 hover:bg-red-50 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40 whitespace-nowrap transition"
+          >
+            Excluir selecionado
+          </button>
+          <button
+            disabled={loading || deleting || jobs.length === 0}
+            onClick={() => removeHistory()}
+            className="bg-red-600 hover:bg-red-700 text-white rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40 whitespace-nowrap transition"
+          >
+            Limpar histórico
+          </button>
+        </div>
       </div>
       )}
 
@@ -429,6 +435,8 @@ export default function Home() {
           currentTab={currentTab}
           onSelectTab={setCurrentTab}
           accountType={jobSummary?.job?.account_type || "PAYABLE"}
+          mobileOpen={mobileMenuOpen}
+          onCloseMobile={() => setMobileMenuOpen(false)}
           counts={counts}
         />
 
