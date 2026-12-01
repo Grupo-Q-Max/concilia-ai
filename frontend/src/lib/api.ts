@@ -1119,6 +1119,7 @@ export interface BalanceSheetFicha {
   indicator: "D" | "C";
   dispensed?: boolean;
   dispense_reason?: string;
+  observations?: string;
   items: FichaItem[];
   documents: FichaDocument[];
 }

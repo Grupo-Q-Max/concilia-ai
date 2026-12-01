@@ -19,7 +19,15 @@ from openpyxl.utils import get_column_letter
 CNPJ_PATTERN = re.compile(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b")
 CPF_PATTERN = re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b")
 DATE_PATTERN = re.compile(r"\b(\d{2})[/.-](\d{2})(?:[/.-](\d{2,4}))?\b")
-CURRENCY_PATTERN = re.compile(r"[-+]?\s*(?:R\$\s*)?(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2}|\d+\.\d{2})\s*([DC\-])?", re.I)
+CURRENCY_PATTERN = re.compile(r"[-+]?\s*(?:R\$\s*)?(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2}|\d+\.\d{2})\s*([DC\-])?(?![\w,.])", re.I)
+
+
+def _match_is_negative(m) -> bool:
+    """Sign of a CURRENCY_PATTERN match: explicit leading '-' or trailing '-'/'D' only."""
+    raw = m.group(0).strip()
+    suffix = (m.group(2) or "").upper()
+    return raw.startswith("-") or suffix in ("-", "D")
+
 
 def parse_bank_number(val: Any) -> Decimal:
     """Converts diverse bank representation strings into a clean Decimal."""
@@ -195,38 +203,44 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
     # Extract transactions
     transactions: List[Dict[str, Any]] = []
     running_balance = Decimal("0.00")
+    reported_daily: Dict[str, Decimal] = {}
+    header_total: Optional[Decimal] = None
 
     for line in lines:
         upper = line.upper()
 
-        # Check for Initial Balance line
-        if ("SALDO ANTERIOR" in upper or "SALDO INICIAL" in upper or ("SALDO EM" in upper and not has_initial)):
-            if not any(k in upper for k in ["LIMITE", "CHEQUE ESPECIAL", "LIS", "TOTAL COM"]):
-                nums = CURRENCY_PATTERN.findall(line)
-                if nums:
-                    raw_num, indicator = nums[-1][0], nums[-1][1]
-                    is_neg = False
-                    if raw_num.startswith("-") or raw_num.endswith("-") or indicator == "-" or "NEGATIVO" in upper:
-                        is_neg = True
-                    val = parse_bank_number(raw_num)
-                    val = -abs(val) if is_neg else abs(val)
+        m_head = re.match(r"^\s*(\d{2})[/.-](\d{2})(?:[/.-](\d{2,4}))?\s*(.*)$", line)
+        rest_upper = (m_head.group(4) if m_head else line).upper().strip()
+        for a_, b_ in (("Í", "I"), ("Ã", "A"), ("Ç", "C"), ("Ó", "O")):
+            rest_upper = rest_upper.replace(a_, b_)
+
+        # Totalizer rows (SALDO ANTERIOR, SALDO TOTAL DISPONIVEL DIA, SALDO MOVIMENTACAO CONTA,
+        # SALDO APLIC. AUT. ...) never move the balance: they are not transactions.
+        if rest_upper.startswith("SALDO") or (not m_head and ("SALDO ANTERIOR" in upper or "SALDO INICIAL" in upper)):
+            nums = list(CURRENCY_PATTERN.finditer(line))
+            if not nums:
+                continue
+            last = nums[-1]
+            val = abs(parse_bank_number(last.group(1)))
+            val = -val if _match_is_negative(last) else val
+            if "SALDO ANTERIOR" in rest_upper or "SALDO INICIAL" in rest_upper:
+                if not has_initial:
                     initial_balance = val
                     running_balance = val
                     has_initial = True
-                    continue
+            elif "TOTAL DISPONIVEL" in rest_upper and m_head:
+                d_, m_, y_ = m_head.group(1), m_head.group(2), m_head.group(3) or default_year
+                if len(y_) == 2:
+                    y_ = "20" + y_
+                reported_daily[f"{y_}-{m_}-{d_}"] = val
+            continue
 
-        # Check for Final Balance line (must ignore lines with credit limits / LIS)
-        if ("SALDO FINAL" in upper or "SALDO ATUAL" in upper or "SALDO DISPONIVEL" in upper or "SALDO TOTAL" in upper or "SALDO EM" in upper) and not any(k in upper for k in ["COM LIMITE", "LIMITE", "CHEQUE ESPECIAL", "LIS", "TOTAL COM"]):
-            nums = CURRENCY_PATTERN.findall(line)
+        # Header "Saldo total" (no date): informational only, may include postings after the period
+        if not m_head and "SALDO TOTAL" in upper:
+            nums = list(CURRENCY_PATTERN.finditer(line))
             if nums:
-                raw_num, indicator = nums[-1][0], nums[-1][1]
-                is_neg = False
-                if raw_num.startswith("-") or raw_num.endswith("-") or indicator == "-" or "NEGATIVO" in upper:
-                    is_neg = True
-                val = parse_bank_number(raw_num)
-                val = -abs(val) if is_neg else abs(val)
-                final_balance = val
-                has_final = True
+                header_total = parse_bank_number(nums[-1].group(1))
+            continue
 
         # Parse transaction line: Date at start
         m_date = re.match(r"^\s*(\d{2})[/.-](\d{2})(?:[/.-](\d{2,4}))?", line)
@@ -239,6 +253,7 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
             year = "20" + year
         date_iso = f"{year}-{month.zfill(2)}-{day.zfill(2)}"
         date_formatted = f"{day.zfill(2)}/{month.zfill(2)}/{year}"
+        prev_running = running_balance
 
         # Find currency amounts in line
         # Line layout in bank statements typically: [Date] [History / Desc] [Value] [Balance (optional)]
@@ -308,6 +323,11 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
 
         counterparty = clean_counterparty_name(hist_text)
         cat = categorize_bank_transaction(hist_text, signed_amt)
+        internal = cat == "APLICACAO_AUTOMATICA_INTERNA"
+        if internal:
+            # Movimento interno conta <-> aplicação automática: não altera o saldo total
+            running_balance = prev_running
+            bal_val = prev_running
 
         transactions.append({
             "trans_date": date_iso,
@@ -317,11 +337,16 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
             "cnpj_cpf": doc_tax,
             "amount": signed_amt,
             "balance": bal_val,
-            "category": cat
+            "category": cat,
+            "internal": internal,
         })
 
-    if transactions and (not has_final or final_balance == Decimal("0.00")):
-        final_balance = transactions[-1]["balance"]
+    reported_final = None
+    if reported_daily:
+        reported_final = reported_daily[max(reported_daily)]
+    if transactions or has_initial:
+        # Saldo final = saldo inicial + movimentação real (sem totalizadores nem movimentos internos)
+        final_balance = transactions[-1]["balance"] if transactions else initial_balance
 
     return {
         "bank_name": bank_name,
@@ -330,6 +355,9 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
         "period": period or f"{default_year}",
         "initial_balance": initial_balance,
         "final_balance": final_balance,
+        "reported_daily_balances": {k: v for k, v in reported_daily.items()},
+        "reported_final_balance": reported_final,
+        "header_total_balance": header_total,
         "transactions": transactions
     }
 
@@ -395,9 +423,15 @@ def extract_transactions_from_spreadsheet(file_path: str) -> Dict[str, Any]:
         hist_str = str(raw_hist).strip() if pd.notna(raw_hist) else ""
         val = parse_bank_number(raw_val)
 
-        if "SALDO ANTERIOR" in hist_str.upper() or "SALDO INICIAL" in hist_str.upper():
-            initial_bal = val
-            running_bal = val
+        hist_up = hist_str.upper().replace("Í", "I").replace("Ç", "C").replace("Ã", "A")
+        if hist_up.startswith("SALDO"):
+            # Totalizadores (SALDO ANTERIOR / SALDO TOTAL DISPONIVEL DIA / ...) não movimentam o saldo
+            if "SALDO ANTERIOR" in hist_up or "SALDO INICIAL" in hist_up:
+                if raw_bal is not None and pd.notna(raw_bal) and str(raw_bal).strip():
+                    initial_bal = parse_bank_number(raw_bal)
+                else:
+                    initial_bal = val
+                running_bal = initial_bal
             continue
 
         if not date_str or val == Decimal("0.00"):
@@ -415,7 +449,12 @@ def extract_transactions_from_spreadsheet(file_path: str) -> Dict[str, Any]:
             date_iso = f"{year}-{month.zfill(2)}-{day.zfill(2)}"
             date_br = f"{day.zfill(2)}/{month.zfill(2)}/{year}"
 
-        bal = parse_bank_number(raw_bal) if raw_bal is not None and pd.notna(raw_bal) else (running_bal + val)
+        category = categorize_bank_transaction(hist_str, val)
+        internal = category == "APLICACAO_AUTOMATICA_INTERNA"
+        if internal:
+            bal = running_bal  # movimento interno não altera o saldo total
+        else:
+            bal = running_bal + val
         running_bal = bal
 
         cp = ""
@@ -440,7 +479,8 @@ def extract_transactions_from_spreadsheet(file_path: str) -> Dict[str, Any]:
             "cnpj_cpf": cnpj_cpf,
             "amount": val,
             "balance": bal,
-            "category": categorize_bank_transaction(hist_str, val)
+            "category": category,
+            "internal": internal,
         })
 
     final_bal = transactions[-1]["balance"] if transactions else initial_bal
@@ -517,23 +557,69 @@ def convert_bank_statement_to_excel(
         cell.fill = fill_header
         cell.alignment = Alignment(horizontal="center" if col_idx in (1, 4) else ("right" if col_idx in (5, 6) else "left"), vertical="center")
 
+    fmt_money = 'R$ #,##0.00;[Red]R$ -#,##0.00'
+    font_day = Font(name="Calibri", size=10, bold=True, color="1B365D")
+    fill_day = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+    font_int = Font(name="Calibri", size=10, italic=True, color="888888")
+
+    def _date_key(t):
+        return str(t.get("trans_date") or t.get("trans_date_br") or "")
+
+    txs = parsed_statement.get("transactions", [])
+    reported_daily = parsed_statement.get("reported_daily_balances") or {}
+    initial_dec = Decimal(str(parsed_statement.get("initial_balance", 0) or 0))
+
+    def _write_day_total(row, date_br, movement, end_bal):
+        ws.cell(row=row, column=1, value=date_br)
+        ws.cell(row=row, column=2, value="TOTAL DO DIA (movimentação líquida)")
+        c5 = ws.cell(row=row, column=5, value=float(movement))
+        c6 = ws.cell(row=row, column=6, value=float(end_bal))
+        for col in range(1, 7):
+            c = ws.cell(row=row, column=col)
+            c.font = font_day
+            c.fill = fill_day
+            c.border = border_thin
+        c5.number_format = fmt_money
+        c6.number_format = fmt_money
+        c5.alignment = Alignment(horizontal="right")
+        c6.alignment = Alignment(horizontal="right")
+        ws.cell(row=row, column=1).alignment = Alignment(horizontal="center")
+
     current_row = header_row + 1
-    for t in parsed_statement.get("transactions", []):
-        dt = t.get("trans_date_br") or t.get("trans_date")
+    daily_rows = []  # (iso, date_br, movement, end_balance)
+    day_move = Decimal("0.00")
+    day_key = None
+    day_br = ""
+    last_bal = initial_dec
+
+    for idx, t in enumerate(txs):
+        k = _date_key(t)
+        if day_key is not None and k != day_key:
+            _write_day_total(current_row, day_br, day_move, last_bal)
+            daily_rows.append((day_key, day_br, day_move, last_bal))
+            current_row += 1
+            day_move = Decimal("0.00")
+        day_key = k
+        day_br = t.get("trans_date_br") or t.get("trans_date")
+
+        dt = day_br
         hist = t.get("history", "")
         cp = t.get("counterparty", "")
         tax = t.get("cnpj_cpf", "")
-        val = float(t.get("amount", 0.0))
-        bal = float(t.get("balance", 0.0))
+        amt = Decimal(str(t.get("amount", 0) or 0))
+        internal = bool(t.get("internal"))
+        bal_dec = Decimal(str(t.get("balance", 0) or 0))
+        if not internal:
+            day_move += amt
+        last_bal = bal_dec
 
         c1 = ws.cell(row=current_row, column=1, value=dt)
-        c2 = ws.cell(row=current_row, column=2, value=hist)
+        c2 = ws.cell(row=current_row, column=2, value=hist + (" (interno - não altera saldo)" if internal else ""))
         c3 = ws.cell(row=current_row, column=3, value=cp)
         c4 = ws.cell(row=current_row, column=4, value=tax)
-        c5 = ws.cell(row=current_row, column=5, value=val)
-        c6 = ws.cell(row=current_row, column=6, value=bal)
+        c5 = ws.cell(row=current_row, column=5, value=float(amt))
+        c6 = ws.cell(row=current_row, column=6, value=float(bal_dec))
 
-        # Alignments & formatting
         c1.alignment = Alignment(horizontal="center", vertical="center")
         c2.alignment = Alignment(horizontal="left", vertical="center")
         c3.alignment = Alignment(horizontal="left", vertical="center")
@@ -541,21 +627,23 @@ def convert_bank_statement_to_excel(
         c5.alignment = Alignment(horizontal="right", vertical="center")
         c6.alignment = Alignment(horizontal="right", vertical="center")
 
-        c1.font = font_data
-        c2.font = font_data
-        c3.font = font_data
-        c4.font = font_data
-        c5.font = font_pos if val >= 0 else font_neg
-        c6.font = font_data
+        for c in (c1, c2, c3, c4, c6):
+            c.font = font_int if internal else font_data
+        c5.font = font_int if internal else (font_pos if amt >= 0 else font_neg)
 
-        c5.number_format = 'R$ #,##0.00;[Red]R$ -#,##0.00'
-        c6.number_format = 'R$ #,##0.00;[Red]R$ -#,##0.00'
+        c5.number_format = fmt_money
+        c6.number_format = fmt_money
 
         for c in (c1, c2, c3, c4, c5, c6):
             c.border = border_thin
             if current_row % 2 == 0:
                 c.fill = fill_zebra
 
+        current_row += 1
+
+    if day_key is not None:
+        _write_day_total(current_row, day_br, day_move, last_bal)
+        daily_rows.append((day_key, day_br, day_move, last_bal))
         current_row += 1
 
     # Auto-adjust column widths
@@ -565,6 +653,37 @@ def convert_bank_statement_to_excel(
     ws.column_dimensions["D"].width = 22
     ws.column_dimensions["E"].width = 18
     ws.column_dimensions["F"].width = 18
+
+    # Aba "Resumo Diário": movimentação líquida por dia + conferência com SALDO TOTAL DISPONÍVEL DIA do extrato
+    ws2 = wb.create_sheet("Resumo Diário")
+    hdrs = ["Data", "Saldo anterior", "Entradas", "Saídas", "Movimento líquido", "Saldo final (calculado)", "Saldo do extrato (dia)", "Diferença"]
+    for ci, h in enumerate(hdrs, start=1):
+        c = ws2.cell(row=1, column=ci, value=h)
+        c.font = font_header
+        c.fill = fill_header
+        c.alignment = Alignment(horizontal="center")
+    prev = initial_dec
+    r2 = 2
+    for iso, d_br, mv, endb in daily_rows:
+        day_items = [x for x in txs if _date_key(x) == iso and not x.get("internal")]
+        ins = sum((Decimal(str(x["amount"])) for x in day_items if Decimal(str(x["amount"])) > 0), Decimal("0.00"))
+        outs = sum((Decimal(str(x["amount"])) for x in day_items if Decimal(str(x["amount"])) < 0), Decimal("0.00"))
+        rep = reported_daily.get(iso)
+        vals = [d_br, float(prev), float(ins), float(outs), float(mv), float(endb),
+                float(rep) if rep is not None else None,
+                float(Decimal(str(endb)) - Decimal(str(rep))) if rep is not None else None]
+        for ci, v in enumerate(vals, start=1):
+            c = ws2.cell(row=r2, column=ci, value=v)
+            c.border = border_thin
+            if ci > 1:
+                c.number_format = fmt_money
+                c.alignment = Alignment(horizontal="right")
+            else:
+                c.alignment = Alignment(horizontal="center")
+        prev = endb
+        r2 += 1
+    for ci, w in enumerate([14, 18, 18, 18, 20, 24, 24, 16], start=1):
+        ws2.column_dimensions[get_column_letter(ci)].width = w
 
     wb.save(output_path)
     return output_path

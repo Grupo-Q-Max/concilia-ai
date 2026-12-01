@@ -133,7 +133,11 @@ export default function BalanceSheetReconciliationView() {
   // Analytical accounts from Groups 1 (Ativo) and 2 (Passivo / PL)
   const analyticalAccounts = useMemo(() => {
     return accounts.filter(
-      (a) => a.is_analytical && (a.classification.startsWith("1") || a.classification.startsWith("2"))
+      (a) =>
+        a.is_analytical &&
+        (a.classification.startsWith("1") || a.classification.startsWith("2")) &&
+        // Saldo Atual zerado: não cria aba/ficha de conciliação
+        Math.round((Number(a.final_balance) || 0) * 100) !== 0
     );
   }, [accounts]);
 
@@ -160,9 +164,15 @@ export default function BalanceSheetReconciliationView() {
 
     const diffDebit = Math.round((concDebit - bsDebit) * 100) / 100;
     const diffCredit = Math.round((concCredit - bsCredit) * 100) / 100;
-    const isReconciled = diffDebit === 0 && diffCredit === 0;
+    const isBalanced = diffDebit === 0 && diffCredit === 0;
+    // Regra: sem documento suporte anexado, a observação é obrigatória
+    const hasSupport =
+      (ficha?.documents?.length || 0) > 0 || (ficha?.observations || "").trim().length > 0;
+    const isReconciled = isBalanced && hasSupport;
 
     return {
+      isBalanced,
+      hasSupport,
       sumDebit,
       sumCredit,
       concDebit,
@@ -246,12 +256,15 @@ export default function BalanceSheetReconciliationView() {
       }));
 
       const anaList = rawAccounts.filter(
-        (a) => a.is_analytical && (a.classification.startsWith("1") || a.classification.startsWith("2"))
+        (a) =>
+          a.is_analytical &&
+          (a.classification.startsWith("1") || a.classification.startsWith("2")) &&
+          Math.round((Number(a.final_balance) || 0) * 100) !== 0
       );
 
       if (rawAccounts.length === 0 || anaList.length === 0) {
         throw new Error(
-          "Nenhuma conta analítica de Ativo (grupo 1) ou Passivo (grupo 2) foi encontrada neste arquivo. Verifique se é um Balancete Q-MAX (.xls ou .xlsx)."
+          "Nenhuma conta analítica de Ativo (grupo 1) ou Passivo (grupo 2) com saldo atual diferente de zero foi encontrada neste arquivo. Verifique se é um Balancete Q-MAX (.xls ou .xlsx)."
         );
       }
 
@@ -291,6 +304,7 @@ export default function BalanceSheetReconciliationView() {
             },
           ],
           documents: [],
+          observations: "",
         };
       });
 
@@ -422,6 +436,39 @@ export default function BalanceSheetReconciliationView() {
         ...prev,
         [code]: { ...f, items: f.items.filter((it) => it.id !== itemId) },
       };
+    });
+  };
+
+  const handleUpdateObservations = (code: string, value: string) => {
+    setFichas((prev) => {
+      const f = prev[code];
+      if (!f) return prev;
+      return { ...prev, [code]: { ...f, observations: value } };
+    });
+  };
+
+  const handleAddDocuments = (code: string, files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const nowIso = new Date().toLocaleString("pt-BR");
+    const docs = Array.from(files).map((file, i) => ({
+      id: `doc_${Date.now()}_${i}`,
+      name: file.name,
+      size: file.size,
+      type: file.type,
+      uploaded_at: nowIso,
+    }));
+    setFichas((prev) => {
+      const f = prev[code];
+      if (!f) return prev;
+      return { ...prev, [code]: { ...f, documents: [...(f.documents || []), ...docs] } };
+    });
+  };
+
+  const handleRemoveDocument = (code: string, docId: string) => {
+    setFichas((prev) => {
+      const f = prev[code];
+      if (!f) return prev;
+      return { ...prev, [code]: { ...f, documents: (f.documents || []).filter((d) => d.id !== docId) } };
     });
   };
 
@@ -1151,7 +1198,11 @@ export default function BalanceSheetReconciliationView() {
                               : "bg-amber-50 text-amber-800 border border-amber-200"
                           }`}
                         >
-                          {currentMetrics?.isReconciled ? "CONTA CONCILIADA" : "PENDÊNCIA DE CONCILIAÇÃO"}
+                          {currentMetrics?.isReconciled
+                            ? "CONTA CONCILIADA"
+                            : currentMetrics?.isBalanced && !currentMetrics?.hasSupport
+                            ? "PENDÊNCIA DE DOC. SUPORTE / OBSERVAÇÃO"
+                            : "PENDÊNCIA DE CONCILIAÇÃO"}
                         </span>
                       </div>
                     </div>
@@ -1292,6 +1343,73 @@ export default function BalanceSheetReconciliationView() {
                         </tr>
                       </tfoot>
                     </table>
+                  </div>
+
+                  {/* Documento suporte + Observações */}
+                  <div className="p-5 border-t border-slate-200 space-y-4 bg-white">
+                    <div>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label className="text-xs font-black text-slate-700 uppercase tracking-wide">
+                          Documento Suporte
+                        </label>
+                        <label className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-blue-50 text-blue-700 hover:bg-blue-100 transition cursor-pointer">
+                          <Plus className="w-3 h-3" />
+                          <span>Anexar arquivo</span>
+                          <input
+                            type="file"
+                            multiple
+                            className="hidden"
+                            onChange={(e) => {
+                              handleAddDocuments(currentAccount.code, e.target.files);
+                              e.target.value = "";
+                            }}
+                          />
+                        </label>
+                      </div>
+                      {(currentFicha.documents || []).length === 0 ? (
+                        <p className="text-[11px] text-slate-400">
+                          Nenhum arquivo anexado — nesse caso a <strong>observação abaixo é obrigatória</strong>.
+                        </p>
+                      ) : (
+                        <ul className="space-y-1">
+                          {currentFicha.documents.map((doc) => (
+                            <li
+                              key={doc.id}
+                              className="flex items-center justify-between text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5"
+                            >
+                              <span className="font-medium text-slate-700 truncate">{doc.name}</span>
+                              <button
+                                onClick={() => handleRemoveDocument(currentAccount.code, doc.id)}
+                                className="text-slate-400 hover:text-rose-600 transition ml-3"
+                                title="Remover documento"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="text-xs font-black text-slate-700 uppercase tracking-wide">
+                        Observações
+                        {(currentFicha.documents || []).length === 0 && (
+                          <span className="ml-2 text-rose-600 normal-case font-bold">* obrigatória sem documento suporte</span>
+                        )}
+                      </label>
+                      <textarea
+                        value={currentFicha.observations || ""}
+                        onChange={(e) => handleUpdateObservations(currentAccount.code, e.target.value)}
+                        rows={3}
+                        placeholder="Descreva a conciliação, origem do saldo ou justificativa..."
+                        className={`mt-1.5 w-full px-3 py-2 rounded-lg border text-xs ${
+                          currentMetrics && !currentMetrics.hasSupport
+                            ? "border-rose-300 bg-rose-50/40"
+                            : "border-slate-200"
+                        }`}
+                      />
+                    </div>
                   </div>
                 </div>
               </div>

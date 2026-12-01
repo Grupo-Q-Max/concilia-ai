@@ -333,6 +333,8 @@ export default function Home() {
     suppliers: supplierSummary.length,
   };
 
+  const isIndependentTab = currentTab === "bank" || currentTab === "balancete";
+
   if (!authChecked) {
     return (
       <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center space-y-3">
@@ -368,6 +370,7 @@ export default function Home() {
       />
 
 
+      {!isIndependentTab && (
       <div className="bg-white border-b border-slate-200 px-6 py-3 flex flex-wrap items-center gap-3">
         <label htmlFor="document-selector" className="text-xs font-bold text-slate-700">
           Documento selecionado
@@ -418,6 +421,7 @@ export default function Home() {
           Limpar historico
         </button>
       </div>
+      )}
 
       <div className="flex-1 flex max-w-7xl w-full mx-auto">
         {/* Left Sidebar */}
@@ -430,12 +434,22 @@ export default function Home() {
 
         {/* Main Content Area */}
         <main className="flex-1 p-6 overflow-y-auto">
-          {!loading && !error && activeJobId && jobSummary?.job?.id === activeJobId && (
+          {/* Módulos independentes: não dependem do Razão Geral */}
+          {currentTab === "bank" && (
+            <BankReconciliationView
+              activeJobId={activeJobId || undefined}
+              activeJobFilename={jobSummary?.job?.filename}
+              activeJobCompanyName={jobSummary?.job?.company_name}
+            />
+          )}
+          {currentTab === "balancete" && <BalanceSheetReconciliationView />}
+
+          {!isIndependentTab && !loading && !error && activeJobId && jobSummary?.job?.id === activeJobId && (
             <div className="flex justify-end mb-4">
               <a href={api.getTabExportUrl(activeJobId,currentTab)} className="inline-flex items-center gap-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-4 py-2 text-sm font-semibold"><FileSpreadsheet className="w-4 h-4"/>Exportar esta aba (Excel)</a>
             </div>
           )}
-          {loading ? (
+          {isIndependentTab ? null : loading ? (
             <div className="h-96 flex flex-col items-center justify-center space-y-3 text-slate-500">
               <Loader2 className="w-8 h-8 animate-spin text-blue-600" />
               <p className="text-xs font-medium">Carregando auditoria contábil...</p>
@@ -544,18 +558,6 @@ export default function Home() {
 
               {currentTab === "suppliers" && (
                 <SupplierSummaryTable items={supplierSummary} />
-              )}
-
-              {currentTab === "bank" && (
-                <BankReconciliationView
-                  activeJobId={activeJobId || undefined}
-                  activeJobFilename={jobSummary?.job?.filename}
-                  activeJobCompanyName={jobSummary?.job?.company_name}
-                />
-              )}
-
-              {currentTab === "balancete" && (
-                <BalanceSheetReconciliationView />
               )}
 
               {currentTab === "history" && (

@@ -143,6 +143,12 @@ def export_balance_sheet_map_to_excel(
                     "documents": [],
                 })
 
+    # Saldo Atual zerado: não cria aba/ficha de conciliação
+    fichas_list = [
+        f for f in fichas_list
+        if round(_get_float(f, "balance_sheet_balance", "final_balance", "current_balance"), 2) != 0
+    ]
+
     # If balancete_rows not provided, reconstruct minimal rows from fichas
     if not balancete_rows and fichas_list:
         for f in fichas_list:
@@ -257,7 +263,7 @@ def export_balance_sheet_map_to_excel(
     ws_idx = wb.create_sheet(title=FICHAS_SHEET)
     ws_idx.views.sheetView[0].showGridLines = True
 
-    ws_idx.merge_cells("B1:G1")
+    ws_idx.merge_cells("B1:H1")
     ws_idx["B1"] = "Fichas de Conciliação"
     ws_idx["B1"].font = font_banner
     ws_idx["B1"].fill = fill_olive_bar
@@ -295,7 +301,7 @@ def export_balance_sheet_map_to_excel(
     ws_idx.row_dimensions[3].height = 22
 
     # Table Headers (Row 5)
-    idx_headers = ["CONTA", "CÓDIGO", "DESCRIÇÃO DA CONTA", "D/C", "CONCILIADA?", "SALDO"]
+    idx_headers = ["CONTA", "CÓDIGO", "DESCRIÇÃO DA CONTA", "D/C", "CONCILIADA?", "SALDO", "OBSERVAÇÕES"]
     for col_i, h in enumerate(idx_headers, start=2):
         cell = ws_idx.cell(row=5, column=col_i, value=h)
         cell.font = font_header_dark
@@ -352,7 +358,16 @@ def export_balance_sheet_map_to_excel(
         c_sal.number_format = "#,##0.00"
         c_sal.alignment = Alignment(horizontal="right")
 
-        for col_i in range(2, 8):
+        # OBSERVAÇÕES: espelha o campo OBSERVAÇÕES da aba individual da conta (célula C31)
+        c_obs = ws_idx.cell(
+            row=r_idx,
+            column=8,
+            value=f'=IF(LEN(TRIM({q_sh}!C31))=0,"",{q_sh}!C31)'
+        )
+        c_obs.font = font_regular
+        c_obs.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
+        for col_i in range(2, 9):
             ws_idx.cell(row=r_idx, column=col_i).border = thin_border
 
         r_idx += 1
@@ -377,6 +392,7 @@ def export_balance_sheet_map_to_excel(
     ws_idx.column_dimensions["E"].width = 8
     ws_idx.column_dimensions["F"].width = 18
     ws_idx.column_dimensions["G"].width = 20
+    ws_idx.column_dimensions["H"].width = 50
 
     # =========================================================================
     # 3. ABA BALANCETE (BALANCETE ANEXADO + LINKS CLICÁVEIS PARA AS FICHAS)
@@ -594,7 +610,11 @@ def export_balance_sheet_map_to_excel(
         ws_f["B9"].border = thin_border
 
         ws_f.merge_cells("C9:E9")
-        ws_f["C9"] = '=IF(AND(ROUND(D26,2)=0,ROUND(E26,2)=0),"CONTA CONCILIADA","PENDÊNCIA DE CONCILIAÇÃO")'
+        ws_f["C9"] = (
+            '=IF(AND(ROUND(D26,2)=0,ROUND(E26,2)=0),'
+            'IF(OR(LEN(TRIM(C28))>0,LEN(TRIM(C31))>0),"CONTA CONCILIADA","PENDÊNCIA DE DOC. SUPORTE / OBSERVAÇÃO"),'
+            '"PENDÊNCIA DE CONCILIAÇÃO")'
+        )
         ws_f["C9"].font = font_bold
         ws_f["C9"].alignment = Alignment(horizontal="center", vertical="center")
         for col_x in ("C", "D", "E"):
@@ -608,6 +628,10 @@ def export_balance_sheet_map_to_excel(
         ws_f.conditional_formatting.add(
             "C9:E9",
             CellIsRule(operator="equal", formula=['"PENDÊNCIA DE CONCILIAÇÃO"'], fill=fill_err, font=font_err)
+        )
+        ws_f.conditional_formatting.add(
+            "C9:E9",
+            CellIsRule(operator="equal", formula=['"PENDÊNCIA DE DOC. SUPORTE / OBSERVAÇÃO"'], fill=fill_err, font=font_err)
         )
 
         # Table Headers (Row 11)
@@ -718,14 +742,45 @@ def export_balance_sheet_map_to_excel(
             CellIsRule(operator="notEqual", formula=["0"], fill=fill_err, font=font_err)
         )
 
-        # Optional Supporting Documents list
+        # DOCUMENTO SUPORTE (linha 28) e OBSERVAÇÕES (linhas 30-34)
+        # Regra: se nenhum documento suporte for informado, a observação é obrigatória
+        # (a ficha só fica "CONTA CONCILIADA" com documento suporte OU observação preenchida).
+        fill_input = PatternFill(start_color="FFF9DB", end_color="FFF9DB", fill_type="solid")
         docs = f.get("documents") or []
-        if docs:
-            ws_f["B28"] = "DOCUMENTO SUPORTE:"
-            ws_f["B28"].font = font_bold
-            for d_idx, doc in enumerate(docs, start=29):
-                ws_f[f"C{d_idx}"] = f"{doc.get('name', 'Documento')} ({doc.get('uploaded_at', '')})"
-                ws_f[f"C{d_idx}"].font = font_small
+        doc_names = "; ".join(
+            str(d.get("name") or "Documento") for d in docs if isinstance(d, dict)
+        )
+
+        ws_f["B28"] = "DOCUMENTO SUPORTE:"
+        ws_f["B28"].font = font_bold
+        ws_f["B28"].fill = fill_slate
+        ws_f["B28"].border = thin_border
+        ws_f.merge_cells("C28:E28")
+        ws_f["C28"] = doc_names or None
+        ws_f["C28"].font = font_regular
+        ws_f["C28"].fill = fill_input
+        ws_f["C28"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        for col_x in ("C", "D", "E"):
+            ws_f[f"{col_x}28"].border = thin_border
+            ws_f[f"{col_x}28"].fill = fill_input
+        ws_f.row_dimensions[28].height = 22
+
+        ws_f["B29"] = "Informe o nome/link do documento. Sem documento, preencha as OBSERVAÇÕES."
+        ws_f["B29"].font = font_small
+
+        ws_f["B31"] = "OBSERVAÇÕES:"
+        ws_f["B31"].font = font_bold
+        ws_f["B31"].fill = fill_slate
+        ws_f["B31"].border = thin_border
+        ws_f["B31"].alignment = Alignment(vertical="top")
+        ws_f.merge_cells("C31:E34")
+        ws_f["C31"] = str(f.get("observations") or "").strip() or None
+        ws_f["C31"].font = font_regular
+        ws_f["C31"].alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+        for r_o in range(31, 35):
+            for col_x in ("C", "D", "E"):
+                ws_f[f"{col_x}{r_o}"].border = thin_border
+                ws_f[f"{col_x}{r_o}"].fill = fill_input
 
         ws_f.column_dimensions["A"].width = 4
         ws_f.column_dimensions["B"].width = 18
