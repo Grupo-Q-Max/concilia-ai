@@ -200,12 +200,27 @@ def export_balance_sheet_map_to_excel(
             raw_bytes = decode_base64_payload(d.get("base64") or "")
             decoded_docs.append({"name": d_name, "bytes": raw_bytes})
         f["_decoded_docs"] = decoded_docs
+        items_count = len(f.get("items") or [])
+        item_slots = max(11, items_count)  # Padrão: 11 linhas (12..22), expande automaticamente se usuário incluir mais
+        last_item_row = 12 + item_slots - 1
+        soma_row = last_item_row + 1       # 23 (padrão)
+        conc_row = soma_row + 1            # 24 (padrão)
+        bal_sheet_row = conc_row + 1       # 25 (padrão)
+        conf_row = bal_sheet_row + 1       # 26 (padrão)
+        doc_row = conf_row + 2             # 28 (padrão)
         binary_count = sum(1 for d in decoded_docs if d["bytes"])
         icon_rows = max(1, (binary_count + 4) // 5)
-        obj_start_row = 29
-        obj_end_row = obj_start_row + icon_rows * 4  # 5 rows (29..33) for up to 5 icons
-        hint_row = obj_end_row + 1                   # Row 34
-        obs_start_row = hint_row + 2                 # Row 36
+        obj_start_row = doc_row + 1        # 29 (padrão)
+        obj_end_row = obj_start_row + icon_rows * 4  # 33 (padrão)
+        hint_row = obj_end_row + 1         # 34 (padrão)
+        obs_start_row = hint_row + 2       # 36 (padrão)
+        f["_item_slots"] = item_slots
+        f["_last_item_row"] = last_item_row
+        f["_soma_row"] = soma_row
+        f["_conc_row"] = conc_row
+        f["_bal_sheet_row"] = bal_sheet_row
+        f["_conf_row"] = conf_row
+        f["_doc_row"] = doc_row
         f["_obj_start_row"] = obj_start_row
         f["_obj_end_row"] = obj_end_row
         f["_hint_row"] = hint_row
@@ -398,11 +413,12 @@ def export_balance_sheet_map_to_excel(
         c_obs.font = font_regular
         c_obs.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
-        # DOC. SUPORTE: espelha nome/link (C28) ou indicação de Objeto Anexado (E28="SIM")
+        # DOC. SUPORTE: espelha nome/link ou indicação de Objeto Anexado
+        doc_row_ref = f["_doc_row"]
         c_doc = ws_idx.cell(
             row=r_idx,
             column=9,
-            value=f'=IF(LEN(TRIM({q_sh}!C28))>0,{q_sh}!C28,IF(UPPER(TRIM({q_sh}!E28))="SIM","Objeto Anexado",""))'
+            value=f'=IF(LEN(TRIM({q_sh}!C{doc_row_ref}))>0,{q_sh}!C{doc_row_ref},IF(UPPER(TRIM({q_sh}!E{doc_row_ref}))="SIM","Objeto Anexado",""))'
         )
         c_doc.font = font_regular
         c_doc.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
@@ -661,11 +677,18 @@ def export_balance_sheet_map_to_excel(
         ws_f["B9"].fill = fill_slate
         ws_f["B9"].border = thin_border
 
+        last_item_row = f["_last_item_row"]
+        soma_row = f["_soma_row"]
+        conc_row = f["_conc_row"]
+        bal_sheet_row = f["_bal_sheet_row"]
+        conf_row = f["_conf_row"]
+        doc_row = f["_doc_row"]
         obs_start_row = f["_obs_row"]
+
         ws_f.merge_cells("C9:E9")
         ws_f["C9"] = (
-            '=IF(AND(ROUND(D26,2)=0,ROUND(E26,2)=0),'
-            f'IF(OR(LEN(TRIM(C28))>0,UPPER(TRIM(E28))="SIM",LEN(TRIM(C{obs_start_row}))>0),'
+            f'=IF(AND(ROUND(D{conf_row},2)=0,ROUND(E{conf_row},2)=0),'
+            f'IF(OR(LEN(TRIM(C{doc_row}))>0,UPPER(TRIM(E{doc_row}))="SIM",LEN(TRIM(C{obs_start_row}))>0),'
             '"CONTA CONCILIADA","PENDÊNCIA DE DOC. SUPORTE / OBSERVAÇÃO"),'
             '"PENDÊNCIA DE CONCILIAÇÃO")'
         )
@@ -698,11 +721,15 @@ def export_balance_sheet_map_to_excel(
             cell.alignment = Alignment(horizontal="center" if col_i in (2, 4, 5) else "left", vertical="center")
         ws_f.row_dimensions[11].height = 22
 
-        # Row 12 (Fixed row: SALDO CONFORME DOC. SUPORTE) + Rows 13..22 (10 editable rows)
+        # Rows 12..last_item_row (padrão 12..22 = 11 linhas editáveis, expandindo automaticamente se houver mais itens)
         items = f.get("items") or []
         first_item = items[0] if items else {}
         first_date = str(first_item.get("date") or ref_date_default).strip()
-        first_desc = str(first_item.get("description") or first_item.get("history") or "SALDO CONFORME DOC. SUPORTE").strip()
+        if items:
+            raw_first_desc = first_item.get("description") if first_item.get("description") is not None else first_item.get("history")
+            first_desc = str(raw_first_desc or "").strip() or "SALDO CONFORME DOC. SUPORTE"
+        else:
+            first_desc = "SALDO CONFORME DOC. SUPORTE"
         first_deb = _get_float(first_item, "debit", default=0.0) if first_item else 0.0
         first_cred = _get_float(first_item, "credit", default=0.0) if first_item else 0.0
 
@@ -717,7 +744,7 @@ def export_balance_sheet_map_to_excel(
             ws_f[f"{col_x}12"].border = thin_border
             ws_f[f"{col_x}12"].font = font_regular
 
-        for r_item in range(13, 23):
+        for r_item in range(13, last_item_row + 1):
             idx_it = r_item - 12
             it = items[idx_it] if idx_it < len(items) else {}
             ws_f[f"B{r_item}"] = str(it.get("date") or "").strip() if it else ""
@@ -733,73 +760,70 @@ def export_balance_sheet_map_to_excel(
                 ws_f[f"{col_x}{r_item}"].border = thin_border
                 ws_f[f"{col_x}{r_item}"].font = font_regular
 
-        # Row 23: SOMA
-        ws_f["C23"] = "SOMA"
-        ws_f["C23"].font = font_bold
-        ws_f["D23"] = "=SUM(D12:D22)"
-        ws_f["D23"].font = font_bold
-        ws_f["D23"].number_format = "#,##0.00"
-        ws_f["E23"] = "=SUM(E12:E22)"
-        ws_f["E23"].font = font_bold
-        ws_f["E23"].number_format = "#,##0.00"
+        # SOMA
+        ws_f[f"C{soma_row}"] = "SOMA"
+        ws_f[f"C{soma_row}"].font = font_bold
+        ws_f[f"D{soma_row}"] = f"=SUM(D12:D{last_item_row})"
+        ws_f[f"D{soma_row}"].font = font_bold
+        ws_f[f"D{soma_row}"].number_format = "#,##0.00"
+        ws_f[f"E{soma_row}"] = f"=SUM(E12:E{last_item_row})"
+        ws_f[f"E{soma_row}"].font = font_bold
+        ws_f[f"E{soma_row}"].number_format = "#,##0.00"
         for col_x in ("B", "C", "D", "E"):
-            ws_f[f"{col_x}23"].border = thin_border
-            ws_f[f"{col_x}23"].fill = fill_slate
+            ws_f[f"{col_x}{soma_row}"].border = thin_border
+            ws_f[f"{col_x}{soma_row}"].fill = fill_slate
 
-        # Row 24: SALDO DA CONCILIAÇÃO
-        ws_f["C24"] = "SALDO DA CONCILIAÇÃO"
-        ws_f["C24"].font = font_bold
-        ws_f["D24"] = "=IF(D23>E23,D23-E23,0)"
-        ws_f["D24"].font = font_bold
-        ws_f["D24"].number_format = "#,##0.00"
-        ws_f["E24"] = "=IF(E23>D23,E23-D23,0)"
-        ws_f["E24"].font = font_bold
-        ws_f["E24"].number_format = "#,##0.00"
+        # SALDO DA CONCILIAÇÃO
+        ws_f[f"C{conc_row}"] = "SALDO DA CONCILIAÇÃO"
+        ws_f[f"C{conc_row}"].font = font_bold
+        ws_f[f"D{conc_row}"] = f"=IF(D{soma_row}>E{soma_row},D{soma_row}-E{soma_row},0)"
+        ws_f[f"D{conc_row}"].font = font_bold
+        ws_f[f"D{conc_row}"].number_format = "#,##0.00"
+        ws_f[f"E{conc_row}"] = f"=IF(E{soma_row}>D{soma_row},E{soma_row}-D{soma_row},0)"
+        ws_f[f"E{conc_row}"].font = font_bold
+        ws_f[f"E{conc_row}"].number_format = "#,##0.00"
         for col_x in ("B", "C", "D", "E"):
-            ws_f[f"{col_x}24"].border = thin_border
+            ws_f[f"{col_x}{conc_row}"].border = thin_border
 
-        # Row 25: SALDO DO BALANCETE (linked live to Balancete sheet!)
-        ws_f["C25"] = "SALDO DO BALANCETE"
-        ws_f["C25"].font = font_bold
+        # SALDO DO BALANCETE (linked live to Balancete sheet!)
+        ws_f[f"C{bal_sheet_row}"] = "SALDO DO BALANCETE"
+        ws_f[f"C{bal_sheet_row}"].font = font_bold
         if bal_row:
-            ws_f["D25"] = f"=IF({q_bal}!H{bal_row}>=0,ABS({q_bal}!H{bal_row}),0)"
-            ws_f["E25"] = f"=IF({q_bal}!H{bal_row}<0,ABS({q_bal}!H{bal_row}),0)"
+            ws_f[f"D{bal_sheet_row}"] = f"=IF({q_bal}!H{bal_row}>=0,ABS({q_bal}!H{bal_row}),0)"
+            ws_f[f"E{bal_sheet_row}"] = f"=IF({q_bal}!H{bal_row}<0,ABS({q_bal}!H{bal_row}),0)"
         else:
-            ws_f["D25"] = abs(bal_num) if bal_num >= 0 else 0.0
-            ws_f["E25"] = abs(bal_num) if bal_num < 0 else 0.0
-        ws_f["D25"].font = font_bold
-        ws_f["D25"].number_format = "#,##0.00"
-        ws_f["E25"].font = font_bold
-        ws_f["E25"].number_format = "#,##0.00"
+            ws_f[f"D{bal_sheet_row}"] = abs(bal_num) if bal_num >= 0 else 0.0
+            ws_f[f"E{bal_sheet_row}"] = abs(bal_num) if bal_num < 0 else 0.0
+        ws_f[f"D{bal_sheet_row}"].font = font_bold
+        ws_f[f"D{bal_sheet_row}"].number_format = "#,##0.00"
+        ws_f[f"E{bal_sheet_row}"].font = font_bold
+        ws_f[f"E{bal_sheet_row}"].number_format = "#,##0.00"
         for col_x in ("B", "C", "D", "E"):
-            ws_f[f"{col_x}25"].border = thin_border
-            ws_f[f"{col_x}25"].fill = fill_slate
+            ws_f[f"{col_x}{bal_sheet_row}"].border = thin_border
+            ws_f[f"{col_x}{bal_sheet_row}"].fill = fill_slate
 
-        # Row 26: CONFERÊNCIA [FICHA] - [BALANCETE]
-        ws_f["C26"] = "CONFERÊNCIA [FICHA] − [BALANCETE]"
-        ws_f["C26"].font = font_bold
-        ws_f["D26"] = "=ROUND(D24-D25,2)"
-        ws_f["D26"].font = font_bold
-        ws_f["D26"].number_format = "#,##0.00"
-        ws_f["E26"] = "=ROUND(E24-E25,2)"
-        ws_f["E26"].font = font_bold
-        ws_f["E26"].number_format = "#,##0.00"
+        # CONFERÊNCIA [FICHA] - [BALANCETE]
+        ws_f[f"C{conf_row}"] = "CONFERÊNCIA [FICHA] − [BALANCETE]"
+        ws_f[f"C{conf_row}"].font = font_bold
+        ws_f[f"D{conf_row}"] = f"=ROUND(D{conc_row}-D{bal_sheet_row},2)"
+        ws_f[f"D{conf_row}"].font = font_bold
+        ws_f[f"D{conf_row}"].number_format = "#,##0.00"
+        ws_f[f"E{conf_row}"] = f"=ROUND(E{conc_row}-E{bal_sheet_row},2)"
+        ws_f[f"E{conf_row}"].font = font_bold
+        ws_f[f"E{conf_row}"].number_format = "#,##0.00"
         for col_x in ("B", "C", "D", "E"):
-            ws_f[f"{col_x}26"].border = total_border
+            ws_f[f"{col_x}{conf_row}"].border = total_border
 
         ws_f.conditional_formatting.add(
-            "D26:E26",
+            f"D{conf_row}:E{conf_row}",
             CellIsRule(operator="equal", formula=["0"], fill=fill_ok, font=font_ok)
         )
         ws_f.conditional_formatting.add(
-            "D26:E26",
+            f"D{conf_row}:E{conf_row}",
             CellIsRule(operator="notEqual", formula=["0"], fill=fill_err, font=font_err)
         )
 
-        # DOCUMENTO SUPORTE (linha 28), ÁREA DE OBJETO/ARQUIVO ANEXADO (linhas 29..33+)
-        # e OBSERVAÇÕES (linhas 36..39+).
-        # Regra: a ficha fica "CONTA CONCILIADA" quando o saldo fecha E há:
-        #   - arquivo/objeto anexado (E28 = "SIM") OU nome/link informado (C28) OU observação (C36).
+        # DOCUMENTO SUPORTE (doc_row), ÁREA DE OBJETO/ARQUIVO ANEXADO e OBSERVAÇÕES
         fill_input = PatternFill(start_color="FFF9DB", end_color="FFF9DB", fill_type="solid")
         decoded_docs = f.get("_decoded_docs") or []
         doc_names_list = [d["name"] for d in decoded_docs if d.get("name")]
@@ -809,44 +833,44 @@ def export_balance_sheet_map_to_excel(
         doc_names = "; ".join(doc_names_list)
         has_attached_files = len(decoded_docs) > 0
 
-        ws_f["B28"] = "DOCUMENTO SUPORTE:"
-        ws_f["B28"].font = font_bold
-        ws_f["B28"].fill = fill_slate
-        ws_f["B28"].border = thin_border
-        ws_f["B28"].alignment = Alignment(horizontal="left", vertical="center")
+        ws_f[f"B{doc_row}"] = "DOCUMENTO SUPORTE:"
+        ws_f[f"B{doc_row}"].font = font_bold
+        ws_f[f"B{doc_row}"].fill = fill_slate
+        ws_f[f"B{doc_row}"].border = thin_border
+        ws_f[f"B{doc_row}"].alignment = Alignment(horizontal="left", vertical="center")
 
-        ws_f["C28"] = doc_names or None
-        ws_f["C28"].font = font_regular
-        ws_f["C28"].fill = fill_input
-        ws_f["C28"].border = thin_border
-        ws_f["C28"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws_f[f"C{doc_row}"] = doc_names or None
+        ws_f[f"C{doc_row}"].font = font_regular
+        ws_f[f"C{doc_row}"].fill = fill_input
+        ws_f[f"C{doc_row}"].border = thin_border
+        ws_f[f"C{doc_row}"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
-        ws_f["D28"] = "OBJETO ANEXADO:"
-        ws_f["D28"].font = font_bold
-        ws_f["D28"].fill = fill_slate
-        ws_f["D28"].border = thin_border
-        ws_f["D28"].alignment = Alignment(horizontal="right", vertical="center")
+        ws_f[f"D{doc_row}"] = "OBJETO ANEXADO:"
+        ws_f[f"D{doc_row}"].font = font_bold
+        ws_f[f"D{doc_row}"].fill = fill_slate
+        ws_f[f"D{doc_row}"].border = thin_border
+        ws_f[f"D{doc_row}"].alignment = Alignment(horizontal="right", vertical="center")
 
-        ws_f["E28"] = "SIM" if has_attached_files else "NÃO"
-        ws_f["E28"].font = font_ok if has_attached_files else font_amber
-        ws_f["E28"].fill = fill_ok if has_attached_files else fill_amber
-        ws_f["E28"].border = thin_border
-        ws_f["E28"].alignment = Alignment(horizontal="center", vertical="center")
-        ws_f.row_dimensions[28].height = 24
+        ws_f[f"E{doc_row}"] = "SIM" if has_attached_files else "NÃO"
+        ws_f[f"E{doc_row}"].font = font_ok if has_attached_files else font_amber
+        ws_f[f"E{doc_row}"].fill = fill_ok if has_attached_files else fill_amber
+        ws_f[f"E{doc_row}"].border = thin_border
+        ws_f[f"E{doc_row}"].alignment = Alignment(horizontal="center", vertical="center")
+        ws_f.row_dimensions[doc_row].height = 24
 
-        # Dropdown SIM / NÃO em E28 para o contador sinalizar com 1 clique quando inserir Objeto manualmente no Excel
+        # Dropdown SIM / NÃO em E{doc_row} para o contador sinalizar com 1 clique quando inserir Objeto manualmente no Excel
         dv_obj = DataValidation(type="list", formula1='"SIM,NÃO"', allow_blank=True)
         dv_obj.promptTitle = "Objeto / Arquivo Anexado"
         dv_obj.prompt = "Selecione SIM quando anexar o Documento Suporte como Objeto no quadro abaixo."
         ws_f.add_data_validation(dv_obj)
-        dv_obj.add("E28")
+        dv_obj.add(f"E{doc_row}")
 
         ws_f.conditional_formatting.add(
-            "E28",
+            f"E{doc_row}",
             CellIsRule(operator="equal", formula=['"SIM"'], fill=fill_ok, font=font_ok)
         )
         ws_f.conditional_formatting.add(
-            "E28",
+            f"E{doc_row}",
             CellIsRule(operator="equal", formula=['"NÃO"'], fill=fill_amber, font=font_amber)
         )
 
@@ -898,7 +922,7 @@ def export_balance_sheet_map_to_excel(
         ws_f.merge_cells(f"B{hint_row}:E{hint_row}")
         ws_f[f"B{hint_row}"] = (
             "Arquivos anexados no Concilia AI já vêm embutidos acima (clique 2x no ícone para abrir). "
-            "No Excel, ao inserir um Objeto manualmente (Inserir > Objeto), selecione SIM em 'OBJETO ANEXADO' ou informe o nome/link em C28. "
+            f"No Excel, ao inserir um Objeto manualmente (Inserir > Objeto), selecione SIM em 'OBJETO ANEXADO' ou informe o nome/link em C{doc_row}. "
             "Sem documento, preencha as OBSERVAÇÕES."
         )
         ws_f[f"B{hint_row}"].font = Font(name="Calibri", size=9, italic=True, color="64748B")

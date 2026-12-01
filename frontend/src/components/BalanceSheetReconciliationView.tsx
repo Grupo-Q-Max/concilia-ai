@@ -128,6 +128,7 @@ export default function BalanceSheetReconciliationView() {
   const [uploadedFilename, setUploadedFilename] = useState<string>("");
   const [dragOverDoc, setDragOverDoc] = useState(false);
   const [quickAttachCode, setQuickAttachCode] = useState<string | null>(null);
+  const [lastAddedItemId, setLastAddedItemId] = useState<string | null>(null);
 
   // Isolated per-user localStorage key
   const storageKey = useMemo(() => {
@@ -566,19 +567,26 @@ export default function BalanceSheetReconciliationView() {
   };
 
   // Optional editing inside Ficha tab
-  const handleAddItem = (code: string) => {
+  const handleAddItem = (code: string, initialDescription: string = "") => {
+    const newId = `item_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const refDate =
+      metadata.period && metadata.period.includes("-")
+        ? metadata.period.split("-").pop()?.trim() || formatBrDate(metadata.reconciliation_date)
+        : formatBrDate(metadata.reconciliation_date);
+
     setFichas((prev) => {
       const f = prev[code];
       if (!f) return prev;
       const newItem: FichaItem = {
-        id: `item_${Date.now()}`,
-        date: formatBrDate(metadata.reconciliation_date),
-        description: "",
+        id: newId,
+        date: refDate,
+        description: initialDescription,
         debit: 0,
         credit: 0,
       };
       return { ...prev, [code]: { ...f, items: [...f.items, newItem] } };
     });
+    setLastAddedItemId(newId);
   };
 
   const handleUpdateItem = (code: string, itemId: string, field: keyof FichaItem, value: any) => {
@@ -598,7 +606,7 @@ export default function BalanceSheetReconciliationView() {
   const handleRemoveItem = (code: string, itemId: string) => {
     setFichas((prev) => {
       const f = prev[code];
-      if (!f) return prev;
+      if (!f || f.items.length <= 1) return prev;
       return {
         ...prev,
         [code]: { ...f, items: f.items.filter((it) => it.id !== itemId) },
@@ -1745,33 +1753,34 @@ export default function BalanceSheetReconciliationView() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {currentFicha.items.map((item, idx) => {
-                          const isFixed = idx === 0;
+                        {currentFicha.items.map((item) => {
+                          const canRemove = currentFicha.items.length > 1;
                           return (
                             <tr key={item.id} className="hover:bg-slate-50/60">
                               <td className="py-2 px-4">
                                 <input
                                   type="text"
                                   value={item.date}
+                                  placeholder="dd/mm/aaaa"
                                   onChange={(e) =>
                                     handleUpdateItem(currentAccount.code, item.id, "date", e.target.value)
                                   }
-                                  className="w-full px-2 py-1 rounded border border-slate-200 font-mono text-xs"
+                                  className="w-full px-2 py-1 rounded border border-slate-200 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
                                 />
                               </td>
                               <td className="py-2 px-4">
                                 <input
                                   type="text"
                                   value={item.description}
-                                  readOnly={isFixed}
+                                  autoFocus={lastAddedItemId === item.id}
+                                  placeholder="Digite o histórico do lançamento..."
+                                  onFocus={() => {
+                                    if (lastAddedItemId === item.id) setLastAddedItemId(null);
+                                  }}
                                   onChange={(e) =>
                                     handleUpdateItem(currentAccount.code, item.id, "description", e.target.value)
                                   }
-                                  className={`w-full px-2 py-1 rounded border text-xs ${
-                                    isFixed
-                                      ? "bg-slate-100 font-bold text-slate-700 border-slate-200"
-                                      : "border-slate-200 text-slate-800"
-                                  }`}
+                                  className="w-full px-2.5 py-1 rounded border border-slate-200 text-slate-800 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
                                 />
                               </td>
                               <td className="py-2 px-4">
@@ -1783,7 +1792,7 @@ export default function BalanceSheetReconciliationView() {
                                   onChange={(e) =>
                                     handleUpdateItem(currentAccount.code, item.id, "debit", parseFloat(e.target.value) || 0)
                                   }
-                                  className="w-full px-2 py-1 rounded border border-slate-200 font-mono text-right text-xs"
+                                  className="w-full px-2 py-1 rounded border border-slate-200 font-mono text-right text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
                                 />
                               </td>
                               <td className="py-2 px-4">
@@ -1795,25 +1804,45 @@ export default function BalanceSheetReconciliationView() {
                                   onChange={(e) =>
                                     handleUpdateItem(currentAccount.code, item.id, "credit", parseFloat(e.target.value) || 0)
                                   }
-                                  className="w-full px-2 py-1 rounded border border-slate-200 font-mono text-right text-xs"
+                                  className="w-full px-2 py-1 rounded border border-slate-200 font-mono text-right text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
                                 />
                               </td>
                               <td className="py-2 px-3 text-center">
-                                {!isFixed ? (
+                                {canRemove ? (
                                   <button
+                                    type="button"
                                     onClick={() => handleRemoveItem(currentAccount.code, item.id)}
-                                    className="text-slate-400 hover:text-rose-600 transition"
+                                    className="text-slate-400 hover:text-rose-600 transition p-1"
                                     title="Remover linha"
                                   >
                                     <Trash2 className="w-3.5 h-3.5 mx-auto" />
                                   </button>
                                 ) : (
-                                  <span className="text-[10px] font-mono text-slate-300">FIXO</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleAddItem(currentAccount.code)}
+                                    className="text-blue-500 hover:text-blue-700 transition p-1"
+                                    title="Incluir nova linha"
+                                  >
+                                    <Plus className="w-3.5 h-3.5 mx-auto" />
+                                  </button>
                                 )}
                               </td>
                             </tr>
                           );
                         })}
+                        <tr>
+                          <td colSpan={5} className="py-2 px-4 bg-slate-50/40">
+                            <button
+                              type="button"
+                              onClick={() => handleAddItem(currentAccount.code)}
+                              className="inline-flex items-center space-x-1.5 text-[11px] font-bold text-blue-600 hover:text-blue-800 transition"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>Incluir outra linha com histórico editável</span>
+                            </button>
+                          </td>
+                        </tr>
                       </tbody>
 
                       <tfoot className="bg-slate-50 border-t-2 border-slate-300 font-mono font-bold text-xs">

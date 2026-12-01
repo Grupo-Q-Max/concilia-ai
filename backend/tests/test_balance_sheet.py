@@ -256,5 +256,40 @@ class TestBalanceSheetEngine(unittest.TestCase):
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
+    def test_export_edited_first_history_and_many_custom_rows(self):
+        """Verifies edited first-row history and >11 custom rows expand formulas dynamically in Excel."""
+        items = [
+            {"id": f"i{i}", "date": "31/10/2026", "description": f"HISTÓRICO PERSONALIZADO {i}", "debit": 0.0, "credit": 100.0}
+            for i in range(1, 14)  # 13 rows (> 11 default)
+        ]
+        project_data = {
+            "metadata": {"company_name": "EMPRESA HISTORICO", "cnpj": "00.000.000/0001-00", "period": "01/01/2026 - 31/10/2026"},
+            "accounts": [{
+                "code": "501", "classification": "2.1.1.01.000001", "description": "OBRIGACOES",
+                "final_balance": -1300.0, "indicator": "C", "is_analytical": True, "group": 2
+            }],
+            "fichas": [{
+                "code": "501", "classification": "2.1.1.01.000001", "description": "OBRIGACOES",
+                "balance_sheet_balance": -1300.0, "indicator": "C",
+                "items": items, "documents": [], "observations": "13 linhas conferidas"
+            }],
+        }
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+            out_path = tmp.name
+        try:
+            export_balance_sheet_map_to_excel(project_data, out_path)
+            wb = openpyxl.load_workbook(out_path, data_only=False)
+            ws = wb["501"]
+            self.assertEqual(ws["C12"].value, "HISTÓRICO PERSONALIZADO 1")
+            self.assertEqual(ws["C24"].value, "HISTÓRICO PERSONALIZADO 13")
+            # SOMA shifts to row 25 (=SUM(E12:E24)), CONFERÊNCIA to row 28, DOC SUPORTE to row 30
+            self.assertEqual(ws["E25"].value, "=SUM(E12:E24)")
+            self.assertEqual(ws["E28"].value, "=ROUND(E26-E27,2)")
+            self.assertIn("D28", str(ws["C9"].value))
+            self.assertIn("C30", str(ws["C9"].value))
+        finally:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+
 if __name__ == "__main__":
     unittest.main()
