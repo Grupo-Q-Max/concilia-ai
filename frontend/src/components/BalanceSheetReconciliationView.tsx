@@ -25,7 +25,8 @@ import {
   FolderArchive,
   X,
   Clock,
-  CalendarPlus
+  CalendarPlus,
+  RefreshCw
 } from "lucide-react";
 import {
   uploadBalanceSheet,
@@ -227,6 +228,9 @@ export default function BalanceSheetReconciliationView() {
   const [deletingMap, setDeletingMap] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const updateBalancesInputRef = useRef<HTMLInputElement>(null);
+  const updateBalancesRef = useRef<boolean>(false);
+  const [updatingBalances, setUpdatingBalances] = useState(false);
   const quickAttachInputRef = useRef<HTMLInputElement>(null);
   const dywidagCompletoInputRef = useRef<HTMLInputElement>(null);
   const dywidagAnaliticoInputRef = useRef<HTMLInputElement>(null);
@@ -649,6 +653,15 @@ export default function BalanceSheetReconciliationView() {
         Math.round((Number(a.final_balance) || 0) * 100) !== 0
     );
 
+    // Modo "Atualizar Saldos do Balancete": mantém fichas, itens, documentos e observações já preenchidos
+    if (updateBalancesRef.current && accounts.length > 0) {
+      if (rawAccounts.length === 0) {
+        throw new Error("Nenhuma conta foi encontrada no balancete enviado para atualizar os saldos.");
+      }
+      applyBalanceUpdate(rawAccounts, parsedMeta, displayFilename, mode);
+      return;
+    }
+
     if (rawAccounts.length === 0 || anaList.length === 0) {
       const totalG12 = rawAccounts.filter((a) => a.group === 1 || a.group === 2).length;
       const detail =
@@ -736,8 +749,115 @@ export default function BalanceSheetReconciliationView() {
     );
   };
 
+  // Atualiza somente os saldos do balancete, preservando tudo o que já foi preenchido no mapa
+  const applyBalanceUpdate = (
+    rawAccounts: BalanceSheetAccount[],
+    parsedMeta: any,
+    displayFilename: string,
+    mode: "STANDARD" | "DYWIDAG"
+  ) => {
+    const keyOf = (a: { code: string; classification: string }) => `${a.code}::${a.classification}`;
+    const oldByKey = new Map(accounts.map((a) => [keyOf(a), a]));
+    const oldByCode = new Map(accounts.map((a) => [a.code, a]));
+
+    let updatedCount = 0;
+    let newCount = 0;
+    const mergedAccounts: BalanceSheetAccount[] = rawAccounts.map((nAcc) => {
+      const old = oldByKey.get(keyOf(nAcc)) || oldByCode.get(nAcc.code);
+      if (old) {
+        updatedCount += 1;
+        // Mantém a escolha Analítica/Sintética feita pelo usuário
+        return { ...nAcc, is_analytical: old.is_analytical };
+      }
+      newCount += 1;
+      return nAcc;
+    });
+
+    const nextAna = mergedAccounts.filter(
+      (a) =>
+        a.is_analytical &&
+        (a.group === 1 || a.group === 2) &&
+        Math.round((Number(a.final_balance) || 0) * 100) !== 0
+    );
+
+    const nextPeriod = parsedMeta?.period || metadata.period || "";
+    const todayIso = getTodayIso();
+    const refDate =
+      nextPeriod && nextPeriod.includes("-")
+        ? nextPeriod.split("-").pop()?.trim() || formatBrDate(todayIso)
+        : formatBrDate(todayIso);
+
+    let preservedFichas = 0;
+    let createdFichas = 0;
+    const nextFichas: Record<string, BalanceSheetFicha> = { ...fichas };
+    nextAna.forEach((acc) => {
+      const existing = fichas[acc.code];
+      if (existing) {
+        preservedFichas += 1;
+        nextFichas[acc.code] = {
+          ...existing,
+          classification: acc.classification,
+          description: acc.description,
+          balance_sheet_balance: acc.final_balance,
+          indicator: acc.indicator,
+        };
+      } else {
+        createdFichas += 1;
+        nextFichas[acc.code] = {
+          code: acc.code,
+          classification: acc.classification,
+          description: acc.description,
+          balance_sheet_balance: acc.final_balance,
+          indicator: acc.indicator,
+          items: [
+            {
+              id: "fixed_1",
+              date: refDate,
+              description: "SALDO CONFORME DOC. SUPORTE",
+              debit: 0,
+              credit: 0,
+            },
+          ],
+          documents: [],
+          observations: "",
+          support_doc_note: "",
+        };
+      }
+    });
+
+    const removedFichas = analyticalAccounts.filter((a) => !nextAna.some((n) => n.code === a.code)).length;
+
+    setMetadata((prev) => ({
+      ...prev,
+      company_name: prev.company_name || parsedMeta?.company_name || "",
+      cnpj: prev.cnpj || parsedMeta?.cnpj || "",
+      period: nextPeriod,
+      source_mode: prev.source_mode || mode,
+    }));
+    setAccounts(mergedAccounts);
+    setFichas(nextFichas);
+    setUploadedFilename(displayFilename);
+    if (!nextAna.some((a) => a.code === selectedAccountCode) && nextAna.length > 0) {
+      setSelectedAccountCode(nextAna[0].code);
+    }
+    setShowDywidagPanel(false);
+    setLastRemovedAccount(null);
+    updateBalancesRef.current = false;
+    setUpdatingBalances(false);
+
+    setSuccessMsg(
+      `Saldos do balancete atualizados! ${updatedCount} conta(s) atualizada(s)` +
+        (newCount ? `, ${newCount} nova(s) no balancete` : "") +
+        `. ${preservedFichas} ficha(s) mantiveram o que já estava preenchido` +
+        (createdFichas ? `, ${createdFichas} ficha(s) nova(s) criada(s)` : "") +
+        (removedFichas ? ` e ${removedFichas} conta(s) saíram das fichas por estarem com saldo zerado (o preenchimento fica guardado caso o saldo volte)` : "") +
+        "."
+    );
+  };
+
   // Handle Standard Single-File Balancete Upload (shared by file input & drag-and-drop)
-  const processBalanceteFile = async (file: File) => {
+  const processBalanceteFile = async (file: File, asBalanceUpdate: boolean = false) => {
+    updateBalancesRef.current = asBalanceUpdate;
     setLoading(true);
     setError(null);
     setSuccessMsg(null);
@@ -748,9 +868,40 @@ export default function BalanceSheetReconciliationView() {
     } catch (err: any) {
       setError(err.message || "Erro ao ler o balancete.");
     } finally {
+      updateBalancesRef.current = false;
+      setUpdatingBalances(false);
       setLoading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
+      if (updateBalancesInputRef.current) updateBalancesInputRef.current.value = "";
     }
+  };
+
+  // "Atualizar Saldos do Balancete": envia outro balancete e troca só os saldos
+  const handleStartBalanceUpdate = () => {
+    if (accounts.length === 0) return;
+    setError(null);
+    if (metadata.source_mode === "DYWIDAG") {
+      updateBalancesRef.current = true;
+      setUpdatingBalances(true);
+      setDywidagCompletoFile(null);
+      setDywidagAnaliticoFile(null);
+      setShowDywidagPanel(true);
+      return;
+    }
+    updateBalancesRef.current = true;
+    setUpdatingBalances(true);
+    updateBalancesInputRef.current?.click();
+  };
+
+  const handleUpdateBalancesFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) {
+      updateBalancesRef.current = false;
+      setUpdatingBalances(false);
+      return;
+    }
+    updateBalancesRef.current = true;
+    await processBalanceteFile(file, true);
   };
 
   // Handle DYWIDAG Dual-File Upload (Completo + Analítico)
@@ -760,6 +911,7 @@ export default function BalanceSheetReconciliationView() {
       return;
     }
 
+    updateBalancesRef.current = updatingBalances && accounts.length > 0;
     setLoading(true);
     setError(null);
     setSuccessMsg(null);
@@ -776,6 +928,8 @@ export default function BalanceSheetReconciliationView() {
     } catch (err: any) {
       setError(err.message || "Erro ao processar os arquivos DYWIDAG.");
     } finally {
+      updateBalancesRef.current = false;
+      setUpdatingBalances(false);
       setLoading(false);
       if (dywidagCompletoInputRef.current) dywidagCompletoInputRef.current.value = "";
       if (dywidagAnaliticoInputRef.current) dywidagAnaliticoInputRef.current.value = "";
@@ -1290,21 +1444,29 @@ export default function BalanceSheetReconciliationView() {
           <div>
             <div className="flex items-center space-x-2">
               <h3 className="text-sm sm:text-base font-black text-slate-900">
-                Importação DYWIDAG (2 Arquivos)
+                {isInlinePanel && updatingBalances ? "Atualizar Saldos — DYWIDAG (2 Arquivos)" : "Importação DYWIDAG (2 Arquivos)"}
               </h3>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-800">
                 XML / Excel • Saldo Base = Saldo Atual
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Anexe o <strong>Balancete Completo</strong> (todas as contas) e o <strong>Balancete Analítico</strong> (contas que receberão Ficha de Conciliação).
+              {isInlinePanel && updatingBalances ? (
+                <>Envie o novo <strong>Completo</strong> e o novo <strong>Analítico</strong>: só os saldos serão trocados, e o que já foi preenchido nas fichas continua salvo.</>
+              ) : (
+                <>Anexe o <strong>Balancete Completo</strong> (todas as contas) e o <strong>Balancete Analítico</strong> (contas que receberão Ficha de Conciliação).</>
+              )}
             </p>
           </div>
         </div>
         {isInlinePanel && (
           <button
             type="button"
-            onClick={() => setShowDywidagPanel(false)}
+            onClick={() => {
+              setShowDywidagPanel(false);
+              updateBalancesRef.current = false;
+              setUpdatingBalances(false);
+            }}
             className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition"
             title="Fechar painel DYWIDAG"
           >
@@ -1458,7 +1620,7 @@ export default function BalanceSheetReconciliationView() {
           className="w-full sm:w-auto inline-flex items-center justify-center space-x-2 px-6 py-2.5 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 transition shadow-sm disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
         >
           {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-          <span>{loading ? "Processando DYWIDAG..." : "Gerar Mapa DYWIDAG"}</span>
+          <span>{loading ? "Processando DYWIDAG..." : updatingBalances && isInlinePanel ? "Atualizar Saldos" : "Gerar Mapa DYWIDAG"}</span>
         </button>
       </div>
     </div>
@@ -1471,6 +1633,13 @@ export default function BalanceSheetReconciliationView() {
         type="file"
         ref={fileInputRef}
         onChange={handleFileUpload}
+        accept=".xlsx,.xls,.xlsm,.csv,.xml"
+        className="hidden"
+      />
+      <input
+        type="file"
+        ref={updateBalancesInputRef}
+        onChange={handleUpdateBalancesFile}
         accept=".xlsx,.xls,.xlsm,.csv,.xml"
         className="hidden"
       />
@@ -1646,26 +1815,47 @@ export default function BalanceSheetReconciliationView() {
               <span>{accounts.length > 0 ? "Anexar Outro Balancete" : "Anexar Balancete (.xls / .xlsx)"}</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                if (accounts.length === 0) {
+            {accounts.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => {
                   setUploadMode("dywidag");
                   setSubTab("painel");
-                } else {
-                  setShowDywidagPanel((v) => !v);
+                }}
+                disabled={loading || exporting || exportingZip}
+                className={`inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition shadow-sm disabled:opacity-50 whitespace-nowrap ${
+                  uploadMode === "dywidag"
+                    ? "bg-indigo-600 text-white hover:bg-indigo-700"
+                    : "bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+                }`}
+              >
+                <Layers className="w-4 h-4 shrink-0" />
+                <span>DYWIDAG (2 Arquivos)</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleStartBalanceUpdate}
+                disabled={loading || exporting || exportingZip}
+                title={
+                  metadata.source_mode === "DYWIDAG"
+                    ? "Enviar novos arquivos COMPLETO + ANALÍTICO e atualizar só os saldos, sem perder o que já foi preenchido"
+                    : "Enviar outro balancete e atualizar só os saldos, sem perder o que já foi preenchido nas fichas"
                 }
-              }}
-              disabled={loading || exporting || exportingZip}
-              className={`inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition shadow-sm disabled:opacity-50 whitespace-nowrap ${
-                (accounts.length === 0 && uploadMode === "dywidag") || showDywidagPanel
-                  ? "bg-indigo-600 text-white hover:bg-indigo-700"
-                  : "bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
-              }`}
-            >
-              <Layers className="w-4 h-4 shrink-0" />
-              <span>DYWIDAG (2 Arquivos)</span>
-            </button>
+                className={`inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition shadow-sm disabled:opacity-50 whitespace-nowrap ${
+                  updatingBalances
+                    ? "bg-indigo-600 text-white hover:bg-indigo-700"
+                    : "bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100"
+                }`}
+              >
+                {loading && updatingBalances ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                ) : (
+                  <RefreshCw className="w-4 h-4 shrink-0" />
+                )}
+                <span>Atualizar Saldos do Balancete</span>
+              </button>
+            )}
 
             {accounts.length > 0 && (
               <>
@@ -2563,17 +2753,6 @@ export default function BalanceSheetReconciliationView() {
                                 : "Pendente de conciliação"
                             }
                           />
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleToggleAccountAnalytical(acc.code, acc.classification, false);
-                            }}
-                            title="Tirar da lista de fichas (marcar como Sintética)"
-                            className="p-0.5 rounded text-slate-300 opacity-70 group-hover:opacity-100 hover:text-rose-600 hover:bg-rose-50 transition"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
                         </div>
                       </div>
                     );

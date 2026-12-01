@@ -145,9 +145,113 @@ def _clean_text(val: Any) -> str:
     return re.sub(r"\s+", " ", str(val).replace("\xa0", " ")).strip()
 
 
+def _sniff_is_html(file_path: str) -> bool:
+    """Detects HTML tables disguised as .xls/.xlsx (common in bank/ERP 'Exportar Excel' downloads)."""
+    try:
+        with open(file_path, "rb") as f:
+            head = f.read(2048)
+    except OSError:
+        return False
+    if head.startswith(b"\xef\xbb\xbf"):
+        head = head[3:]
+    head_l = head.lstrip().lower()
+    if head_l.startswith((b"\xd0\xcf\x11\xe0", b"pk\x03\x04")):
+        return False
+    return head_l.startswith((b"<table", b"<html", b"<!doctype html", b"<meta", b"<head", b"<body", b"<tr", b"<style")) and b"<t" in head_l
+
+
+def _decode_html_bytes(raw: bytes) -> str:
+    m = re.search(rb"charset\s*=\s*['\"]?([A-Za-z0-9_\-]+)", raw[:4096], flags=re.IGNORECASE)
+    candidates = []
+    if m:
+        candidates.append(m.group(1).decode("ascii", "ignore"))
+    candidates += ["utf-8-sig", "cp1252", "latin-1"]
+    for enc in candidates:
+        try:
+            return raw.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode("latin-1", errors="replace")
+
+
+def _read_html_tables(file_path: str) -> Dict[str, List[List[Any]]]:
+    """Parses every <table> of an HTML file into rows, expanding colspan so column positions match Excel."""
+    from html.parser import HTMLParser
+
+    with open(file_path, "rb") as f:
+        text = _decode_html_bytes(f.read())
+
+    class _TableParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.tables: List[List[List[Any]]] = []
+            self._depth = 0
+            self._row: Optional[List[Any]] = None
+            self._cell: Optional[List[str]] = None
+            self._colspan = 1
+
+        def handle_starttag(self, tag, attrs):
+            tag = tag.lower()
+            if tag == "table":
+                self._depth += 1
+                self.tables.append([])
+            elif tag == "tr" and self._depth:
+                self._row = []
+            elif tag in ("td", "th") and self._row is not None:
+                self._cell = []
+                span = dict(attrs).get("colspan") or "1"
+                try:
+                    self._colspan = max(1, min(int(str(span).strip()), 50))
+                except ValueError:
+                    self._colspan = 1
+            elif tag == "br" and self._cell is not None:
+                self._cell.append(" ")
+
+        def handle_endtag(self, tag):
+            tag = tag.lower()
+            if tag in ("td", "th") and self._row is not None and self._cell is not None:
+                val = re.sub(r"\s+", " ", "".join(self._cell).replace("\xa0", " ")).strip()
+                self._row.append(val if val else None)
+                for _ in range(self._colspan - 1):
+                    self._row.append(None)
+                self._cell = None
+                self._colspan = 1
+            elif tag == "tr" and self._row is not None:
+                if self._cell is not None:
+                    self.handle_endtag("td")
+                if self.tables:
+                    self.tables[-1].append(self._row)
+                self._row = None
+            elif tag == "table" and self._depth:
+                self._depth -= 1
+
+        def handle_data(self, data):
+            if self._cell is not None:
+                self._cell.append(data)
+
+    parser = _TableParser()
+    parser.feed(text)
+    parser.close()
+
+    out: Dict[str, List[List[Any]]] = {}
+    tables = [t for t in parser.tables if t]
+    if not tables:
+        return {"Sheet1": []}
+    if len(tables) == 1:
+        return {"Sheet1": tables[0]}
+    # Excel concatenates multiple tables of one HTML page in a single sheet.
+    merged: List[List[Any]] = []
+    for t in tables:
+        merged.extend(t)
+    out["Sheet1"] = merged
+    return out
+
+
 def _read_all_sheets(file_path: str) -> Dict[str, List[List[Any]]]:
-    """Reads all sheets from .xlsx, .xlsm, .xls, or .csv into a {sheet_name: rows} dict."""
+    """Reads all sheets from .xlsx, .xlsm, .xls, .csv (or HTML disguised as .xls) into a {sheet_name: rows} dict."""
     ext = Path(file_path).suffix.lower()
+    if ext in (".xls", ".xlsx", ".xlsm", ".htm", ".html") and _sniff_is_html(file_path):
+        return _read_html_tables(file_path)
     if ext in (".xlsx", ".xlsm"):
         wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
         out: Dict[str, List[List[Any]]] = {}

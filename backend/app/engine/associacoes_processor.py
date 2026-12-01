@@ -106,21 +106,25 @@ def process_associacoes_files(file_specs: List[Tuple[str, str]]) -> Dict[str, An
                 deb_q = (deb_num if deb_num is not None else Decimal("0.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 cred_q = (cred_num if cred_num is not None else Decimal("0.01") * 0).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
-                # Exact VBA logic from TransformarConsolidado:
-                # If IsNumeric(valorCredito) And valorCredito <> 0 -> -Abs(valorCredito), "PAGAMENTO "
-                # ElseIf IsNumeric(valorDebito) And valorDebito <> 0 -> Abs(valorDebito), "RECEBIMENTO "
+                # Lógica do TransformarConsolidado (Col C = entrada -> RECEBIMENTO +, Col D = saída -> PAGAMENTO -),
+                # com uma correção: valores já NEGATIVOS na coluna de entrada (ex.: IOF/IR estornados) viram
+                # PAGAMENTO negativo, e valores negativos na coluna de saída (estornos) viram RECEBIMENTO positivo.
+                # O Abs() original da macro invertia esses casos e fazia o saldo não bater com o extrato.
                 valor_final = Decimal("0.00")
                 tipo_prefix = ""
                 origin = "NEUTRO"
 
                 if cred_q != Decimal("0.00"):
-                    valor_final = -abs(cred_q)
+                    valor_final = -cred_q
+                elif deb_q != Decimal("0.00"):
+                    valor_final = deb_q
+
+                if valor_final < 0:
                     tipo_prefix = "PAGAMENTO "
                     origin = "PAGAMENTO"
                     total_pagamentos += valor_final
                     count_pagamentos += 1
-                elif deb_q != Decimal("0.00"):
-                    valor_final = abs(deb_q)
+                elif valor_final > 0:
                     tipo_prefix = "RECEBIMENTO "
                     origin = "RECEBIMENTO"
                     total_recebimentos += valor_final
