@@ -1067,6 +1067,92 @@ export async function downloadBankReconciliationExcel(id: string): Promise<Blob>
   return res.blob();
 }
 
+export interface ElyonRelatorioRow {
+  date: string;
+  date_br: string;
+  history: string;
+  amount: number;
+  origin: "PAGO" | "RECEBIDO";
+  owner: string;
+  account: string;
+  title: string;
+}
+
+export interface ElyonConferenciaRow {
+  date: string;
+  date_br: string;
+  valor_extrato: number;
+  valor_relatorio: number;
+  diferenca: number;
+  status: "OK" | "DIVERGENTE";
+}
+
+export interface ElyonProcessResult {
+  company: string;
+  summary: {
+    count_pagos: number;
+    count_recebidos: number;
+    count_relatorio: number;
+    count_extrato: number;
+    total_pagos: number;
+    total_recebidos: number;
+    total_relatorio: number;
+    total_extrato: number;
+    total_diferenca: number;
+    days_total: number;
+    days_ok: number;
+    days_divergent: number;
+  };
+  relatorio: ElyonRelatorioRow[];
+  conferencia: ElyonConferenciaRow[];
+}
+
+export async function processElyonBankFiles(params: {
+  workbookFile?: File | null;
+  pagosFile?: File | null;
+  recebidosFile?: File | null;
+  extratoFile?: File | null;
+}): Promise<ElyonProcessResult> {
+  const form = new FormData();
+  if (params.workbookFile) form.append("workbook_file", params.workbookFile);
+  if (params.pagosFile) form.append("pagos_file", params.pagosFile);
+  if (params.recebidosFile) form.append("recebidos_file", params.recebidosFile);
+  if (params.extratoFile) form.append("extrato_file", params.extratoFile);
+
+  const res = await authFetch(`${API_BASE}/bank/companies/elyon/process`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao processar arquivos ELYON (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function exportElyonExcel(result: ElyonProcessResult): Promise<Blob> {
+  const res = await authFetch(`${API_BASE}/bank/companies/elyon/export-excel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(result),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao exportar planilha ELYON (HTTP ${res.status}).`);
+  }
+  return res.blob();
+}
+
 // =============================================================================
 // MAPA DE CONCILIAÇÃO CONTÁBIL (BALANCETE Q-MAX)
 // =============================================================================

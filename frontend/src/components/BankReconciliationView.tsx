@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   Landmark,
   FileSpreadsheet,
@@ -16,16 +16,39 @@ import {
   ShieldCheck,
   Search,
   ExternalLink,
-  ChevronRight
+  ChevronRight,
+  Building2,
+  ChevronDown,
+  Layers,
+  RotateCcw
 } from "lucide-react";
 import {
   BankReconciliationReport,
+  ElyonProcessResult,
   convertBankPdfToExcel,
   runBankReconciliation,
   downloadBankReconciliationExcel,
   listBankReconciliations,
-  getBankReconciliation
+  getBankReconciliation,
+  processElyonBankFiles,
+  exportElyonExcel
 } from "@/lib/api";
+
+interface CompanyAutomationItem {
+  id: "ELYON";
+  name: string;
+  badge: string;
+  description: string;
+}
+
+const COMPANY_AUTOMATIONS: CompanyAutomationItem[] = [
+  {
+    id: "ELYON",
+    name: "ELYON",
+    badge: "Relatório + Conferência",
+    description: "Consolida Pagos (-) e Recebidos (+) no Relatório e confere totais diários com o Extrato.",
+  },
+];
 
 interface Props {
   activeJobId?: string;
@@ -43,10 +66,40 @@ export default function BankReconciliationView({
   activeJobFilename,
   activeJobCompanyName
 }: Props) {
-  const [tab, setTab] = useState<"reconcile" | "convert" | "history">("reconcile");
+  const [tab, setTab] = useState<"reconcile" | "convert" | "history" | "company">("reconcile");
+  const [selectedCompany, setSelectedCompany] = useState<CompanyAutomationItem["id"]>("ELYON");
+  const [companiesMenuOpen, setCompaniesMenuOpen] = useState(false);
+  const companiesMenuRef = useRef<HTMLDivElement>(null);
+
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
+
+  // ELYON specialized state
+  const [elyonInputMode, setElyonInputMode] = useState<"workbook" | "separate">("workbook");
+  const [elyonWorkbookFile, setElyonWorkbookFile] = useState<File | null>(null);
+  const [elyonPagosFile, setElyonPagosFile] = useState<File | null>(null);
+  const [elyonRecebidosFile, setElyonRecebidosFile] = useState<File | null>(null);
+  const [elyonExtratoFile, setElyonExtratoFile] = useState<File | null>(null);
+  const [elyonBusy, setElyonBusy] = useState(false);
+  const [elyonExportBusy, setElyonExportBusy] = useState(false);
+  const [elyonResult, setElyonResult] = useState<ElyonProcessResult | null>(null);
+  const [elyonSubTab, setElyonSubTab] = useState<"conferencia" | "relatorio">("conferencia");
+  const [elyonOnlyDiff, setElyonOnlyDiff] = useState(false);
+  const [elyonOriginFilter, setElyonOriginFilter] = useState<"ALL" | "PAGO" | "RECEBIDO">("ALL");
+  const [elyonSearch, setElyonSearch] = useState("");
+
+  // Close Empresas dropdown on outside click
+  useEffect(() => {
+    if (!companiesMenuOpen) return;
+    const handleClickOutside = (ev: MouseEvent) => {
+      if (companiesMenuRef.current && !companiesMenuRef.current.contains(ev.target as Node)) {
+        setCompaniesMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, [companiesMenuOpen]);
 
   // Reconcile state
   const [statementFile, setStatementFile] = useState<File | null>(null);
@@ -160,6 +213,78 @@ export default function BankReconciliationView({
     }
   };
 
+  const handleProcessElyon = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setSuccessMsg("");
+
+    if (elyonInputMode === "workbook" && !elyonWorkbookFile) {
+      setError("Selecione a planilha ELYON (.xlsm, .xlsx ou .xls) com as abas Pagos, Recebidos e Extrato.");
+      return;
+    }
+    if (elyonInputMode === "separate" && !elyonPagosFile && !elyonRecebidosFile && !elyonExtratoFile) {
+      setError("Selecione pelo menos um arquivo (Pagos, Recebidos ou Extrato) para processar.");
+      return;
+    }
+
+    setElyonBusy(true);
+    try {
+      const res = await processElyonBankFiles(
+        elyonInputMode === "workbook"
+          ? { workbookFile: elyonWorkbookFile }
+          : {
+              pagosFile: elyonPagosFile,
+              recebidosFile: elyonRecebidosFile,
+              extratoFile: elyonExtratoFile,
+            }
+      );
+      setElyonResult(res);
+      setElyonSubTab("conferencia");
+      setSuccessMsg(
+        `Relatório e Conferência ELYON gerados com sucesso! ${res.summary.count_relatorio} lançamentos consolidados (${res.summary.count_recebidos} recebidos e ${res.summary.count_pagos} pagos) em ${res.summary.days_total} data(s).`
+      );
+    } catch (err: any) {
+      setError(err?.message || "Erro ao executar rotina ELYON.");
+    } finally {
+      setElyonBusy(false);
+    }
+  };
+
+  const handleExportElyonExcel = async () => {
+    if (!elyonResult) return;
+    setElyonExportBusy(true);
+    setError("");
+    try {
+      const blob = await exportElyonExcel(elyonResult);
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "ELYON_Relatorio_Conferencia.xlsx";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      setSuccessMsg("Planilha Excel ELYON (Conferencia + Relatório) baixada com sucesso!");
+    } catch (err: any) {
+      setError(err?.message || "Erro ao exportar planilha ELYON.");
+    } finally {
+      setElyonExportBusy(false);
+    }
+  };
+
+  const handleClearElyon = () => {
+    setElyonResult(null);
+    setElyonWorkbookFile(null);
+    setElyonPagosFile(null);
+    setElyonRecebidosFile(null);
+    setElyonExtratoFile(null);
+    setElyonSearch("");
+    setElyonOnlyDiff(false);
+    setElyonOriginFilter("ALL");
+    setError("");
+    setSuccessMsg("");
+  };
+
   const filteredMovements = (report?.movements || []).filter((m) => {
     if (filterRes !== "ALL" && m.result !== filterRes) return false;
     if (searchMov) {
@@ -194,9 +319,9 @@ export default function BankReconciliationView({
           </div>
 
           {/* Subtabs */}
-          <div className="flex rounded-xl bg-white/10 p-1 backdrop-blur-xs">
+          <div className="flex flex-wrap items-center gap-1 rounded-xl bg-white/10 p-1 backdrop-blur-xs">
             <button
-              onClick={() => { setTab("reconcile"); setError(""); }}
+              onClick={() => { setTab("reconcile"); setCompaniesMenuOpen(false); setError(""); }}
               className={`flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
                 tab === "reconcile" ? "bg-white text-blue-900 shadow-sm" : "text-blue-100 hover:text-white"
               }`}
@@ -205,7 +330,7 @@ export default function BankReconciliationView({
               <span>Conferir Extrato x Razão</span>
             </button>
             <button
-              onClick={() => { setTab("convert"); setError(""); }}
+              onClick={() => { setTab("convert"); setCompaniesMenuOpen(false); setError(""); }}
               className={`flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
                 tab === "convert" ? "bg-white text-blue-900 shadow-sm" : "text-blue-100 hover:text-white"
               }`}
@@ -214,7 +339,7 @@ export default function BankReconciliationView({
               <span>Converter PDF em Excel</span>
             </button>
             <button
-              onClick={() => { setTab("history"); setError(""); }}
+              onClick={() => { setTab("history"); setCompaniesMenuOpen(false); setError(""); }}
               className={`flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
                 tab === "history" ? "bg-white text-blue-900 shadow-sm" : "text-blue-100 hover:text-white"
               }`}
@@ -222,6 +347,65 @@ export default function BankReconciliationView({
               <FileText className="h-4 w-4" />
               <span>Histórico</span>
             </button>
+
+            {/* Menu Empresas (planilhas/rotinas específicas por empresa) */}
+            <div className="relative" ref={companiesMenuRef}>
+              <button
+                type="button"
+                onClick={() => setCompaniesMenuOpen((open) => !open)}
+                className={`flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                  tab === "company"
+                    ? "bg-white text-blue-900 shadow-sm"
+                    : "text-blue-100 hover:text-white"
+                }`}
+              >
+                <Building2 className="h-4 w-4" />
+                <span>{tab === "company" ? `Empresas: ${selectedCompany}` : "Empresas"}</span>
+                <ChevronDown className={`h-3.5 w-3.5 transition-transform ${companiesMenuOpen ? "rotate-180" : ""}`} />
+              </button>
+
+              {companiesMenuOpen && (
+                <div className="absolute right-0 mt-2 w-72 rounded-xl border border-slate-200 bg-white p-1.5 text-slate-800 shadow-xl z-40">
+                  <div className="px-2.5 py-1.5 border-b border-slate-100">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Rotinas Específicas por Empresa
+                    </p>
+                  </div>
+                  <div className="py-1 space-y-0.5">
+                    {COMPANY_AUTOMATIONS.map((comp) => {
+                      const isActive = tab === "company" && selectedCompany === comp.id;
+                      return (
+                        <button
+                          key={comp.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedCompany(comp.id);
+                            setTab("company");
+                            setCompaniesMenuOpen(false);
+                            setError("");
+                          }}
+                          className={`w-full text-left rounded-lg px-3 py-2 transition ${
+                            isActive
+                              ? "bg-blue-50 text-blue-900"
+                              : "hover:bg-slate-50 text-slate-700"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-black tracking-tight">{comp.name}</span>
+                            <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-bold text-indigo-800">
+                              {comp.badge}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-slate-500 leading-snug">
+                            {comp.description}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </div>
@@ -838,6 +1022,459 @@ export default function BankReconciliationView({
                   </button>
                 </div>
               ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: EMPRESAS ESPECÍFICAS — ELYON */}
+      {tab === "company" && selectedCompany === "ELYON" && (
+        <div className="space-y-6">
+          {/* Card de Configuração / Upload ELYON */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+              <div className="flex items-center gap-3">
+                <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-700 shrink-0">
+                  <Building2 className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-base font-black text-slate-900 tracking-tight">
+                      ELYON — Relatório &amp; Conferência Diária
+                    </h3>
+                    <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                      Rotina Específica (Macro Unificada)
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Consolida <strong>Pagos (-)</strong> e <strong>Recebidos (+)</strong> no <strong>Relatório</strong> com histórico padronizado e gera a aba <strong>Conferencia</strong> comparando com o <strong>Extrato</strong> dia a dia.
+                  </p>
+                </div>
+              </div>
+
+              {/* Seletor de Modo de Entrada */}
+              <div className="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setElyonInputMode("workbook")}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                    elyonInputMode === "workbook"
+                      ? "bg-white text-indigo-700 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  <span>Planilha Única (3 abas)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setElyonInputMode("separate")}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                    elyonInputMode === "separate"
+                      ? "bg-white text-indigo-700 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>3 Arquivos Separados</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Resumo das Colunas (equivalente à aba Instruções) */}
+            <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-4 py-3 text-[11px] text-slate-600 flex flex-wrap gap-x-6 gap-y-1">
+              <span>
+                <strong className="text-slate-800">Pagos:</strong> Col. F = Data • H/M/G = Histórico (<code className="bg-white px-1 rounded">PGTO ...</code>) • J = Valor (negativado)
+              </span>
+              <span>
+                <strong className="text-slate-800">Recebidos:</strong> Col. F = Data • H/M/G = Histórico (<code className="bg-white px-1 rounded">RECEBIMENTO ...</code>) • J = Valor (+)
+              </span>
+              <span>
+                <strong className="text-slate-800">Extrato:</strong> Col. A = Data • Col. E = Valor (ou PDF bancário)
+              </span>
+            </div>
+
+            <form onSubmit={handleProcessElyon} className="space-y-4">
+              {elyonInputMode === "workbook" ? (
+                <div className="rounded-xl border-2 border-dashed border-slate-300 p-6 hover:border-indigo-400 transition bg-slate-50/40">
+                  <label className="block text-xs font-bold text-slate-800 mb-1">
+                    Planilha ELYON (.xlsm, .xlsx ou .xls) com abas Pagos, Recebidos e Extrato *
+                  </label>
+                  <p className="text-[11px] text-slate-500 mb-3">
+                    Ex.: <code className="bg-white px-1.5 py-0.5 rounded border border-slate-200">EDIÇÃO EXTRATO TESTE.xlsm</code> — o sistema lê automaticamente as abas <strong>Pagos</strong>, <strong>Recebidos</strong> e <strong>Extrato</strong>.
+                  </p>
+                  <input
+                    type="file"
+                    accept=".xlsm,.xlsx,.xls"
+                    onChange={(e) => setElyonWorkbookFile(e.target.files?.[0] || null)}
+                    className="block w-full text-xs text-slate-600 file:mr-4 file:rounded-lg file:border-0 file:bg-indigo-50 file:px-4 file:py-2 file:text-xs file:font-bold file:text-indigo-700 hover:file:bg-indigo-100 cursor-pointer"
+                  />
+                  {elyonWorkbookFile && (
+                    <p className="mt-2 text-xs font-bold text-emerald-700 flex items-center gap-1.5">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>Selecionado: {elyonWorkbookFile.name}</span>
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  {/* Slot 1: Pagos */}
+                  <div className="rounded-xl border border-dashed border-slate-300 p-4 hover:border-indigo-400 transition">
+                    <label className="block text-xs font-bold text-slate-800 mb-1">
+                      1. Arquivo Pagos (.xlsx / .xls / .csv)
+                    </label>
+                    <p className="text-[11px] text-slate-400 mb-2">
+                      Lançamentos viram negativos com prefixo <code>PGTO</code>.
+                    </p>
+                    <input
+                      type="file"
+                      accept=".xlsx,.xls,.xlsm,.csv"
+                      onChange={(e) => setElyonPagosFile(e.target.files?.[0] || null)}
+                      className="block w-full text-xs text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-rose-50 file:px-3 file:py-1.5 file:text-xs file:font-bold file:text-rose-700 hover:file:bg-rose-100 cursor-pointer"
+                    />
+                    {elyonPagosFile && (
+                      <p className="mt-2 text-[11px] font-semibold text-emerald-700 truncate">
+                        ✓ {elyonPagosFile.name}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Slot 2: Recebidos */}
+                  <div className="rounded-xl border border-dashed border-slate-300 p-4 hover:border-indigo-400 transition">
+                    <label className="block text-xs font-bold text-slate-800 mb-1">
+                      2. Arquivo Recebidos (.xlsx / .xls / .csv)
+                    </label>
+                    <p className="text-[11px] text-slate-400 mb-2">
+                      Lançamentos entram positivos com prefixo <code>RECEBIMENTO</code>.
+                    </p>
+                    <input
+                      type="file"
+                      accept=".xlsx,.xls,.xlsm,.csv"
+                      onChange={(e) => setElyonRecebidosFile(e.target.files?.[0] || null)}
+                      className="block w-full text-xs text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-emerald-50 file:px-3 file:py-1.5 file:text-xs file:font-bold file:text-emerald-700 hover:file:bg-emerald-100 cursor-pointer"
+                    />
+                    {elyonRecebidosFile && (
+                      <p className="mt-2 text-[11px] font-semibold text-emerald-700 truncate">
+                        ✓ {elyonRecebidosFile.name}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Slot 3: Extrato */}
+                  <div className="rounded-xl border border-dashed border-slate-300 p-4 hover:border-indigo-400 transition">
+                    <label className="block text-xs font-bold text-slate-800 mb-1">
+                      3. Arquivo Extrato (.xlsx / .csv / .pdf)
+                    </label>
+                    <p className="text-[11px] text-slate-400 mb-2">
+                      Usado na aba Conferencia para comparar totais diários.
+                    </p>
+                    <input
+                      type="file"
+                      accept=".xlsx,.xls,.xlsm,.csv,.pdf"
+                      onChange={(e) => setElyonExtratoFile(e.target.files?.[0] || null)}
+                      className="block w-full text-xs text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-1.5 file:text-xs file:font-bold file:text-blue-700 hover:file:bg-blue-100 cursor-pointer"
+                    />
+                    {elyonExtratoFile && (
+                      <p className="mt-2 text-[11px] font-semibold text-emerald-700 truncate">
+                        ✓ {elyonExtratoFile.name}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={elyonBusy}
+                    className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50 transition cursor-pointer"
+                  >
+                    {elyonBusy ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <UploadCloud className="h-4 w-4" />
+                    )}
+                    <span>{elyonBusy ? "Processando ELYON..." : "Iniciar Relatório e Conferência"}</span>
+                  </button>
+
+                  {elyonResult && (
+                    <button
+                      type="button"
+                      onClick={handleClearElyon}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition cursor-pointer"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>Limpar Relatório e Conferência</span>
+                    </button>
+                  )}
+                </div>
+
+                {elyonResult && (
+                  <button
+                    type="button"
+                    onClick={handleExportElyonExcel}
+                    disabled={elyonExportBusy}
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 transition cursor-pointer"
+                  >
+                    {elyonExportBusy ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Download className="h-4 w-4" />
+                    )}
+                    <span>Baixar Excel ELYON (Conferencia + Relatório)</span>
+                  </button>
+                )}
+              </div>
+            </form>
+          </div>
+
+          {/* RESULTADO ELYON */}
+          {elyonResult && (
+            <div className="space-y-5">
+              {/* KPIs */}
+              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                    Recebidos ({elyonResult.summary.count_recebidos})
+                  </p>
+                  <p className="mt-1 text-base font-black font-mono text-emerald-800">
+                    {fmtMoney(elyonResult.summary.total_recebidos)}
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-rose-700">
+                    Pagos ({elyonResult.summary.count_pagos})
+                  </p>
+                  <p className="mt-1 text-base font-black font-mono text-rose-800">
+                    {fmtMoney(elyonResult.summary.total_pagos)}
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    Total Relatório ({elyonResult.summary.count_relatorio})
+                  </p>
+                  <p className="mt-1 text-base font-black font-mono text-slate-900">
+                    {fmtMoney(elyonResult.summary.total_relatorio)}
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-blue-700">
+                    Total Extrato ({elyonResult.summary.count_extrato})
+                  </p>
+                  <p className="mt-1 text-base font-black font-mono text-blue-900">
+                    {fmtMoney(elyonResult.summary.total_extrato)}
+                  </p>
+                </div>
+
+                <div
+                  className={`rounded-xl border p-4 ${
+                    elyonResult.summary.days_divergent > 0
+                      ? "border-rose-300 bg-rose-50"
+                      : "border-emerald-300 bg-emerald-50"
+                  }`}
+                >
+                  <p
+                    className={`text-[11px] font-bold uppercase tracking-wider ${
+                      elyonResult.summary.days_divergent > 0 ? "text-rose-700" : "text-emerald-700"
+                    }`}
+                  >
+                    Dias c/ Diferença
+                  </p>
+                  <p
+                    className={`mt-1 text-base font-black font-mono ${
+                      elyonResult.summary.days_divergent > 0 ? "text-rose-800" : "text-emerald-800"
+                    }`}
+                  >
+                    {elyonResult.summary.days_divergent} / {elyonResult.summary.days_total}
+                  </p>
+                </div>
+              </div>
+
+              {/* Abas Conferência vs Relatório */}
+              <div className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 bg-slate-50/70">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setElyonSubTab("conferencia")}
+                      className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+                        elyonSubTab === "conferencia"
+                          ? "bg-indigo-600 text-white shadow-xs"
+                          : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                      }`}
+                    >
+                      Conferência Diária ({elyonResult.conferencia.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setElyonSubTab("relatorio")}
+                      className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+                        elyonSubTab === "relatorio"
+                          ? "bg-indigo-600 text-white shadow-xs"
+                          : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                      }`}
+                    >
+                      Relatório Consolidado ({elyonResult.relatorio.length})
+                    </button>
+                  </div>
+
+                  {elyonSubTab === "conferencia" ? (
+                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={elyonOnlyDiff}
+                        onChange={(e) => setElyonOnlyDiff(e.target.checked)}
+                        className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span>Mostrar apenas datas divergentes</span>
+                    </label>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex items-center gap-1 text-xs">
+                        {(["ALL", "RECEBIDO", "PAGO"] as const).map((orig) => (
+                          <button
+                            key={orig}
+                            type="button"
+                            onClick={() => setElyonOriginFilter(orig)}
+                            className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                              elyonOriginFilter === orig
+                                ? "bg-indigo-600 text-white"
+                                : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                            }`}
+                          >
+                            {orig === "ALL" ? "Todos" : orig === "RECEBIDO" ? "Recebidos (+)" : "Pagos (-)"}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="relative">
+                        <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={elyonSearch}
+                          onChange={(e) => setElyonSearch(e.target.value)}
+                          placeholder="Buscar histórico ou data..."
+                          className="pl-8 pr-3 py-1 rounded-lg border border-slate-200 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 w-52"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {elyonSubTab === "conferencia" ? (
+                  <div className="overflow-x-auto max-h-[520px]">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-900 text-white uppercase tracking-wider font-bold sticky top-0">
+                        <tr>
+                          <th className="py-2.5 px-4 text-center">Data</th>
+                          <th className="py-2.5 px-4 text-right">Valor Extrato</th>
+                          <th className="py-2.5 px-4 text-right">Valor Relatório</th>
+                          <th className="py-2.5 px-4 text-right">Diferença</th>
+                          <th className="py-2.5 px-4 text-center">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono">
+                        {elyonResult.conferencia
+                          .filter((row) => (!elyonOnlyDiff ? true : row.status === "DIVERGENTE"))
+                          .map((row) => {
+                            const isDiff = row.status === "DIVERGENTE";
+                            return (
+                              <tr
+                                key={row.date}
+                                className={isDiff ? "bg-rose-50/60 hover:bg-rose-50" : "hover:bg-slate-50"}
+                              >
+                                <td className="py-2.5 px-4 text-center font-semibold text-slate-800">
+                                  {row.date_br}
+                                </td>
+                                <td className="py-2.5 px-4 text-right text-slate-700">
+                                  {fmtMoney(row.valor_extrato)}
+                                </td>
+                                <td className="py-2.5 px-4 text-right text-slate-700">
+                                  {fmtMoney(row.valor_relatorio)}
+                                </td>
+                                <td
+                                  className={`py-2.5 px-4 text-right font-bold ${
+                                    isDiff ? "text-rose-700" : "text-emerald-700"
+                                  }`}
+                                >
+                                  {fmtMoney(row.diferenca)}
+                                </td>
+                                <td className="py-2.5 px-4 text-center font-sans">
+                                  <span
+                                    className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                                      isDiff
+                                        ? "bg-rose-100 text-rose-800"
+                                        : "bg-emerald-100 text-emerald-800"
+                                    }`}
+                                  >
+                                    {isDiff ? "DIVERGENTE" : "BATIDO (OK)"}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto max-h-[520px]">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-900 text-white uppercase tracking-wider font-bold sticky top-0">
+                        <tr>
+                          <th className="py-2.5 px-4 text-center w-28">Data</th>
+                          <th className="py-2.5 px-3 text-center w-28">Origem</th>
+                          <th className="py-2.5 px-4">Título / Histórico Padronizado</th>
+                          <th className="py-2.5 px-4 text-right w-36">Valor</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {elyonResult.relatorio
+                          .filter((row) => {
+                            if (elyonOriginFilter !== "ALL" && row.origin !== elyonOriginFilter) return false;
+                            if (elyonSearch.trim()) {
+                              const q = elyonSearch.trim().toLowerCase();
+                              return (
+                                row.history.toLowerCase().includes(q) ||
+                                row.date_br.includes(q) ||
+                                String(row.amount).includes(q)
+                              );
+                            }
+                            return true;
+                          })
+                          .map((row, idx) => (
+                            <tr key={`${row.date}_${idx}`} className="hover:bg-slate-50">
+                              <td className="py-2.5 px-4 text-center font-mono text-slate-700">
+                                {row.date_br}
+                              </td>
+                              <td className="py-2.5 px-3 text-center">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                    row.origin === "RECEBIDO"
+                                      ? "bg-emerald-100 text-emerald-800"
+                                      : "bg-rose-100 text-rose-800"
+                                  }`}
+                                >
+                                  {row.origin === "RECEBIDO" ? "RECEBIDO" : "PAGO"}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4 text-slate-800 font-medium">{row.history}</td>
+                              <td
+                                className={`py-2.5 px-4 text-right font-mono font-bold ${
+                                  row.amount < 0 ? "text-rose-700" : "text-emerald-700"
+                                }`}
+                              >
+                                {fmtMoney(row.amount)}
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>

@@ -3853,6 +3853,88 @@ def export_bank_reconciliation_excel_endpoint(
 
 
 # ==============================================================================
+# EMPRESAS ESPECÍFICAS — CONCILIAÇÃO BANCÁRIA (EX.: ELYON)
+# ==============================================================================
+
+@router.post("/bank/companies/elyon/process")
+async def bank_company_elyon_process_endpoint(
+    workbook_file: Optional[UploadFile] = File(None),
+    pagos_file: Optional[UploadFile] = File(None),
+    recebidos_file: Optional[UploadFile] = File(None),
+    extrato_file: Optional[UploadFile] = File(None),
+):
+    """
+    Executa a regra específica da ELYON (equivalente à macro RelatorioConferenciaUnificado):
+    - Modo 1 arquivo: recebe `workbook_file` (.xlsm/.xlsx/.xls) com abas Pagos, Recebidos e Extrato.
+    - Modo 3 arquivos: recebe `pagos_file`, `recebidos_file` e (opcional) `extrato_file`.
+    Retorna o Relatório consolidado (Pagos negativos + Recebidos positivos) e a Conferência diária.
+    """
+    import tempfile
+    from app.engine.elyon_processor import process_elyon_workbook, process_elyon_separate_files
+
+    tmp_paths: List[str] = []
+
+    async def save_temp(uf: Optional[UploadFile], default_ext: str = ".xlsx") -> Optional[str]:
+        if uf is None or not uf.filename:
+            return None
+        suf = Path(uf.filename).suffix.lower() or default_ext
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suf) as tf:
+            tf.write(await uf.read())
+            tmp_paths.append(tf.name)
+            return tf.name
+
+    try:
+        if workbook_file is not None and workbook_file.filename:
+            wb_path = await save_temp(workbook_file, ".xlsm")
+            if not wb_path:
+                raise HTTPException(400, "Selecione a planilha ELYON (.xlsm, .xlsx ou .xls).")
+            return process_elyon_workbook(wb_path)
+
+        p_path = await save_temp(pagos_file)
+        r_path = await save_temp(recebidos_file)
+        e_path = await save_temp(extrato_file)
+
+        if not any((p_path, r_path, e_path)):
+            raise HTTPException(
+                400,
+                "Envie a planilha unificada (.xlsm/.xlsx) ou os arquivos separados (Pagos, Recebidos e Extrato)."
+            )
+        return process_elyon_separate_files(pagos_path=p_path, recebidos_path=r_path, extrato_path=e_path)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(400, f"Erro ao processar arquivos ELYON: {str(exc)}")
+    finally:
+        for tp in tmp_paths:
+            try:
+                os.remove(tp)
+            except OSError:
+                pass
+
+
+@router.post("/bank/companies/elyon/export-excel")
+async def bank_company_elyon_export_excel_endpoint(
+    payload: Dict[str, Any]
+):
+    """Exporta o resultado processado da ELYON (abas Conferencia e Relatório) em Excel (.xlsx)."""
+    from app.engine.elyon_processor import export_elyon_to_excel
+
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    out_filename = f"ELYON_Relatorio_Conferencia_{uuid.uuid4().hex[:6]}.xlsx"
+    out_path = EXPORT_DIR / out_filename
+
+    try:
+        export_elyon_to_excel(payload, str(out_path))
+        return FileResponse(
+            path=str(out_path),
+            filename=out_filename,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"Erro ao exportar planilha ELYON: {str(exc)}")
+
+
+# ==============================================================================
 # MÓDULO MAPA DE CONCILIAÇÃO CONTÁBIL (BALANCETE Q-MAX)
 # ==============================================================================
 

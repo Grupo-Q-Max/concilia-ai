@@ -1,0 +1,623 @@
+"""
+CONCILIA AI - ELYON Specialized Bank Statement & Cashflow Processor
+Faithful Python port of ELYON's VBA macro `RelatorioConferenciaUnificado`:
+- Consolidates `Pagos` (Col F date, H+M+G history prefixed with 'PGTO ', Col J negated)
+  and `Recebidos` (Col F date, H+M+G history prefixed with 'RECEBIMENTO ', Col J positive)
+  into the `Relatório` table sorted ascending by date.
+- Compares daily totals of `Extrato` (Col A date, Col E value) vs `Relatório`
+  into the `Conferencia` table (`Diferença = Valor Extrato - Valor Relatório`),
+  highlighting divergent dates in red in the exported Excel workbook.
+
+Supports both:
+- 1 unified workbook (.xlsm / .xlsx / .xls) containing `Pagos`, `Recebidos` and `Extrato` sheets
+- 3 separate files (Pagos, Recebidos, and optional Extrato in Excel/CSV/PDF)
+"""
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import math
+import re
+import unicodedata
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import openpyxl
+from openpyxl.formatting.rule import CellIsRule
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+try:
+    import xlrd  # type: ignore
+except Exception:
+    xlrd = None
+
+
+def _strip_accents(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", str(text or ""))
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+
+def _norm_key(text: str) -> str:
+    return re.sub(r"\s+", " ", _strip_accents(text)).strip().lower()
+
+
+def _parse_number(val: Any) -> Optional[Decimal]:
+    """Parses Excel numeric cells, Brazilian '1.234,56', or US '1,234.56' strings."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, Decimal):
+        if val.is_nan() or val.is_infinite():
+            return None
+        return val
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+            return None
+        return Decimal(str(val))
+
+    s = str(val).replace("\xa0", " ").strip()
+    if not s:
+        return None
+    # Strip currency prefix/suffix
+    s = re.sub(r"R\$|\s", "", s, flags=re.IGNORECASE)
+    if not s:
+        return None
+
+    # Handle trailing D/C or accounting parentheses (1.234,56)
+    neg = False
+    if s.startswith("(") and s.endswith(")"):
+        neg = True
+        s = s[1:-1]
+    if s.startswith("-"):
+        neg = not neg
+        s = s[1:]
+    elif s.startswith("+"):
+        s = s[1:]
+    if s.endswith("-"):
+        neg = not neg
+        s = s[:-1]
+
+    if not re.match(r"^[\d.,]+$", s):
+        return None
+
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        parts = s.split(",")
+        if len(parts) == 2 and len(parts[1]) <= 2:
+            s = s.replace(",", ".")
+        else:
+            s = s.replace(",", "")
+
+    try:
+        dec = Decimal(s)
+        return -dec if neg else dec
+    except InvalidOperation:
+        return None
+
+
+def _parse_date(val: Any) -> Optional[dt.date]:
+    """Parses datetime/date objects, Excel serial numbers, or dd/mm/yyyy / yyyy-mm-dd strings."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, dt.datetime):
+        return val.date()
+    if isinstance(val, dt.date):
+        return val
+    if isinstance(val, (int, float)):
+        # Excel serial date sanity range (1990..2100)
+        if 32874 <= float(val) <= 73050:
+            base = dt.date(1899, 12, 30)
+            return base + dt.timedelta(days=int(val))
+        return None
+
+    s = str(val).replace("\xa0", " ").strip()
+    if not s:
+        return None
+    # Extract leading date pattern if timestamp follows
+    m_br = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})", s)
+    if m_br:
+        d, mo, y = int(m_br.group(1)), int(m_br.group(2)), int(m_br.group(3))
+        if y < 100:
+            y += 2000
+        try:
+            return dt.date(y, mo, d)
+        except ValueError:
+            return None
+
+    m_iso = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    if m_iso:
+        y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        try:
+            return dt.date(y, mo, d)
+        except ValueError:
+            return None
+
+    return None
+
+
+def _clean_text(val: Any) -> str:
+    if val is None:
+        return ""
+    return re.sub(r"\s+", " ", str(val).replace("\xa0", " ")).strip()
+
+
+def _read_all_sheets(file_path: str) -> Dict[str, List[List[Any]]]:
+    """Reads all sheets from .xlsx, .xlsm, .xls, or .csv into a {sheet_name: rows} dict."""
+    ext = Path(file_path).suffix.lower()
+    if ext in (".xlsx", ".xlsm"):
+        wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
+        out: Dict[str, List[List[Any]]] = {}
+        try:
+            for name in wb.sheetnames:
+                ws = wb[name]
+                out[name] = [list(r) for r in ws.iter_rows(values_only=True)]
+        finally:
+            wb.close()
+        return out
+
+    if ext == ".xls" and xlrd is not None:
+        wb = xlrd.open_workbook(file_path, formatting_info=False)
+        out = {}
+        for idx in range(wb.nsheets):
+            ws = wb.sheet_by_index(idx)
+            rows = []
+            for r in range(ws.nrows):
+                row_vals = []
+                for c in range(ws.ncols):
+                    cell = ws.cell(r, c)
+                    if cell.ctype == xlrd.XL_CELL_DATE:
+                        try:
+                            tup = xlrd.xldate_as_tuple(cell.value, wb.datemode)
+                            row_vals.append(dt.date(tup[0], tup[1], tup[2]))
+                        except Exception:
+                            row_vals.append(cell.value)
+                    else:
+                        row_vals.append(cell.value)
+                rows.append(row_vals)
+            out[ws.name] = rows
+        return out
+
+    if ext == ".csv":
+        for enc in ("utf-8-sig", "cp1252", "latin-1"):
+            try:
+                with open(file_path, "r", encoding=enc, errors="strict") as f:
+                    sample = f.read(8192)
+                sep = max([";", ",", "\t"], key=lambda ch: sample.count(ch))
+                with open(file_path, "r", encoding=enc, errors="replace") as f:
+                    rows = list(csv.reader(f, delimiter=sep))
+                return {"Sheet1": rows}
+            except Exception:
+                continue
+        return {"Sheet1": []}
+
+    raise ValueError(f"Formato de arquivo não suportado para ELYON: {ext}")
+
+
+def _find_sheet_by_keywords(sheets: Dict[str, List[List[Any]]], keywords: Tuple[str, ...]) -> Optional[List[List[Any]]]:
+    for name, rows in sheets.items():
+        nk = _norm_key(name)
+        if any(kw in nk for kw in keywords):
+            return rows
+    return None
+
+
+def _extract_pagos_or_recebidos(
+    rows: List[List[Any]],
+    prefix: str,
+    negate_value: bool,
+) -> List[Dict[str, Any]]:
+    """
+    Replicates VBA macro extraction on `Pagos` / `Recebidos`:
+      - Col F (idx 5): Data Conciliação / Pagamento
+      - Col H (idx 7): Proprietário
+      - Col M (idx 12): Conta
+      - Col G (idx 6): Título
+      - Col J (idx 9): Corrigido (Valor)
+    Falls back to header-name matching only if standard F/J columns have no data.
+    """
+    col_date = 5    # F
+    col_title = 6   # G
+    col_owner = 7   # H
+    col_val = 9     # J
+    col_acct = 12   # M
+
+    def run_extract(c_date: int, c_owner: int, c_acct: int, c_title: int, c_val: int) -> List[Dict[str, Any]]:
+        entries: List[Dict[str, Any]] = []
+        for idx in range(1, len(rows)):  # VBA starts at row 2 (index 1)
+            row = rows[idx]
+            if not row or len(row) <= max(c_date, c_val):
+                continue
+            d_val = _parse_date(row[c_date])
+            n_val = _parse_number(row[c_val])
+            if d_val is None or n_val is None:
+                continue
+
+            owner = _clean_text(row[c_owner]) if (c_owner >= 0 and len(row) > c_owner) else ""
+            acct = _clean_text(row[c_acct]) if (c_acct >= 0 and len(row) > c_acct) else ""
+            title = _clean_text(row[c_title]) if (c_title >= 0 and len(row) > c_title) else ""
+
+            parts = [p for p in (owner, acct, title) if p]
+            historico = f"{prefix} {' '.join(parts)}".strip() if parts else prefix
+            amount = -abs(n_val) if negate_value else n_val
+            amount_q = amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+            entries.append({
+                "date": d_val.isoformat(),
+                "date_br": d_val.strftime("%d/%m/%Y"),
+                "history": historico,
+                "amount": float(amount_q),
+                "amount_dec": amount_q,
+                "origin": "PAGO" if negate_value else "RECEBIDO",
+                "owner": owner,
+                "account": acct,
+                "title": title,
+            })
+        return entries
+
+    entries = run_extract(col_date, col_owner, col_acct, col_title, col_val)
+    if entries:
+        return entries
+
+    # Fallback: detect columns by header labels (in case user exported without leading empty Col A)
+    for row in rows[:15]:
+        norm_cells = [_norm_key(c) for c in row]
+        if any("conciliac" in c or "pagamento" in c for c in norm_cells) and any("corrigido" in c or "valor" in c for c in norm_cells):
+            det_date = next((i for i, c in enumerate(norm_cells) if "conciliac" in c), None)
+            if det_date is None:
+                det_date = next((i for i, c in enumerate(norm_cells) if "pagamento" in c), col_date)
+            det_val = next((i for i, c in enumerate(norm_cells) if "corrigido" in c), None)
+            if det_val is None:
+                det_val = next((i for i, c in enumerate(norm_cells) if c == "valor" or "valor" in c), col_val)
+            det_owner = next((i for i, c in enumerate(norm_cells) if "propriet" in c or "fornec" in c or "cliente" in c), -1)
+            det_acct = next((i for i, c in enumerate(norm_cells) if c == "conta" or "categoria" in c), -1)
+            det_title = next((i for i, c in enumerate(norm_cells) if "titulo" in c or "documento" in c or "nf" == c), -1)
+            return run_extract(det_date, det_owner, det_acct, det_title, det_val)
+
+    return entries
+
+
+def _extract_extrato_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
+    """
+    Replicates VBA macro extraction on `Extrato`:
+      - Col A (idx 0): Data
+      - Col E (idx 4): Valor
+    Falls back to header detection ('Data' + 'Valor') if Col A/E yield nothing.
+    """
+    def run_extract(c_date: int, c_val: int) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for idx in range(1, len(rows)):
+            row = rows[idx]
+            if not row or len(row) <= max(c_date, c_val):
+                continue
+            d_val = _parse_date(row[c_date])
+            n_val = _parse_number(row[c_val])
+            if d_val is None or n_val is None:
+                continue
+            amt_q = n_val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            out.append({
+                "date": d_val.isoformat(),
+                "date_br": d_val.strftime("%d/%m/%Y"),
+                "amount": float(amt_q),
+                "amount_dec": amt_q,
+            })
+        return out
+
+    entries = run_extract(0, 4)
+    if entries:
+        return entries
+
+    # Fallback: detect Data & Valor columns by header
+    for row in rows[:20]:
+        norm_cells = [_norm_key(c) for c in row]
+        if any("data" in c for c in norm_cells) and any("valor" in c for c in norm_cells):
+            det_d = next((i for i, c in enumerate(norm_cells) if "data" in c), 0)
+            det_v = next((i for i, c in enumerate(norm_cells) if "valor" in c), 4)
+            return run_extract(det_d, det_v)
+
+    return entries
+
+
+def _extract_extrato_from_pdf(pdf_path: str) -> List[Dict[str, Any]]:
+    """Optional convenience: parses a bank statement PDF via existing bank_reconciler."""
+    from app.engine.bank_reconciler import parse_bank_statement
+
+    parsed = parse_bank_statement(pdf_path)
+    out: List[Dict[str, Any]] = []
+    for tx in parsed.get("transactions", []):
+        d_val = _parse_date(tx.get("date"))
+        n_val = _parse_number(tx.get("amount"))
+        if d_val is None or n_val is None:
+            continue
+        amt_q = n_val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        out.append({
+            "date": d_val.isoformat(),
+            "date_br": d_val.strftime("%d/%m/%Y"),
+            "amount": float(amt_q),
+            "amount_dec": amt_q,
+        })
+    return out
+
+
+def build_elyon_result(
+    pagos_entries: List[Dict[str, Any]],
+    recebidos_entries: List[Dict[str, Any]],
+    extrato_entries: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Combines Pagos + Recebidos into sorted `Relatório`, and computes daily
+    `Conferencia` (Valor Extrato vs Valor Relatório vs Diferença).
+    """
+    relatorio = sorted(
+        [*pagos_entries, *recebidos_entries],
+        key=lambda item: (item["date"], 0 if item["origin"] == "RECEBIDO" else 1, item["history"]),
+    )
+
+    ext_by_date: Dict[str, Decimal] = {}
+    for e in extrato_entries:
+        d = e["date"]
+        ext_by_date[d] = ext_by_date.get(d, Decimal("0.00")) + e["amount_dec"]
+
+    rel_by_date: Dict[str, Decimal] = {}
+    for r in relatorio:
+        d = r["date"]
+        rel_by_date[d] = rel_by_date.get(d, Decimal("0.00")) + r["amount_dec"]
+
+    all_dates = sorted(set(ext_by_date.keys()) | set(rel_by_date.keys()))
+    conferencia: List[Dict[str, Any]] = []
+    days_ok = 0
+    days_divergent = 0
+
+    for d_iso in all_dates:
+        s_ext = ext_by_date.get(d_iso, Decimal("0.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        s_rel = rel_by_date.get(d_iso, Decimal("0.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        diff = (s_ext - s_rel).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        is_ok = diff == Decimal("0.00")
+        if is_ok:
+            days_ok += 1
+        else:
+            days_divergent += 1
+        d_obj = dt.date.fromisoformat(d_iso)
+        conferencia.append({
+            "date": d_iso,
+            "date_br": d_obj.strftime("%d/%m/%Y"),
+            "valor_extrato": float(s_ext),
+            "valor_relatorio": float(s_rel),
+            "diferenca": float(diff),
+            "status": "OK" if is_ok else "DIVERGENTE",
+        })
+
+    total_pagos = sum((p["amount_dec"] for p in pagos_entries), Decimal("0.00")).quantize(Decimal("0.01"))
+    total_recebidos = sum((r["amount_dec"] for r in recebidos_entries), Decimal("0.00")).quantize(Decimal("0.01"))
+    total_relatorio = (total_recebidos + total_pagos).quantize(Decimal("0.01"))
+    total_extrato = sum(ext_by_date.values(), Decimal("0.00")).quantize(Decimal("0.01"))
+    total_diferenca = (total_extrato - total_relatorio).quantize(Decimal("0.01"))
+
+    clean_relatorio = [
+        {
+            "date": r["date"],
+            "date_br": r["date_br"],
+            "history": r["history"],
+            "amount": r["amount"],
+            "origin": r["origin"],
+            "owner": r["owner"],
+            "account": r["account"],
+            "title": r["title"],
+        }
+        for r in relatorio
+    ]
+
+    return {
+        "company": "ELYON",
+        "summary": {
+            "count_pagos": len(pagos_entries),
+            "count_recebidos": len(recebidos_entries),
+            "count_relatorio": len(clean_relatorio),
+            "count_extrato": len(extrato_entries),
+            "total_pagos": float(total_pagos),
+            "total_recebidos": float(total_recebidos),
+            "total_relatorio": float(total_relatorio),
+            "total_extrato": float(total_extrato),
+            "total_diferenca": float(total_diferenca),
+            "days_total": len(conferencia),
+            "days_ok": days_ok,
+            "days_divergent": days_divergent,
+        },
+        "relatorio": clean_relatorio,
+        "conferencia": conferencia,
+    }
+
+
+def process_elyon_workbook(workbook_path: str) -> Dict[str, Any]:
+    """Processes a single .xlsm/.xlsx/.xls workbook containing Pagos, Recebidos and Extrato sheets."""
+    sheets = _read_all_sheets(workbook_path)
+    pagos_rows = _find_sheet_by_keywords(sheets, ("pago",))
+    recebidos_rows = _find_sheet_by_keywords(sheets, ("recebid",))
+    extrato_rows = _find_sheet_by_keywords(sheets, ("extrato",))
+
+    if pagos_rows is None and recebidos_rows is None:
+        raise ValueError(
+            "Abas 'Pagos' e 'Recebidos' não encontradas na planilha. "
+            f"Abas detectadas: {', '.join(sheets.keys())}."
+        )
+
+    pagos_entries = _extract_pagos_or_recebidos(pagos_rows or [], "PGTO", negate_value=True)
+    recebidos_entries = _extract_pagos_or_recebidos(recebidos_rows or [], "RECEBIMENTO", negate_value=False)
+    extrato_entries = _extract_extrato_rows(extrato_rows or [])
+
+    if not pagos_entries and not recebidos_entries and not extrato_entries:
+        raise ValueError("Nenhum lançamento válido encontrado nas abas Pagos, Recebidos ou Extrato.")
+
+    return build_elyon_result(pagos_entries, recebidos_entries, extrato_entries)
+
+
+def process_elyon_separate_files(
+    pagos_path: Optional[str] = None,
+    recebidos_path: Optional[str] = None,
+    extrato_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Processes up to 3 separate files (Pagos, Recebidos, Extrato) for ELYON."""
+    pagos_entries: List[Dict[str, Any]] = []
+    recebidos_entries: List[Dict[str, Any]] = []
+    extrato_entries: List[Dict[str, Any]] = []
+
+    if pagos_path:
+        s_pag = _read_all_sheets(pagos_path)
+        rows = _find_sheet_by_keywords(s_pag, ("pago",)) or next(iter(s_pag.values()), [])
+        pagos_entries = _extract_pagos_or_recebidos(rows, "PGTO", negate_value=True)
+
+    if recebidos_path:
+        s_rec = _read_all_sheets(recebidos_path)
+        rows = _find_sheet_by_keywords(s_rec, ("recebid",)) or next(iter(s_rec.values()), [])
+        recebidos_entries = _extract_pagos_or_recebidos(rows, "RECEBIMENTO", negate_value=False)
+
+    if extrato_path:
+        if Path(extrato_path).suffix.lower() == ".pdf":
+            extrato_entries = _extract_extrato_from_pdf(extrato_path)
+        else:
+            s_ext = _read_all_sheets(extrato_path)
+            rows = _find_sheet_by_keywords(s_ext, ("extrato",)) or next(iter(s_ext.values()), [])
+            extrato_entries = _extract_extrato_rows(rows)
+
+    if not pagos_entries and not recebidos_entries and not extrato_entries:
+        raise ValueError(
+            "Nenhum lançamento válido foi encontrado nos arquivos enviados. "
+            "Verifique se as colunas F (Data) e J (Valor) em Pagos/Recebidos ou A (Data) e E (Valor) no Extrato estão preenchidas."
+        )
+
+    return build_elyon_result(pagos_entries, recebidos_entries, extrato_entries)
+
+
+def export_elyon_to_excel(result: Dict[str, Any], out_path: str) -> str:
+    """
+    Exports ELYON's processed `Conferencia` and `Relatório` sheets to a formatted .xlsx workbook
+    matching the VBA macro structure (plus live Excel formulas & red divergence highlighting).
+    """
+    wb = openpyxl.Workbook()
+
+    font_header = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    font_regular = Font(name="Calibri", size=10, color="1E293B")
+    font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    font_ok = Font(name="Calibri", size=10, bold=True, color="166534")
+    font_err = Font(name="Calibri", size=10, bold=True, color="991B1B")
+
+    fill_navy = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+    fill_ok = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+    fill_err = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+    fill_total = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+
+    thin = Side(style="thin", color="CBD5E1")
+    border_thin = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    # 1. ABA CONFERENCIA
+    ws_conf = wb.active
+    ws_conf.title = "Conferencia"
+    conf_headers = ["Data", "Valor Extrato", "Valor Relatório", "Diferença"]
+    for col_i, h in enumerate(conf_headers, start=1):
+        c = ws_conf.cell(row=1, column=col_i, value=h)
+        c.font = font_header
+        c.fill = fill_navy
+        c.border = border_thin
+        c.alignment = Alignment(horizontal="center" if col_i == 1 else "right", vertical="center")
+    ws_conf.row_dimensions[1].height = 24
+
+    conf_rows = result.get("conferencia", [])
+    for idx, item in enumerate(conf_rows, start=2):
+        d_obj = dt.date.fromisoformat(item["date"])
+        c_d = ws_conf.cell(row=idx, column=1, value=d_obj)
+        c_d.number_format = "dd/mm/yyyy"
+        c_d.alignment = Alignment(horizontal="center")
+
+        c_ext = ws_conf.cell(row=idx, column=2, value=float(item["valor_extrato"]))
+        c_ext.number_format = "#,##0.00"
+        c_ext.alignment = Alignment(horizontal="right")
+
+        c_rel = ws_conf.cell(row=idx, column=3, value=float(item["valor_relatorio"]))
+        c_rel.number_format = "#,##0.00"
+        c_rel.alignment = Alignment(horizontal="right")
+
+        c_dif = ws_conf.cell(row=idx, column=4, value=f"=ROUND(B{idx}-C{idx},2)")
+        c_dif.number_format = "#,##0.00"
+        c_dif.alignment = Alignment(horizontal="right")
+
+        is_diff = abs(float(item["diferenca"])) >= 0.005
+        for col_i in range(1, 5):
+            cell = ws_conf.cell(row=idx, column=col_i)
+            cell.border = border_thin
+            cell.font = font_err if (col_i == 4 and is_diff) else (font_ok if (col_i == 4 and not is_diff) else font_regular)
+            if is_diff and col_i == 4:
+                cell.fill = fill_err
+            elif not is_diff and col_i == 4:
+                cell.fill = fill_ok
+
+    if conf_rows:
+        last_conf = len(conf_rows) + 1
+        tot_r = last_conf + 1
+        ws_conf.cell(row=tot_r, column=1, value="TOTAL").font = font_bold
+        ws_conf.cell(row=tot_r, column=1).alignment = Alignment(horizontal="center")
+        ws_conf.cell(row=tot_r, column=2, value=f"=SUM(B2:B{last_conf})").number_format = "#,##0.00"
+        ws_conf.cell(row=tot_r, column=3, value=f"=SUM(C2:C{last_conf})").number_format = "#,##0.00"
+        ws_conf.cell(row=tot_r, column=4, value=f"=ROUND(B{tot_r}-C{tot_r},2)").number_format = "#,##0.00"
+        for col_i in range(1, 5):
+            c = ws_conf.cell(row=tot_r, column=col_i)
+            c.font = font_bold
+            c.fill = fill_total
+            c.border = border_thin
+            if col_i > 1:
+                c.alignment = Alignment(horizontal="right")
+
+        ws_conf.conditional_formatting.add(
+            f"D2:D{last_conf}",
+            CellIsRule(operator="notEqual", formula=["0"], fill=fill_err, font=font_err),
+        )
+        ws_conf.conditional_formatting.add(
+            f"D2:D{last_conf}",
+            CellIsRule(operator="equal", formula=["0"], fill=fill_ok, font=font_ok),
+        )
+
+    ws_conf.freeze_panes = "A2"
+    ws_conf.column_dimensions["A"].width = 14
+    ws_conf.column_dimensions["B"].width = 20
+    ws_conf.column_dimensions["C"].width = 20
+    ws_conf.column_dimensions["D"].width = 20
+
+    # 2. ABA RELATÓRIO (exact columns A1:C1 = Data, Título, Valor)
+    ws_rel = wb.create_sheet(title="Relatório")
+    rel_headers = ["Data", "Título", "Valor"]
+    for col_i, h in enumerate(rel_headers, start=1):
+        c = ws_rel.cell(row=1, column=col_i, value=h)
+        c.font = font_header
+        c.fill = fill_navy
+        c.border = border_thin
+        c.alignment = Alignment(horizontal="center" if col_i == 1 else ("right" if col_i == 3 else "left"), vertical="center")
+    ws_rel.row_dimensions[1].height = 24
+
+    rel_rows = result.get("relatorio", [])
+    for idx, item in enumerate(rel_rows, start=2):
+        d_obj = dt.date.fromisoformat(item["date"])
+        c_d = ws_rel.cell(row=idx, column=1, value=d_obj)
+        c_d.number_format = "dd/mm/yyyy"
+        c_d.alignment = Alignment(horizontal="center")
+        c_d.font = font_regular
+        c_d.border = border_thin
+
+        c_t = ws_rel.cell(row=idx, column=2, value=item["history"])
+        c_t.font = font_regular
+        c_t.border = border_thin
+
+        c_v = ws_rel.cell(row=idx, column=3, value=float(item["amount"]))
+        c_v.number_format = "#,##0.00"
+        c_v.alignment = Alignment(horizontal="right")
+        c_v.font = font_err if float(item["amount"]) < 0 else font_ok
+        c_v.border = border_thin
+
+    ws_rel.freeze_panes = "A2"
+    ws_rel.column_dimensions["A"].width = 14
+    ws_rel.column_dimensions["B"].width = 78
+    ws_rel.column_dimensions["C"].width = 18
+
+    wb.save(out_path)
+    return out_path
