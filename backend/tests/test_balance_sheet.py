@@ -532,6 +532,134 @@ class TestBalanceSheetEngine(unittest.TestCase):
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
+    def test_saved_maps_3day_retention_extend_and_auto_purge(self):
+        """Tests saving maps with 3-day TTL, updating, extending deadline (+3d), user isolation, auto-purge, and delete."""
+        from fastapi.testclient import TestClient
+        from app.main import app
+        from app.auth import create_access_token
+        from app.database import get_connection
+
+        client = TestClient(app)
+        conn_seed = get_connection()
+        try:
+            with conn_seed:
+                conn_seed.execute(
+                    "INSERT OR REPLACE INTO users (id, name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+                    ("user_map_test_a", "Analista A", "map_a@test.com", "hash", "ANALYST", "2026-01-01 00:00:00"),
+                )
+                conn_seed.execute(
+                    "INSERT OR REPLACE INTO users (id, name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+                    ("user_map_test_b", "Analista B", "map_b@test.com", "hash", "ANALYST", "2026-01-01 00:00:00"),
+                )
+        finally:
+            conn_seed.close()
+
+        user_a_token = create_access_token({"id": "user_map_test_a", "name": "Analista A", "email": "map_a@test.com", "role": "ANALYST"})
+        user_b_token = create_access_token({"id": "user_map_test_b", "name": "Analista B", "email": "map_b@test.com", "role": "ANALYST"})
+        headers_a = {"Authorization": f"Bearer {user_a_token}"}
+        headers_b = {"Authorization": f"Bearer {user_b_token}"}
+
+        sample_payload = {
+            "filename": "COMPLETO_DYWIDAG.xml + ANALITICO_DYWIDAG.xml",
+            "metadata": {"company_name": "DYWIDAG TESTE", "cnpj": "", "period": "01/10/2026 - 31/10/2026", "source_mode": "DYWIDAG"},
+            "accounts": [
+                {"code": "1.1.01.01.002", "classification": "1.1.01.01.002", "description": "CAIXA", "final_balance": 200.0, "indicator": "D", "is_analytical": True, "group": 1}
+            ],
+            "fichas": {
+                "1.1.01.01.002": {
+                    "code": "1.1.01.01.002", "classification": "1.1.01.01.002", "description": "CAIXA",
+                    "balance_sheet_balance": 200.0, "indicator": "D",
+                    "items": [{"id": "fixed_1", "date": "31/10/2026", "description": "SALDO", "debit": 0, "credit": 0}],
+                    "documents": [], "observations": "",
+                }
+            },
+            "selectedAccountCode": "1.1.01.01.002",
+        }
+
+        created_id = ""
+        expired_id = ""
+        try:
+            # 1. Create saved map (default 3-day TTL ~ 72 hours)
+            r_create = client.post("/api/balance-sheet/maps", json=sample_payload, headers=headers_a)
+            self.assertEqual(r_create.status_code, 200, r_create.text)
+            created = r_create.json()
+            created_id = created["id"]
+            self.assertEqual(created["company_name"], "DYWIDAG TESTE")
+            self.assertEqual(created["fichas_count"], 1)
+            self.assertEqual(created["reconciled_count"], 0)
+            self.assertEqual(created["extensions_count"], 0)
+            self.assertGreater(created["hours_remaining"], 70.0)
+            self.assertLessEqual(created["hours_remaining"], 72.1)
+            orig_expires = created["expires_at"]
+
+            # 2. User B must NOT see or access User A's map
+            r_list_b = client.get("/api/balance-sheet/maps", headers=headers_b)
+            self.assertEqual(r_list_b.status_code, 200)
+            self.assertFalse(any(m["id"] == created_id for m in r_list_b.json()))
+            r_get_b = client.get(f"/api/balance-sheet/maps/{created_id}", headers=headers_b)
+            self.assertEqual(r_get_b.status_code, 403)
+
+            # 3. Update map (reconcile the ficha) -> expires_at MUST stay preserved
+            updated_payload = dict(sample_payload)
+            updated_payload["id"] = created_id
+            updated_payload["fichas"] = {
+                "1.1.01.01.002": {
+                    "code": "1.1.01.01.002", "classification": "1.1.01.01.002", "description": "CAIXA",
+                    "balance_sheet_balance": 200.0, "indicator": "D",
+                    "items": [{"id": "fixed_1", "date": "31/10/2026", "description": "CONFERIDO", "debit": 200.0, "credit": 0.0}],
+                    "documents": [], "observations": "Conferido com extrato",
+                }
+            }
+            r_upd = client.post("/api/balance-sheet/maps", json=updated_payload, headers=headers_a)
+            self.assertEqual(r_upd.status_code, 200)
+            upd = r_upd.json()
+            self.assertEqual(upd["reconciled_count"], 1)
+            self.assertEqual(upd["expires_at"], orig_expires)
+
+            # 4. Extend deadline by +3 days -> hours_remaining jumps to ~144h and extensions_count == 1
+            r_ext = client.post(f"/api/balance-sheet/maps/{created_id}/extend", json={"days": 3}, headers=headers_a)
+            self.assertEqual(r_ext.status_code, 200, r_ext.text)
+            ext = r_ext.json()
+            self.assertEqual(ext["extensions_count"], 1)
+            self.assertEqual(ext["extended_days"], 3)
+            self.assertGreater(ext["hours_remaining"], 142.0)
+
+            # 5. Create another map and backdate its expires_at to the past -> listing auto-purges it
+            r_create2 = client.post("/api/balance-sheet/maps", json=sample_payload, headers=headers_a)
+            self.assertEqual(r_create2.status_code, 200)
+            expired_id = r_create2.json()["id"]
+            conn = get_connection()
+            try:
+                with conn:
+                    conn.execute(
+                        "UPDATE balance_sheet_maps SET expires_at = ? WHERE id = ?",
+                        ("2020-01-01T00:00:00Z", expired_id),
+                    )
+            finally:
+                conn.close()
+
+            r_list_a = client.get("/api/balance-sheet/maps", headers=headers_a)
+            self.assertEqual(r_list_a.status_code, 200)
+            ids_a = [m["id"] for m in r_list_a.json()]
+            self.assertIn(created_id, ids_a)
+            self.assertNotIn(expired_id, ids_a)
+
+            # 6. Delete active map cleanly
+            r_del = client.delete(f"/api/balance-sheet/maps/{created_id}", headers=headers_a)
+            self.assertEqual(r_del.status_code, 200)
+            self.assertTrue(r_del.json()["success"])
+            created_id = ""
+        finally:
+            conn = get_connection()
+            try:
+                with conn:
+                    for mid in (created_id, expired_id):
+                        if mid:
+                            conn.execute("DELETE FROM balance_sheet_maps WHERE id = ?", (mid,))
+                    conn.execute("DELETE FROM users WHERE id IN ('user_map_test_a', 'user_map_test_b')")
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

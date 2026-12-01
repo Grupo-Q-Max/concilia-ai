@@ -1239,6 +1239,120 @@ export async function exportBalanceSheetZip(projectData: any): Promise<Blob> {
   return res.blob();
 }
 
+export interface SavedBalanceSheetMapSummary {
+  id: string;
+  company_name: string;
+  cnpj: string;
+  period: string;
+  filename: string;
+  source_mode: "STANDARD" | "DYWIDAG" | string;
+  accounts_count: number;
+  fichas_count: number;
+  reconciled_count: number;
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
+  extensions_count: number;
+  hours_remaining: number;
+  days_remaining: number;
+}
+
+export interface SavedBalanceSheetMapDetail extends SavedBalanceSheetMapSummary {
+  payload: {
+    metadata: BalanceSheetMetadata;
+    accounts: BalanceSheetAccount[];
+    fichas: Record<string, BalanceSheetFicha>;
+    selectedAccountCode?: string;
+    uploadedFilename?: string;
+  };
+}
+
+export async function listSavedBalanceSheetMaps(): Promise<SavedBalanceSheetMapSummary[]> {
+  const res = await authFetch(`${API_BASE}/balance-sheet/maps`, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(`Erro ao listar mapas salvos (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function getSavedBalanceSheetMap(mapId: string): Promise<SavedBalanceSheetMapDetail> {
+  const res = await authFetch(`${API_BASE}/balance-sheet/maps/${encodeURIComponent(mapId)}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao carregar mapa salvo (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function saveBalanceSheetMap(payload: {
+  id?: string;
+  metadata: BalanceSheetMetadata;
+  accounts: BalanceSheetAccount[];
+  fichas: Record<string, BalanceSheetFicha>;
+  selectedAccountCode?: string;
+  filename?: string;
+}): Promise<SavedBalanceSheetMapSummary> {
+  const res = await authFetch(`${API_BASE}/balance-sheet/maps`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao salvar mapa (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function extendBalanceSheetMap(
+  mapId: string,
+  days: number = 3
+): Promise<SavedBalanceSheetMapSummary & { extended_days: number }> {
+  const res = await authFetch(`${API_BASE}/balance-sheet/maps/${encodeURIComponent(mapId)}/extend`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ days }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao prorrogar prazo do mapa (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function deleteBalanceSheetMap(mapId: string): Promise<{ success: boolean; deleted_id: string }> {
+  const res = await authFetch(`${API_BASE}/balance-sheet/maps/${encodeURIComponent(mapId)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao excluir mapa (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
 // ==============================================================================
 // AUTENTICAÇÃO E GESTÃO DE USUÁRIOS (MULTI-USUÁRIO)
 // ==============================================================================

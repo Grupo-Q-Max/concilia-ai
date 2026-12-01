@@ -11,7 +11,7 @@ import shutil
 from pathlib import Path
 from datetime import datetime
 from decimal import Decimal
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, BackgroundTasks, Query, Header
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -4031,6 +4031,333 @@ async def balance_sheet_export_zip_endpoint(
                 os.remove(str(xlsx_path))
         except OSError:
             pass
+
+
+# ==============================================================================
+# PERSISTÊNCIA DE MAPAS DE CONCILIAÇÃO (RETENÇÃO DE 3 DIAS + PRORROGAÇÃO)
+# ==============================================================================
+
+DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS = 3
+
+
+def _utc_now() -> datetime:
+    from datetime import timezone
+    return datetime.now(timezone.utc)
+
+
+def _fmt_utc_iso(dt: datetime) -> str:
+    from datetime import timezone
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_utc_iso(ts: str) -> datetime:
+    from datetime import timezone
+    raw = str(ts or "").strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(raw, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return _utc_now()
+
+
+def _purge_expired_bs_maps(conn, now_iso: str) -> None:
+    try:
+        with conn:
+            conn.execute("DELETE FROM balance_sheet_maps WHERE expires_at <= ?", (now_iso,))
+    except Exception:
+        pass
+
+
+def _serialize_bs_map_summary(row: Any, now_dt: datetime) -> Dict[str, Any]:
+    r = dict(row)
+    exp_dt = _parse_utc_iso(r.get("expires_at", ""))
+    rem_sec = max(0.0, (exp_dt - now_dt).total_seconds())
+    return {
+        "id": r["id"],
+        "company_name": r.get("company_name") or "",
+        "cnpj": r.get("cnpj") or "",
+        "period": r.get("period") or "",
+        "filename": r.get("filename") or "",
+        "source_mode": r.get("source_mode") or "STANDARD",
+        "accounts_count": int(r.get("accounts_count") or 0),
+        "fichas_count": int(r.get("fichas_count") or 0),
+        "reconciled_count": int(r.get("reconciled_count") or 0),
+        "created_at": r.get("created_at") or "",
+        "updated_at": r.get("updated_at") or "",
+        "expires_at": r.get("expires_at") or "",
+        "extensions_count": int(r.get("extensions_count") or 0),
+        "hours_remaining": round(rem_sec / 3600.0, 1),
+        "days_remaining": int(rem_sec // 86400),
+    }
+
+
+def _compute_bs_map_stats(accounts: List[Dict[str, Any]], fichas: Dict[str, Any]) -> Tuple[int, int, int]:
+    ana_accounts = [
+        a for a in accounts
+        if a.get("is_analytical")
+        and int(a.get("group") or 0) in (1, 2)
+        and round(float(a.get("final_balance") or 0.0), 2) != 0
+    ]
+    reconciled = 0
+    for acc in ana_accounts:
+        code = str(acc.get("code") or "")
+        f = fichas.get(code) if isinstance(fichas, dict) else None
+        if not f:
+            continue
+        items = f.get("items") or []
+        sum_d = sum(float(it.get("debit") or 0.0) for it in items)
+        sum_c = sum(float(it.get("credit") or 0.0) for it in items)
+        ficha_bal = sum_d - sum_c
+        bs_bal = float(acc.get("final_balance") or 0.0)
+        is_bal = abs(ficha_bal - bs_bal) < 0.01
+        has_support = bool(f.get("documents")) or bool(str(f.get("support_doc_note") or "").strip()) or bool(str(f.get("observations") or "").strip())
+        if is_bal and has_support:
+            reconciled += 1
+    return len(accounts), len(ana_accounts), reconciled
+
+
+@router.get("/balance-sheet/maps")
+def list_balance_sheet_maps_endpoint(authorization: Optional[str] = Header(None)):
+    """Lista os Mapas de Conciliação salvos do usuário (retidos por 3 dias, prorrogáveis)."""
+    from app.auth import get_current_user
+    auth_u = get_current_user(authorization)
+    now_dt = _utc_now()
+    now_iso = _fmt_utc_iso(now_dt)
+
+    conn = get_connection()
+    try:
+        _purge_expired_bs_maps(conn, now_iso)
+        rows = conn.execute(
+            """
+            SELECT id, user_id, company_name, cnpj, period, filename, source_mode,
+                   accounts_count, fichas_count, reconciled_count,
+                   created_at, updated_at, expires_at, extensions_count
+            FROM balance_sheet_maps
+            WHERE user_id = ? AND expires_at > ?
+            ORDER BY updated_at DESC
+            LIMIT 50
+            """,
+            (auth_u["id"], now_iso),
+        ).fetchall()
+        return [_serialize_bs_map_summary(r, now_dt) for r in rows]
+    finally:
+        conn.close()
+
+
+@router.get("/balance-sheet/maps/{map_id}")
+def get_balance_sheet_map_endpoint(map_id: str, authorization: Optional[str] = Header(None)):
+    """Carrega um Mapa de Conciliação salvo completo pelo ID."""
+    from app.auth import get_current_user
+    auth_u = get_current_user(authorization)
+    now_dt = _utc_now()
+    now_iso = _fmt_utc_iso(now_dt)
+
+    conn = get_connection()
+    try:
+        _purge_expired_bs_maps(conn, now_iso)
+        row = conn.execute(
+            "SELECT * FROM balance_sheet_maps WHERE id = ?",
+            (map_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Mapa de conciliação não encontrado ou já expirado.")
+        if row["user_id"] != auth_u["id"]:
+            raise HTTPException(403, "Acesso negado: este mapa pertence a outro usuário.")
+        summary = _serialize_bs_map_summary(row, now_dt)
+        try:
+            payload = json.loads(row["payload_json"])
+        except Exception:
+            payload = {}
+        return {**summary, "payload": payload}
+    finally:
+        conn.close()
+
+
+@router.post("/balance-sheet/maps")
+def save_balance_sheet_map_endpoint(
+    body: Dict[str, Any],
+    authorization: Optional[str] = Header(None),
+):
+    """
+    Salva (cria ou atualiza) um Mapa de Conciliação do usuário.
+    Novos mapas ficam salvos por 3 dias; atualizações preservam o prazo vigente.
+    """
+    from app.auth import get_current_user
+    from datetime import timedelta
+    auth_u = get_current_user(authorization)
+    now_dt = _utc_now()
+    now_iso = _fmt_utc_iso(now_dt)
+
+    map_id = str(body.get("id") or "").strip()
+    metadata = body.get("metadata") or {}
+    accounts = body.get("accounts") or []
+    fichas = body.get("fichas") or {}
+    filename = str(body.get("filename") or body.get("uploadedFilename") or "").strip()
+    selected_code = str(body.get("selectedAccountCode") or "").strip()
+
+    company_name = str(metadata.get("company_name") or "").strip() or "EMPRESA CONTÁBIL"
+    cnpj = str(metadata.get("cnpj") or "").strip()
+    period = str(metadata.get("period") or "").strip()
+    source_mode = str(metadata.get("source_mode") or "STANDARD").strip().upper()
+    if source_mode not in ("STANDARD", "DYWIDAG"):
+        source_mode = "STANDARD"
+
+    accounts_count, fichas_count, reconciled_count = _compute_bs_map_stats(accounts, fichas)
+    payload_obj = {
+        "metadata": metadata,
+        "accounts": accounts,
+        "fichas": fichas,
+        "selectedAccountCode": selected_code,
+        "uploadedFilename": filename,
+    }
+    payload_json = json.dumps(payload_obj, ensure_ascii=False)
+
+    conn = get_connection()
+    try:
+        _purge_expired_bs_maps(conn, now_iso)
+        existing = None
+        if map_id:
+            existing = conn.execute(
+                "SELECT * FROM balance_sheet_maps WHERE id = ?",
+                (map_id,),
+            ).fetchone()
+            if existing and existing["user_id"] != auth_u["id"]:
+                raise HTTPException(403, "Acesso negado: este mapa pertence a outro usuário.")
+
+        if existing:
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE balance_sheet_maps
+                    SET company_name = ?, cnpj = ?, period = ?, filename = ?, source_mode = ?,
+                        accounts_count = ?, fichas_count = ?, reconciled_count = ?,
+                        payload_json = ?, updated_at = ?
+                    WHERE id = ? AND user_id = ?
+                    """,
+                    (
+                        company_name,
+                        cnpj,
+                        period,
+                        filename,
+                        source_mode,
+                        accounts_count,
+                        fichas_count,
+                        reconciled_count,
+                        payload_json,
+                        now_iso,
+                        map_id,
+                        auth_u["id"],
+                    ),
+                )
+            row = conn.execute("SELECT * FROM balance_sheet_maps WHERE id = ?", (map_id,)).fetchone()
+            return _serialize_bs_map_summary(row, now_dt)
+        else:
+            new_id = f"bsmap_{uuid.uuid4().hex[:12]}"
+            expires_iso = _fmt_utc_iso(now_dt + timedelta(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS))
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO balance_sheet_maps (
+                        id, user_id, company_name, cnpj, period, filename, source_mode,
+                        accounts_count, fichas_count, reconciled_count, payload_json,
+                        created_at, updated_at, expires_at, extensions_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (
+                        new_id,
+                        auth_u["id"],
+                        company_name,
+                        cnpj,
+                        period,
+                        filename,
+                        source_mode,
+                        accounts_count,
+                        fichas_count,
+                        reconciled_count,
+                        payload_json,
+                        now_iso,
+                        now_iso,
+                        expires_iso,
+                    ),
+                )
+            row = conn.execute("SELECT * FROM balance_sheet_maps WHERE id = ?", (new_id,)).fetchone()
+            return _serialize_bs_map_summary(row, now_dt)
+    finally:
+        conn.close()
+
+
+@router.post("/balance-sheet/maps/{map_id}/extend")
+def extend_balance_sheet_map_endpoint(
+    map_id: str,
+    body: Optional[Dict[str, Any]] = None,
+    authorization: Optional[str] = Header(None),
+):
+    """Prorroga o prazo de retenção de um Mapa de Conciliação salvo (padrão +3 dias)."""
+    from app.auth import get_current_user
+    from datetime import timedelta
+    auth_u = get_current_user(authorization)
+    now_dt = _utc_now()
+    now_iso = _fmt_utc_iso(now_dt)
+
+    req_days = DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS
+    if body and body.get("days") is not None:
+        try:
+            req_days = max(1, min(30, int(body.get("days"))))
+        except (ValueError, TypeError):
+            req_days = DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS
+
+    conn = get_connection()
+    try:
+        _purge_expired_bs_maps(conn, now_iso)
+        row = conn.execute("SELECT * FROM balance_sheet_maps WHERE id = ?", (map_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Mapa de conciliação não encontrado ou já expirado.")
+        if row["user_id"] != auth_u["id"]:
+            raise HTTPException(403, "Acesso negado: este mapa pertence a outro usuário.")
+
+        cur_exp = _parse_utc_iso(row["expires_at"])
+        base_dt = cur_exp if cur_exp > now_dt else now_dt
+        new_exp_dt = base_dt + timedelta(days=req_days)
+        new_exp_iso = _fmt_utc_iso(new_exp_dt)
+        new_ext_count = int(row["extensions_count"] or 0) + 1
+
+        with conn:
+            conn.execute(
+                """
+                UPDATE balance_sheet_maps
+                SET expires_at = ?, extensions_count = ?, updated_at = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (new_exp_iso, new_ext_count, now_iso, map_id, auth_u["id"]),
+            )
+        updated = conn.execute("SELECT * FROM balance_sheet_maps WHERE id = ?", (map_id,)).fetchone()
+        return {
+            **_serialize_bs_map_summary(updated, now_dt),
+            "extended_days": req_days,
+        }
+    finally:
+        conn.close()
+
+
+@router.delete("/balance-sheet/maps/{map_id}")
+def delete_balance_sheet_map_endpoint(map_id: str, authorization: Optional[str] = Header(None)):
+    """Remove um Mapa de Conciliação salvo do usuário."""
+    from app.auth import get_current_user
+    auth_u = get_current_user(authorization)
+
+    conn = get_connection()
+    try:
+        row = conn.execute("SELECT id, user_id FROM balance_sheet_maps WHERE id = ?", (map_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Mapa de conciliação não encontrado.")
+        if row["user_id"] != auth_u["id"]:
+            raise HTTPException(403, "Acesso negado: este mapa pertence a outro usuário.")
+        with conn:
+            conn.execute("DELETE FROM balance_sheet_maps WHERE id = ? AND user_id = ?", (map_id, auth_u["id"]))
+        return {"success": True, "deleted_id": map_id}
+    finally:
+        conn.close()
 
 
 # ==============================================================================

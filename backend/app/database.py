@@ -155,7 +155,28 @@ def ensure_schema(conn, force: bool = False):
         )
     """)
 
-    # 8. Opening matches v5
+    # 8. Balance sheet reconciliation maps (3-day retention + extendable deadline)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS balance_sheet_maps (
+            id VARCHAR(255) PRIMARY KEY,
+            user_id VARCHAR(255),
+            company_name VARCHAR(255),
+            cnpj VARCHAR(50),
+            period VARCHAR(100),
+            filename VARCHAR(255),
+            source_mode VARCHAR(50) NOT NULL DEFAULT 'STANDARD',
+            accounts_count INT NOT NULL DEFAULT 0,
+            fichas_count INT NOT NULL DEFAULT 0,
+            reconciled_count INT NOT NULL DEFAULT 0,
+            payload_json TEXT NOT NULL,
+            created_at VARCHAR(100) NOT NULL,
+            updated_at VARCHAR(100) NOT NULL,
+            expires_at VARCHAR(100) NOT NULL,
+            extensions_count INT NOT NULL DEFAULT 0
+        )
+    """)
+
+    # 9. Opening matches v5
     try:
         from app.engine.opening_storage_v5 import ensure_opening_storage
         ensure_opening_storage(conn)
@@ -178,7 +199,8 @@ def ensure_schema(conn, force: bool = False):
         for alter_sql in [
             "ALTER TABLE jobs MODIFY COLUMN metadata_json LONGTEXT",
             "ALTER TABLE opening_compositions MODIFY COLUMN payload LONGTEXT NOT NULL",
-            "ALTER TABLE bank_reconciliations MODIFY COLUMN result_json LONGTEXT NOT NULL"
+            "ALTER TABLE bank_reconciliations MODIFY COLUMN result_json LONGTEXT NOT NULL",
+            "ALTER TABLE balance_sheet_maps MODIFY COLUMN payload_json LONGTEXT NOT NULL"
         ]:
             try:
                 conn.execute(alter_sql)
@@ -189,6 +211,7 @@ def ensure_schema(conn, force: bool = False):
     for idx_sql in [
         "CREATE INDEX idx_jobs_user_created ON jobs(user_id, created_at)",
         "CREATE INDEX idx_bank_rec_user ON bank_reconciliations(user_id, created_at)",
+        "CREATE INDEX idx_bs_maps_user_expires ON balance_sheet_maps(user_id, expires_at)",
         "CREATE INDEX idx_trans_job_status ON transactions(job_id, status)",
         "CREATE INDEX idx_trans_job_date ON transactions(job_id, trans_date)",
         "CREATE INDEX idx_rec_job_status ON reconciliations(job_id, status)"

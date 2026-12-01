@@ -23,25 +23,32 @@ import {
   Paperclip,
   Eye,
   FolderArchive,
-  X
+  X,
+  Clock,
+  CalendarPlus
 } from "lucide-react";
 import {
   uploadBalanceSheet,
   uploadDywidagBalanceSheets,
   exportBalanceSheetExcel,
   exportBalanceSheetZip,
+  listSavedBalanceSheetMaps,
+  getSavedBalanceSheetMap,
+  saveBalanceSheetMap,
+  extendBalanceSheetMap,
+  deleteBalanceSheetMap,
   getStoredAuthUser,
   BalanceSheetAccount,
   BalanceSheetMetadata,
   BalanceSheetFicha,
   FichaDocument,
-  FichaItem
+  FichaItem,
+  SavedBalanceSheetMapSummary
 } from "@/lib/api";
 import {
   saveFichaDocData,
   getFichaDocData,
   deleteFichaDocData,
-  clearFichaDocsByPrefix,
   readFileAsBase64DataUrl,
   formatFileSize,
 } from "@/lib/fichaDocStore";
@@ -120,6 +127,41 @@ function formatBrDate(isoOrBr: string | undefined): string {
   return isoOrBr;
 }
 
+function formatExpiryFull(isoStr: string | undefined): string {
+  if (!isoStr) return "";
+  try {
+    return new Date(isoStr).toLocaleString("pt-BR", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return isoStr;
+  }
+}
+
+function formatRemainingShort(m: SavedBalanceSheetMapSummary): string {
+  const days = Math.max(0, Number(m.days_remaining) || 0);
+  const hours = Math.max(0, Number(m.hours_remaining) || 0);
+  if (days >= 1) {
+    const extraH = Math.max(0, Math.floor(hours - days * 24));
+    return extraH > 0 ? `Restam ${days}d ${extraH}h` : `Restam ${days}d`;
+  }
+  const h = Math.max(1, Math.ceil(hours));
+  return `Expira em ${h}h`;
+}
+
+function formatMapOptionLabel(m: SavedBalanceSheetMapSummary): string {
+  const title = m.filename || m.company_name || "Mapa";
+  const compPart = m.company_name && m.company_name !== title ? ` — ${m.company_name}` : "";
+  const periodPart = m.period ? ` — ${m.period}` : "";
+  const modePart = m.source_mode === "DYWIDAG" ? " [DYWIDAG]" : "";
+  const remPart = ` — ${formatRemainingShort(m)}`;
+  return `${title}${compPart}${periodPart}${modePart}${remPart}`;
+}
+
 export default function BalanceSheetReconciliationView() {
   const [subTab, setSubTab] = useState<SubTab>("painel");
   const [loading, setLoading] = useState(false);
@@ -176,42 +218,152 @@ export default function BalanceSheetReconciliationView() {
   const [dragOverCompleto, setDragOverCompleto] = useState(false);
   const [dragOverAnalitico, setDragOverAnalitico] = useState(false);
 
+  // Saved maps list (3-day retention + extendable deadline)
+  const [savedMaps, setSavedMaps] = useState<SavedBalanceSheetMapSummary[]>([]);
+  const [activeMapId, setActiveMapId] = useState<string>("");
+  const [loadingMapList, setLoadingMapList] = useState(false);
+  const [savingMap, setSavingMap] = useState(false);
+  const [extendingMap, setExtendingMap] = useState(false);
+  const [deletingMap, setDeletingMap] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const quickAttachInputRef = useRef<HTMLInputElement>(null);
   const dywidagCompletoInputRef = useRef<HTMLInputElement>(null);
   const dywidagAnaliticoInputRef = useRef<HTMLInputElement>(null);
+  const skipAutoSaveRef = useRef<boolean>(true);
+  const hydratedRef = useRef<boolean>(false);
+
+  const activeSavedMap = useMemo(
+    () => savedMaps.find((m) => m.id === activeMapId) || null,
+    [savedMaps, activeMapId]
+  );
 
   // Auto-clear success messages
   useEffect(() => {
     if (!successMsg) return;
-    const t = setTimeout(() => setSuccessMsg(null), 6000);
+    const t = setTimeout(() => {
+      setSuccessMsg(null);
+      setLastRemovedAccount(null);
+    }, 8000);
     return () => clearTimeout(t);
   }, [successMsg]);
 
-  // Restore saved state for current user
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem(storageKey);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed.metadata) setMetadata(parsed.metadata);
-        if (Array.isArray(parsed.accounts)) setAccounts(parsed.accounts);
-        if (parsed.fichas) setFichas(parsed.fichas);
-        if (parsed.selectedAccountCode) setSelectedAccountCode(parsed.selectedAccountCode);
-        if (parsed.uploadedFilename) setUploadedFilename(parsed.uploadedFilename);
+  // Helper to hydrate editor state from a loaded saved map detail
+  const hydrateFromSavedDetail = (detail: {
+    id: string;
+    filename?: string;
+    payload?: {
+      metadata?: BalanceSheetMetadata;
+      accounts?: BalanceSheetAccount[];
+      fichas?: Record<string, BalanceSheetFicha>;
+      selectedAccountCode?: string;
+      uploadedFilename?: string;
+    };
+  }) => {
+    skipAutoSaveRef.current = true;
+    const p = detail.payload || {};
+    setActiveMapId(detail.id);
+    setMetadata(
+      p.metadata || {
+        company_name: "",
+        cnpj: "",
+        period: "",
+        reconciliation_date: getTodayIso(),
+        preparer: getStoredAuthUser()?.name || "",
+        reviewer: "",
+        review_date: "",
       }
-    } catch {
-      // ignore corrupted storage
-    }
+    );
+    setAccounts(Array.isArray(p.accounts) ? p.accounts : []);
+    setFichas(p.fichas || {});
+    setSelectedAccountCode(p.selectedAccountCode || "");
+    setUploadedFilename(p.uploadedFilename || detail.filename || "");
+    setLastRemovedAccount(null);
+  };
+
+  // Load saved maps from backend on mount (purging expired > 3 days automatically); migrate legacy local draft if none exist
+  useEffect(() => {
+    let cancelled = false;
+    const initSavedMaps = async () => {
+      setLoadingMapList(true);
+      try {
+        const list = await listSavedBalanceSheetMaps();
+        if (cancelled) return;
+        setSavedMaps(list);
+        if (list.length > 0) {
+          const latest = await getSavedBalanceSheetMap(list[0].id);
+          if (cancelled) return;
+          hydrateFromSavedDetail(latest);
+        } else {
+          // Fallback: restore legacy localStorage draft and migrate it to backend (3-day retention)
+          try {
+            const saved = localStorage.getItem(storageKey);
+            if (saved) {
+              const parsed = JSON.parse(saved);
+              if (Array.isArray(parsed.accounts) && parsed.accounts.length > 0) {
+                skipAutoSaveRef.current = true;
+                if (parsed.metadata) setMetadata(parsed.metadata);
+                setAccounts(parsed.accounts);
+                if (parsed.fichas) setFichas(parsed.fichas);
+                if (parsed.selectedAccountCode) setSelectedAccountCode(parsed.selectedAccountCode);
+                if (parsed.uploadedFilename) setUploadedFilename(parsed.uploadedFilename);
+                try {
+                  const created = await saveBalanceSheetMap({
+                    metadata: parsed.metadata || {},
+                    accounts: parsed.accounts,
+                    fichas: parsed.fichas || {},
+                    selectedAccountCode: parsed.selectedAccountCode || "",
+                    filename: parsed.uploadedFilename || "",
+                  });
+                  if (!cancelled) {
+                    setActiveMapId(created.id);
+                    setSavedMaps([created]);
+                  }
+                } catch {
+                  // keep local draft even if offline
+                }
+              }
+            }
+          } catch {
+            // ignore corrupted storage
+          }
+        }
+      } catch {
+        // Fallback offline: restore localStorage draft
+        try {
+          const saved = localStorage.getItem(storageKey);
+          if (saved && !cancelled) {
+            const parsed = JSON.parse(saved);
+            skipAutoSaveRef.current = true;
+            if (parsed.metadata) setMetadata(parsed.metadata);
+            if (Array.isArray(parsed.accounts)) setAccounts(parsed.accounts);
+            if (parsed.fichas) setFichas(parsed.fichas);
+            if (parsed.selectedAccountCode) setSelectedAccountCode(parsed.selectedAccountCode);
+            if (parsed.uploadedFilename) setUploadedFilename(parsed.uploadedFilename);
+          }
+        } catch {}
+      } finally {
+        if (!cancelled) {
+          hydratedRef.current = true;
+          setLoadingMapList(false);
+        }
+      }
+    };
+    void initSavedMaps();
+    return () => {
+      cancelled = true;
+    };
   }, [storageKey]);
 
-  // Persist current user's draft locally
+  // Persist active map to localStorage cache + debounced auto-save to backend DB
   useEffect(() => {
-    if (accounts.length === 0) return;
+    if (!hydratedRef.current || accounts.length === 0) return;
+
     try {
       localStorage.setItem(
         storageKey,
         JSON.stringify({
+          id: activeMapId,
           metadata,
           accounts,
           fichas,
@@ -223,7 +375,139 @@ export default function BalanceSheetReconciliationView() {
     } catch {
       // ignore storage quota
     }
-  }, [storageKey, metadata, accounts, fichas, selectedAccountCode, uploadedFilename]);
+
+    if (skipAutoSaveRef.current) {
+      skipAutoSaveRef.current = false;
+      return;
+    }
+
+    if (!activeMapId) return;
+
+    const timer = setTimeout(async () => {
+      setSavingMap(true);
+      try {
+        const updated = await saveBalanceSheetMap({
+          id: activeMapId,
+          metadata,
+          accounts,
+          fichas,
+          selectedAccountCode,
+          filename: uploadedFilename,
+        });
+        setSavedMaps((prev) => {
+          const others = prev.filter((m) => m.id !== updated.id);
+          return [updated, ...others];
+        });
+      } catch {
+        // silent fallback (localStorage already preserved draft)
+      } finally {
+        setSavingMap(false);
+      }
+    }, 800);
+
+    return () => clearTimeout(timer);
+  }, [storageKey, activeMapId, metadata, accounts, fichas, selectedAccountCode, uploadedFilename]);
+
+  // Select a saved map from the dropdown
+  const handleSelectSavedMap = async (mapId: string) => {
+    if (!mapId || mapId === activeMapId) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const detail = await getSavedBalanceSheetMap(mapId);
+      hydrateFromSavedDetail(detail);
+      setSubTab("painel");
+    } catch (err: any) {
+      setError(err.message || "Erro ao carregar o mapa selecionado.");
+      // Refresh list in case it expired
+      listSavedBalanceSheetMaps().then(setSavedMaps).catch(() => {});
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Extend the active saved map's deadline by +3 days
+  const handleExtendSelectedMap = async (days: number = 3) => {
+    if (!activeMapId) return;
+    setExtendingMap(true);
+    setError(null);
+    setLastRemovedAccount(null);
+    try {
+      const updated = await extendBalanceSheetMap(activeMapId, days);
+      setSavedMaps((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      setSuccessMsg(
+        `Prazo prorrogado em +${updated.extended_days || days} dias! Este mapa ficará salvo até ${formatExpiryFull(updated.expires_at)}.`
+      );
+    } catch (err: any) {
+      setError(err.message || "Erro ao prorrogar o prazo do mapa.");
+    } finally {
+      setExtendingMap(false);
+    }
+  };
+
+  // Delete the currently selected saved map
+  const handleDeleteSelectedMap = async () => {
+    if (!activeMapId) return;
+    setDeletingMap(true);
+    setError(null);
+    setLastRemovedAccount(null);
+    const deletingId = activeMapId;
+    const docsToDelete: string[] = [];
+    Object.values(fichas).forEach((f) => {
+      (f.documents || []).forEach((d) => docsToDelete.push(d.id));
+    });
+
+    try {
+      await deleteBalanceSheetMap(deletingId);
+      // Clean up binary docs from IndexedDB for the deleted map only
+      await Promise.all(
+        docsToDelete.map((docId) => deleteFichaDocData(`${storageKey}::${docId}`).catch(() => {}))
+      );
+
+      const remaining = savedMaps.filter((m) => m.id !== deletingId);
+      setSavedMaps(remaining);
+      if (remaining.length > 0) {
+        const nextDetail = await getSavedBalanceSheetMap(remaining[0].id);
+        hydrateFromSavedDetail(nextDetail);
+        setSubTab("painel");
+      } else {
+        handleStartNewMap();
+      }
+      setSuccessMsg("Mapa excluído com sucesso.");
+    } catch (err: any) {
+      setError(err.message || "Erro ao excluir o mapa selecionado.");
+    } finally {
+      setDeletingMap(false);
+    }
+  };
+
+  // Reset editor workspace to upload a brand-new map (without deleting existing saved maps)
+  const handleStartNewMap = () => {
+    skipAutoSaveRef.current = true;
+    setActiveMapId("");
+    setAccounts([]);
+    setFichas({});
+    setSelectedAccountCode("");
+    setUploadedFilename("");
+    setDywidagCompletoFile(null);
+    setDywidagAnaliticoFile(null);
+    setShowDywidagPanel(false);
+    setLastRemovedAccount(null);
+    setMetadata({
+      company_name: "",
+      cnpj: "",
+      period: "",
+      reconciliation_date: getTodayIso(),
+      preparer: getStoredAuthUser()?.name || "",
+      reviewer: "",
+      review_date: "",
+      source_mode: undefined,
+    });
+    try {
+      localStorage.removeItem(storageKey);
+    } catch {}
+    setSubTab("painel");
+  };
 
   // Analytical accounts from Groups 1 (Ativo) and 2 (Passivo / PL)
   const analyticalAccounts = useMemo(() => {
@@ -383,18 +667,16 @@ export default function BalanceSheetReconciliationView() {
       ? parsedMeta.period.split("-").pop()?.trim() || formatBrDate(todayIso)
       : formatBrDate(todayIso);
 
-    setMetadata((prev) => ({
-      ...prev,
-      company_name: parsedMeta.company_name || (mode === "DYWIDAG" ? "DYWIDAG" : prev.company_name),
-      cnpj: parsedMeta.cnpj || (mode === "DYWIDAG" ? "" : prev.cnpj),
-      period: parsedMeta.period || prev.period,
+    const nextMeta: BalanceSheetMetadata = {
+      company_name: parsedMeta.company_name || (mode === "DYWIDAG" ? "DYWIDAG" : metadata.company_name),
+      cnpj: parsedMeta.cnpj || (mode === "DYWIDAG" ? "" : metadata.cnpj),
+      period: parsedMeta.period || "",
       reconciliation_date: todayIso,
-      preparer: prev.preparer || getStoredAuthUser()?.name || "",
+      preparer: metadata.preparer || getStoredAuthUser()?.name || "",
+      reviewer: metadata.reviewer || "",
+      review_date: metadata.review_date || "",
       source_mode: mode,
-    }));
-
-    setAccounts(rawAccounts);
-    setUploadedFilename(displayFilename);
+    };
 
     // Initialize clean fichas (ready for Excel export without forcing manual filling on the site)
     const newFichas: Record<string, BalanceSheetFicha> = {};
@@ -420,16 +702,37 @@ export default function BalanceSheetReconciliationView() {
       };
     });
 
-    // Clear any previous binary documents when loading a brand-new balancete
-    await clearFichaDocsByPrefix(`${storageKey}::`);
+    skipAutoSaveRef.current = true;
+    setMetadata(nextMeta);
+    setAccounts(rawAccounts);
+    setUploadedFilename(displayFilename);
     setFichas(newFichas);
     setSelectedAccountCode(anaList[0].code);
     setSubTab("painel");
     setShowDywidagPanel(false);
+    setLastRemovedAccount(null);
+
+    // Save brand-new map to backend with 3-day retention (keeps other saved maps intact!)
+    let savedMsgSuffix = "";
+    try {
+      const created = await saveBalanceSheetMap({
+        metadata: nextMeta,
+        accounts: rawAccounts,
+        fichas: newFichas,
+        selectedAccountCode: anaList[0].code,
+        filename: displayFilename,
+      });
+      setActiveMapId(created.id);
+      setSavedMaps((prev) => [created, ...prev.filter((m) => m.id !== created.id)]);
+      savedMsgSuffix = ` Salvo automaticamente por 3 dias (até ${formatExpiryFull(created.expires_at)}).`;
+    } catch {
+      setActiveMapId("");
+    }
+
     setSuccessMsg(
       mode === "DYWIDAG"
-        ? `Mapa DYWIDAG carregado! ${rawAccounts.length} contas no Balancete Completo e ${anaList.length} fichas de conciliação criadas a partir do Analítico (Saldo Atual/Base).`
-        : `Balancete carregado! ${anaList.length} fichas de conciliação criadas (Ativo e Passivo). Você já pode conferir ou clicar em "Exportar Mapa Excel".`
+        ? `Mapa DYWIDAG carregado! ${rawAccounts.length} contas no Balancete Completo e ${anaList.length} fichas de conciliação criadas a partir do Analítico.${savedMsgSuffix}`
+        : `Balancete carregado! ${anaList.length} fichas de conciliação criadas (Ativo e Passivo).${savedMsgSuffix}`
     );
   };
 
@@ -485,30 +788,9 @@ export default function BalanceSheetReconciliationView() {
     await processBalanceteFile(file);
   };
 
-  // Clear current balancete
+  // Start a new blank map workspace without deleting saved maps from the list
   const handleClearMap = () => {
-    setAccounts([]);
-    setFichas({});
-    setSelectedAccountCode("");
-    setUploadedFilename("");
-    setDywidagCompletoFile(null);
-    setDywidagAnaliticoFile(null);
-    setShowDywidagPanel(false);
-    setMetadata({
-      company_name: "",
-      cnpj: "",
-      period: "",
-      reconciliation_date: getTodayIso(),
-      preparer: getStoredAuthUser()?.name || "",
-      reviewer: "",
-      review_date: "",
-      source_mode: undefined,
-    });
-    try {
-      localStorage.removeItem(storageKey);
-    } catch {}
-    clearFichaDocsByPrefix(`${storageKey}::`).catch(() => {});
-    setSubTab("painel");
+    handleStartNewMap();
   };
 
   // Hydrate binary payloads from IndexedDB into projectData before Excel/ZIP export
@@ -1226,6 +1508,105 @@ export default function BalanceSheetReconciliationView() {
         className="hidden"
       />
 
+      {/* BARRA DE MAPAS SALVOS (RETENÇÃO DE 3 DIAS + PRORROGAÇÃO) */}
+      <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 shadow-sm flex flex-wrap items-center gap-2.5">
+        <label
+          htmlFor="mapa-selector"
+          className="text-xs font-bold text-slate-700 whitespace-nowrap flex items-center space-x-1.5"
+        >
+          <Clock className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+          <span>Mapa selecionado</span>
+        </label>
+
+        <select
+          id="mapa-selector"
+          value={activeMapId || ""}
+          disabled={loading || loadingMapList || deletingMap}
+          onChange={(e) => {
+            const val = e.target.value;
+            if (!val) {
+              handleStartNewMap();
+            } else {
+              void handleSelectSavedMap(val);
+            }
+          }}
+          className="flex-1 min-w-[220px] max-w-2xl border border-slate-300 rounded-lg px-3 py-1.5 text-xs sm:text-sm bg-slate-50 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+        >
+          <option value="">
+            {loadingMapList
+              ? "Carregando mapas salvos..."
+              : savedMaps.length === 0
+              ? "Nenhum mapa salvo (salvos automaticamente por 3 dias)"
+              : "+ Novo mapa (anexar outro balancete)"}
+          </option>
+          {savedMaps.map((m) => (
+            <option key={m.id} value={m.id}>
+              {formatMapOptionLabel(m)}
+            </option>
+          ))}
+        </select>
+
+        <span className="text-xs text-slate-500 whitespace-nowrap">
+          {savedMaps.length} mapa(s)
+        </span>
+
+        {activeSavedMap && (
+          <span
+            title={`Salvo até ${formatExpiryFull(activeSavedMap.expires_at)}${
+              activeSavedMap.extensions_count > 0
+                ? ` • Prorrogado ${activeSavedMap.extensions_count}x`
+                : ""
+            }`}
+            className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-bold whitespace-nowrap ${
+              activeSavedMap.hours_remaining <= 24
+                ? "bg-amber-100 text-amber-800 border border-amber-300"
+                : "bg-blue-50 text-blue-700 border border-blue-200"
+            }`}
+          >
+            <Clock className="w-3 h-3 shrink-0" />
+            <span>{formatRemainingShort(activeSavedMap)}</span>
+          </span>
+        )}
+
+        {savingMap && (
+          <span className="inline-flex items-center space-x-1 text-[11px] text-slate-400 whitespace-nowrap">
+            <Loader2 className="w-3 h-3 animate-spin" />
+            <span>Salvando...</span>
+          </span>
+        )}
+
+        {/* AÇÕES À DIREITA: PRORROGAR PRAZO + EXCLUIR SELECIONADO */}
+        <div className="flex items-center gap-2 ml-auto">
+          <button
+            type="button"
+            disabled={!activeMapId || extendingMap || loading || deletingMap}
+            onClick={() => void handleExtendSelectedMap(3)}
+            title={
+              activeSavedMap
+                ? `Expira em ${formatExpiryFull(activeSavedMap.expires_at)}. Clique para prorrogar +3 dias.`
+                : "Selecione um mapa salvo para prorrogar o prazo"
+            }
+            className="inline-flex items-center space-x-1.5 border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg px-3 py-1.5 text-xs font-bold disabled:opacity-40 whitespace-nowrap transition"
+          >
+            {extendingMap ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : (
+              <CalendarPlus className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>Prorrogar prazo (+3 dias)</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!activeMapId || deletingMap || loading}
+            onClick={() => void handleDeleteSelectedMap()}
+            className="border border-red-200 text-red-700 hover:bg-red-50 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40 whitespace-nowrap transition"
+          >
+            {deletingMap ? "Excluindo..." : "Excluir selecionado"}
+          </button>
+        </div>
+      </div>
+
       {/* TOP HEADER & 4 CLEAN TABS */}
       <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -1315,11 +1696,11 @@ export default function BalanceSheetReconciliationView() {
                 <button
                   onClick={handleClearMap}
                   disabled={loading || exporting || exportingZip}
-                  title="Limpar balancete atual"
+                  title="Abrir tela limpa para anexar um novo mapa (mantém os mapas salvos na lista)"
                   className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-100 text-slate-600 hover:bg-slate-200 transition whitespace-nowrap"
                 >
-                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                  <span>Limpar</span>
+                  <Plus className="w-3.5 h-3.5 shrink-0" />
+                  <span>Novo Mapa</span>
                 </button>
               </>
             )}
