@@ -1140,7 +1140,7 @@ export async function uploadBalanceSheet(file: File): Promise<{
   const form = new FormData();
   form.append("file", file);
 
-  const res = await fetch(`${API_BASE}/balance-sheet/upload`, {
+  const res = await authFetch(`${API_BASE}/balance-sheet/upload`, {
     method: "POST",
     body: form,
   });
@@ -1158,7 +1158,7 @@ export async function uploadBalanceSheet(file: File): Promise<{
 }
 
 export async function exportBalanceSheetExcel(projectData: any): Promise<Blob> {
-  const res = await fetch(`${API_BASE}/balance-sheet/export-excel`, {
+  const res = await authFetch(`${API_BASE}/balance-sheet/export-excel`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(projectData),
@@ -1177,7 +1177,7 @@ export async function exportBalanceSheetExcel(projectData: any): Promise<Blob> {
 }
 
 export async function exportBalanceSheetZip(projectData: any): Promise<Blob> {
-  const res = await fetch(`${API_BASE}/balance-sheet/export-zip`, {
+  const res = await authFetch(`${API_BASE}/balance-sheet/export-zip`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(projectData),

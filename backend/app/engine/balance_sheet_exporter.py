@@ -1,331 +1,564 @@
 """
 CONCILIA AI - Balance Sheet Reconciliation Excel Exporter
-Generates professional multi-sheet Excel workbooks with live Excel formulas
-for the complete "Mapa de Conciliação Contábil por Balancete".
+Generates clean, macro-faithful multi-sheet Excel workbooks with clickable internal
+hyperlinks and live Excel formulas for the "Mapa de Conciliação Contábil":
+1. Capa
+2. Fichas de Conciliação (Índice com % de conclusão vivo e hiperlinks por conta)
+3. Balancete (balancete completo com hiperlinks diretos para cada ficha criada)
+4. Uma aba individual por conta analítica de Ativo (1) e Passivo/PL (2)
 """
 import os
 import re
+from datetime import datetime
+from typing import Dict, Any, List, Optional
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from openpyxl.utils import get_column_letter
-from decimal import Decimal
-from typing import Dict, Any, List
+from openpyxl.formatting.rule import CellIsRule, FormulaRule
+
 
 def sanitize_sheet_name(raw_name: str, used_names: set) -> str:
     """Sanitizes sheet name to comply with Excel limits (<= 31 chars, no invalid chars, unique)."""
-    clean = re.sub(r'[:\\/?*\[\]]', '_', str(raw_name)).strip()
+    clean = re.sub(r'[:\\/?*\[\]\']', '_', str(raw_name or "")).strip()
     if not clean:
         clean = "Ficha"
     base = clean[:28]
     candidate = base
     counter = 1
     while candidate.upper() in used_names:
-        candidate = f"{base[:25]}_{counter}"
+        suffix = f"_{counter}"
+        candidate = f"{base[:31 - len(suffix)]}{suffix}"
         counter += 1
     used_names.add(candidate.upper())
     return candidate
+
+
+def _quote_sheet(sheet_name: str) -> str:
+    """Safely quotes a sheet name for Excel formulas and internal hyperlinks."""
+    escaped = sheet_name.replace("'", "''")
+    return f"'{escaped}'"
+
+
+def _format_br_date(val: Any) -> str:
+    """Converts YYYY-MM-DD to dd/mm/yyyy; preserves dd/mm/yyyy; defaults to today."""
+    s = str(val or "").strip()
+    if not s:
+        return datetime.now().strftime("%d/%m/%Y")
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", s)
+    if m:
+        return f"{m.group(3)}/{m.group(2)}/{m.group(1)}"
+    return s
+
+
+def _get_float(obj: Dict[str, Any], *keys: str, default: float = 0.0) -> float:
+    for k in keys:
+        if k in obj and obj[k] is not None and obj[k] != "":
+            try:
+                return float(obj[k])
+            except (ValueError, TypeError):
+                continue
+    return default
+
 
 def export_balance_sheet_map_to_excel(
     project_data: Dict[str, Any],
     output_path: str
 ) -> str:
     """
-    Builds a complete, professional Excel workbook with:
-    1. Capa & Informações Gerais
-    2. Índice / Painel de Fechamento
-    3. Balancete Completo com colunas VERIFICAR e DOCS
-    4. Uma aba para cada Ficha de Conciliação com fórmulas vivas
-    5. Ocorrências de Fechamento
+    Builds a complete Excel workbook mirroring the Q-MAX reconciliation macro:
+    - Capa (Razão Social, CNPJ, Período, Data, Responsável, Revisor)
+    - Fichas de Conciliação (Índice com links clicáveis, % de conclusão e saldos)
+    - Balancete (tabela completa com links clicáveis para cada conta/ficha criada)
+    - Abas individuais por conta analítica (Ativo 1 e Passivo 2) com fórmulas vivas
     """
     wb = openpyxl.Workbook()
-    # Remove default sheet
     wb.remove(wb.active)
 
-    # Styles
+    # Color palette (clean executive + Q-MAX inspired olive/navy accents)
     navy = "1B365D"
-    sky = "0284C7"
-    emerald = "059669"
-    rose = "E11D48"
-    amber = "D97706"
-    slate_header = "F1F5F9"
+    olive_bar = "C4D79B"
+    olive_header = "D8E4BC"
+    slate_light = "F8FAFC"
+    slate_sub = "F1F5F9"
+    link_blue = "0563C1"
 
-    font_title = Font(name="Calibri", size=14, bold=True, color="1B365D")
-    font_bold = Font(name="Calibri", size=11, bold=True)
-    font_header = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    font_regular = Font(name="Calibri", size=10)
+    font_banner = Font(name="Calibri", size=14, bold=True, color="1E293B")
+    font_title = Font(name="Calibri", size=13, bold=True, color=navy)
+    font_bold = Font(name="Calibri", size=10, bold=True, color="1E293B")
+    font_header_white = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    font_header_dark = Font(name="Calibri", size=10, bold=True, color="1E293B")
+    font_regular = Font(name="Calibri", size=10, color="1E293B")
     font_small = Font(name="Calibri", size=9, color="64748B")
-    font_status_ok = Font(name="Calibri", size=11, bold=True, color="059669")
-    font_status_warn = Font(name="Calibri", size=11, bold=True, color="D97706")
-    font_status_err = Font(name="Calibri", size=11, bold=True, color="E11D48")
+    font_link = Font(name="Calibri", size=10, bold=True, color=link_blue, underline="single")
+    font_ok = Font(name="Calibri", size=10, bold=True, color="065F46")
+    font_err = Font(name="Calibri", size=10, bold=True, color="991B1B")
 
     fill_navy = PatternFill(start_color=navy, end_color=navy, fill_type="solid")
-    fill_sub = PatternFill(start_color="334155", end_color="334155", fill_type="solid")
+    fill_olive_bar = PatternFill(start_color=olive_bar, end_color=olive_bar, fill_type="solid")
+    fill_olive_hdr = PatternFill(start_color=olive_header, end_color=olive_header, fill_type="solid")
+    fill_slate = PatternFill(start_color=slate_sub, end_color=slate_sub, fill_type="solid")
+    fill_light = PatternFill(start_color=slate_light, end_color=slate_light, fill_type="solid")
     fill_ok = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
-    fill_err = PatternFill(start_color="FFE4E6", end_color="FFE4E6", fill_type="solid")
-    fill_warn = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
-    fill_slate = PatternFill(start_color=slate_header, end_color=slate_header, fill_type="solid")
+    fill_err = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
 
-    thin_border = Border(
-        left=Side(style='thin', color='CBD5E1'),
-        right=Side(style='thin', color='CBD5E1'),
-        top=Side(style='thin', color='CBD5E1'),
-        bottom=Side(style='thin', color='CBD5E1')
-    )
-    double_bottom_border = Border(
-        left=Side(style='thin', color='CBD5E1'),
-        right=Side(style='thin', color='CBD5E1'),
-        top=Side(style='thin', color='CBD5E1'),
-        bottom=Side(style='double', color='1B365D')
+    thin_side = Side(style="thin", color="CBD5E1")
+    double_bottom = Side(style="double", color=navy)
+    thin_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    total_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=double_bottom)
+
+    meta = project_data.get("metadata", {}) or {}
+    company = str(meta.get("company_name") or project_data.get("company_name") or "EMPRESA").strip()
+    cnpj = str(meta.get("cnpj") or project_data.get("cnpj") or "").strip()
+    period = str(meta.get("period") or project_data.get("period") or "").strip()
+    elab_date = _format_br_date(meta.get("reconciliation_date") or meta.get("preparer_date") or meta.get("date"))
+    preparer = str(meta.get("preparer") or meta.get("preparer_name") or "").strip()
+    reviewer = str(meta.get("reviewer") or meta.get("reviewer_name") or "").strip()
+
+    # Accept both `accounts` (frontend) and `balancete_rows` / `all_rows` (legacy)
+    balancete_rows: List[Dict[str, Any]] = (
+        project_data.get("accounts")
+        or project_data.get("balancete_rows")
+        or project_data.get("all_rows")
+        or []
     )
 
-    meta = project_data.get("metadata", {})
-    company = meta.get("company_name", "EMPRESA")
-    cnpj = meta.get("cnpj", "")
-    period = meta.get("period", "")
-    fichas = project_data.get("fichas", [])
-    balancete_rows = project_data.get("balancete_rows", [])
+    raw_fichas = project_data.get("fichas")
+    if isinstance(raw_fichas, dict):
+        fichas_list: List[Dict[str, Any]] = list(raw_fichas.values())
+    elif isinstance(raw_fichas, list):
+        fichas_list = list(raw_fichas)
+    else:
+        fichas_list = []
+
+    # If fichas not explicitly passed, generate automatically from analytical Group 1 & 2 accounts
+    if not fichas_list and balancete_rows:
+        for acc in balancete_rows:
+            cls = str(acc.get("classification", "")).strip()
+            if acc.get("is_analytical") and (cls.startswith("1") or cls.startswith("2")):
+                fichas_list.append({
+                    "code": acc.get("code", ""),
+                    "classification": cls,
+                    "description": acc.get("description", ""),
+                    "balance_sheet_balance": _get_float(acc, "final_balance", "current_balance"),
+                    "items": [],
+                    "documents": [],
+                })
+
+    # If balancete_rows not provided, reconstruct minimal rows from fichas
+    if not balancete_rows and fichas_list:
+        for f in fichas_list:
+            bal_v = _get_float(f, "balance_sheet_balance", "final_balance", "current_balance")
+            balancete_rows.append({
+                "code": f.get("code", ""),
+                "classification": f.get("classification", ""),
+                "description": f.get("description", ""),
+                "initial_balance": 0.0,
+                "debit": 0.0,
+                "credit": 0.0,
+                "final_balance": bal_v,
+                "indicator": "D" if bal_v >= 0 else "C",
+                "is_analytical": True,
+            })
+
     used_sheet_names = set()
+    CAPA_SHEET = sanitize_sheet_name("Capa", used_sheet_names)
+    FICHAS_SHEET = sanitize_sheet_name("Fichas de Conciliação", used_sheet_names)
+    BALANCETE_SHEET = sanitize_sheet_name("Balancete", used_sheet_names)
+
+    # Pre-assign clean, unique sheet names for every analytical account (prefer reduced code, e.g. '5', '536', '10001')
+    ficha_sheet_map: Dict[str, str] = {}
+    for idx_f, f in enumerate(fichas_list):
+        c_code = str(f.get("code") or "").strip()
+        c_class = str(f.get("classification") or "").strip()
+        key = c_code or f"{c_class}_{idx_f}"
+        sh_name = sanitize_sheet_name(c_code if c_code else c_class, used_sheet_names)
+        ficha_sheet_map[key] = sh_name
+        f["_sheet_name"] = sh_name
+        f["_key"] = key
+
+    # Pre-map row numbers in Balancete sheet (data starts at row 6)
+    bal_row_by_key: Dict[str, int] = {}
+    bal_row_by_class: Dict[str, int] = {}
+    for idx_b, b in enumerate(balancete_rows):
+        row_num = 6 + idx_b
+        code_b = str(b.get("code") or "").strip()
+        class_b = str(b.get("classification") or "").strip()
+        if code_b and code_b not in bal_row_by_key:
+            bal_row_by_key[code_b] = row_num
+        if class_b and class_b not in bal_row_by_class:
+            bal_row_by_class[class_b] = row_num
 
     # =========================================================================
-    # 1. ABA CAPA & INFORMAÇÕES GERAIS
+    # 1. ABA CAPA
     # =========================================================================
-    ws_capa = wb.create_sheet(title=sanitize_sheet_name("Capa", used_sheet_names))
+    ws_capa = wb.create_sheet(title=CAPA_SHEET)
     ws_capa.views.sheetView[0].showGridLines = True
 
+    ws_capa.merge_cells("B2:E2")
     ws_capa["B2"] = "MAPA DE CONCILIAÇÃO CONTÁBIL"
-    ws_capa["B2"].font = font_title
-    ws_capa["B3"] = f"{company} • Período: {period}"
+    ws_capa["B2"].font = font_banner
+    ws_capa["B2"].fill = fill_olive_bar
+    ws_capa["B2"].alignment = Alignment(horizontal="center", vertical="center")
+    ws_capa.row_dimensions[2].height = 28
+
+    ws_capa["B3"] = "Informações Gerais Extraídas do Balancete"
     ws_capa["B3"].font = font_small
 
-    info_fields = [
-        ("Empresa / Razão Social:", company),
+    capa_fields = [
+        ("Razão Social:", company),
         ("CNPJ:", cnpj),
-        ("Período de Referência:", period),
-        ("Responsável pela Conciliação:", meta.get("preparer_name", "")),
-        ("Data da Conciliação:", meta.get("preparer_date", "")),
-        ("Revisor Contábil:", meta.get("reviewer_name", "")),
-        ("Data da Revisão:", meta.get("reviewer_date", "")),
-        ("Sistema Contábil:", meta.get("accounting_software", "Q-MAX")),
-        ("Status Geral do Fechamento:", meta.get("closing_status", "EM ANDAMENTO"))
+        ("Período:", period),
+        ("Data de Elaboração:", elab_date),
+        ("Responsável pela Conciliação:", preparer),
+        ("Revisor:", reviewer),
+        ("Total de Fichas Criadas (Ativo e Passivo):", len(fichas_list)),
     ]
 
-    r_curr = 5
-    for label, val in info_fields:
-        ws_capa[f"B{r_curr}"] = label
-        ws_capa[f"B{r_curr}"].font = font_bold
-        ws_capa[f"D{r_curr}"] = val
-        ws_capa[f"D{r_curr}"].font = font_regular
-        r_curr += 1
+    r_capa = 5
+    for label, val in capa_fields:
+        ws_capa[f"B{r_capa}"] = label
+        ws_capa[f"B{r_capa}"].font = font_bold
+        ws_capa[f"B{r_capa}"].fill = fill_slate
+        ws_capa[f"B{r_capa}"].border = thin_border
+        ws_capa.merge_cells(start_row=r_capa, start_column=2, end_row=r_capa, end_column=3)
 
-    ws_capa.column_dimensions["B"].width = 30
-    ws_capa.column_dimensions["C"].width = 5
-    ws_capa.column_dimensions["D"].width = 45
+        ws_capa[f"D{r_capa}"] = val
+        ws_capa[f"D{r_capa}"].font = font_regular
+        ws_capa[f"D{r_capa}"].border = thin_border
+        ws_capa.merge_cells(start_row=r_capa, start_column=4, end_row=r_capa, end_column=5)
+        ws_capa[f"E{r_capa}"].border = thin_border
+        ws_capa[f"C{r_capa}"].border = thin_border
+        ws_capa.row_dimensions[r_capa].height = 22
+        r_capa += 1
+
+    # Quick navigation links on Capa
+    r_nav = r_capa + 1
+    ws_capa[f"B{r_nav}"] = "Acesso Rápido:"
+    ws_capa[f"B{r_nav}"].font = font_bold
+
+    link_fichas = ws_capa[f"D{r_nav}"]
+    link_fichas.value = "→ Abrir Fichas de Conciliação (Índice)"
+    link_fichas.hyperlink = f"#{_quote_sheet(FICHAS_SHEET)}!A1"
+    link_fichas.font = font_link
+
+    link_bal = ws_capa[f"D{r_nav + 1}"]
+    link_bal.value = "→ Abrir Aba Balancete"
+    link_bal.hyperlink = f"#{_quote_sheet(BALANCETE_SHEET)}!A1"
+    link_bal.font = font_link
+
+    ws_capa.column_dimensions["A"].width = 4
+    ws_capa.column_dimensions["B"].width = 24
+    ws_capa.column_dimensions["C"].width = 16
+    ws_capa.column_dimensions["D"].width = 34
+    ws_capa.column_dimensions["E"].width = 24
 
     # =========================================================================
-    # 2. ABA ÍNDICE / PAINEL GERAL
+    # 2. ABA FICHAS DE CONCILIAÇÃO (ÍNDICE COM LINKS E % DE CONCLUSÃO)
     # =========================================================================
-    ws_index = wb.create_sheet(title=sanitize_sheet_name("Índice de Fichas", used_sheet_names))
-    ws_index.views.sheetView[0].showGridLines = True
+    ws_idx = wb.create_sheet(title=FICHAS_SHEET)
+    ws_idx.views.sheetView[0].showGridLines = True
 
-    ws_index["B2"] = "PAINEL DE FICHAS DE CONCILIAÇÃO"
-    ws_index["B2"].font = font_title
-    ws_index["B3"] = f"{company} • Total de Fichas Analíticas: {len(fichas)}"
-    ws_index["B3"].font = font_small
+    ws_idx.merge_cells("B1:G1")
+    ws_idx["B1"] = "Fichas de Conciliação"
+    ws_idx["B1"].font = font_banner
+    ws_idx["B1"].fill = fill_olive_bar
+    ws_idx["B1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws_idx.row_dimensions[1].height = 28
 
-    headers_index = ["Código", "Classificação", "Descrição da Conta", "Saldo Balancete (R$)", "D/C", "Diferença Conciliação", "Documento Suporte", "Status"]
-    for col_i, h in enumerate(headers_index, start=2):
-        cell = ws_index.cell(row=5, column=col_i, value=h)
-        cell.font = font_header
-        cell.fill = fill_navy
-        cell.alignment = Alignment(horizontal="center" if col_i in (2, 6, 8, 9) else "left", vertical="center")
+    # Navigation links back to Capa and Balancete
+    lnk_capa = ws_idx["B2"]
+    lnk_capa.value = "← Voltar para Capa"
+    lnk_capa.hyperlink = f"#{_quote_sheet(CAPA_SHEET)}!A1"
+    lnk_capa.font = font_link
 
-    ficha_sheet_map = {}
+    lnk_bal2 = ws_idx["D2"]
+    lnk_bal2.value = "→ Ir para Balancete"
+    lnk_bal2.hyperlink = f"#{_quote_sheet(BALANCETE_SHEET)}!A1"
+    lnk_bal2.font = font_link
+
+    # % DE CONCLUSÃO box (top-right, matching screenshot!)
+    ws_idx["G2"] = "% DE CONCLUSÃO"
+    ws_idx["G2"].font = font_bold
+    ws_idx["G2"].fill = fill_olive_bar
+    ws_idx["G2"].alignment = Alignment(horizontal="center", vertical="center")
+    ws_idx["G2"].border = thin_border
+
+    last_idx_row = 5 + len(fichas_list)
+    if fichas_list:
+        ws_idx["G3"] = f'=IFERROR(COUNTIF(F6:F{last_idx_row},"CONCILIADA")/COUNTA(B6:B{last_idx_row}),0)'
+    else:
+        ws_idx["G3"] = 0
+    ws_idx["G3"].font = Font(name="Calibri", size=12, bold=True, color=navy)
+    ws_idx["G3"].fill = fill_olive_hdr
+    ws_idx["G3"].number_format = "0%"
+    ws_idx["G3"].alignment = Alignment(horizontal="center", vertical="center")
+    ws_idx["G3"].border = thin_border
+    ws_idx.row_dimensions[3].height = 22
+
+    # Table Headers (Row 5)
+    idx_headers = ["CONTA", "CÓDIGO", "DESCRIÇÃO DA CONTA", "D/C", "CONCILIADA?", "SALDO"]
+    for col_i, h in enumerate(idx_headers, start=2):
+        cell = ws_idx.cell(row=5, column=col_i, value=h)
+        cell.font = font_header_dark
+        cell.fill = fill_olive_bar
+        cell.border = thin_border
+        cell.alignment = Alignment(
+            horizontal="center" if col_i in (3, 5, 6) else ("right" if col_i == 7 else "left"),
+            vertical="center"
+        )
+    ws_idx.row_dimensions[5].height = 22
+
     r_idx = 6
-    for f in fichas:
-        c_code = f.get("code", "")
-        c_class = f.get("classification", "")
-        c_desc = f.get("description", "")
-        bal_num = float(f.get("current_balance", 0))
-        status_f = f.get("status", "PENDÊNCIA DE CONCILIAÇÃO")
-        doc_status = f.get("document_status", "SEM DOCUMENTO")
-        diff_f = float(f.get("difference", 0))
+    for f in fichas_list:
+        c_code = str(f.get("code") or "").strip()
+        c_class = str(f.get("classification") or "").strip()
+        c_desc = str(f.get("description") or "").strip()
+        bal_num = _get_float(f, "balance_sheet_balance", "final_balance", "current_balance")
+        sh_name = f["_sheet_name"]
+        q_sh = _quote_sheet(sh_name)
+        bal_row = bal_row_by_key.get(c_code) or bal_row_by_class.get(c_class)
 
-        sh_name = sanitize_sheet_name(f"{c_code}_{c_class}", used_sheet_names)
-        ficha_sheet_map[c_code] = sh_name
+        c_conta = ws_idx.cell(row=r_idx, column=2, value=c_class)
+        c_conta.font = font_regular
 
-        ws_index.cell(row=r_idx, column=2, value=c_code).alignment = Alignment(horizontal="center")
-        ws_index.cell(row=r_idx, column=3, value=c_class)
-        ws_index.cell(row=r_idx, column=4, value=c_desc)
+        # Blue clickable hyperlink on CÓDIGO (just like the screenshot!)
+        c_cod = ws_idx.cell(row=r_idx, column=3, value=c_code or sh_name)
+        c_cod.hyperlink = f"#{q_sh}!A1"
+        c_cod.font = font_link
+        c_cod.alignment = Alignment(horizontal="center")
 
-        c_bal = ws_index.cell(row=r_idx, column=5, value=abs(bal_num))
-        c_bal.number_format = '#,##0.00'
-        c_bal.alignment = Alignment(horizontal="right")
+        c_dsc = ws_idx.cell(row=r_idx, column=4, value=c_desc)
+        c_dsc.font = font_regular
 
-        ws_index.cell(row=r_idx, column=6, value="D" if bal_num >= 0 else "C").alignment = Alignment(horizontal="center")
+        c_dc = ws_idx.cell(row=r_idx, column=5, value="D" if bal_num >= 0 else "C")
+        c_dc.font = font_bold
+        c_dc.alignment = Alignment(horizontal="center")
 
-        c_dif = ws_index.cell(row=r_idx, column=7, value=diff_f)
-        c_dif.number_format = '#,##0.00'
-        c_dif.alignment = Alignment(horizontal="right")
+        # Live formula referencing the account sheet's status cell (C9)
+        c_conc = ws_idx.cell(
+            row=r_idx,
+            column=6,
+            value=f'=IF({q_sh}!C9="CONTA CONCILIADA","CONCILIADA","PENDENTE")'
+        )
+        c_conc.font = font_bold
+        c_conc.alignment = Alignment(horizontal="center")
 
-        ws_index.cell(row=r_idx, column=8, value=doc_status).alignment = Alignment(horizontal="center")
-        st_cell = ws_index.cell(row=r_idx, column=9, value=status_f)
-        st_cell.alignment = Alignment(horizontal="center")
+        # Live formula referencing Balancete sheet's Saldo Atual (column H)
+        c_sal = ws_idx.cell(
+            row=r_idx,
+            column=7,
+            value=f"={_quote_sheet(BALANCETE_SHEET)}!H{bal_row}" if bal_row else bal_num
+        )
+        c_sal.font = font_regular
+        c_sal.number_format = "#,##0.00"
+        c_sal.alignment = Alignment(horizontal="right")
 
-        if "CONCILIADA" in status_f and "SEM" not in status_f:
-            st_cell.fill = fill_ok
-            st_cell.font = font_status_ok
-        elif "SEM DOCUMENTO" in status_f:
-            st_cell.fill = fill_warn
-            st_cell.font = font_status_warn
-        else:
-            st_cell.fill = fill_err
-            st_cell.font = font_status_err
-
-        for col_i in range(2, 10):
-            ws_index.cell(row=r_idx, column=col_i).border = thin_border
-            if col_i != 9:
-                ws_index.cell(row=r_idx, column=col_i).font = font_regular
+        for col_i in range(2, 8):
+            ws_idx.cell(row=r_idx, column=col_i).border = thin_border
 
         r_idx += 1
 
-    ws_index.column_dimensions["B"].width = 12
-    ws_index.column_dimensions["C"].width = 20
-    ws_index.column_dimensions["D"].width = 40
-    ws_index.column_dimensions["E"].width = 22
-    ws_index.column_dimensions["F"].width = 8
-    ws_index.column_dimensions["G"].width = 22
-    ws_index.column_dimensions["H"].width = 22
-    ws_index.column_dimensions["I"].width = 30
+    # Conditional formatting on CONCILIADA? column
+    if fichas_list:
+        status_range = f"F6:F{last_idx_row}"
+        ws_idx.conditional_formatting.add(
+            status_range,
+            CellIsRule(operator="equal", formula=['"CONCILIADA"'], fill=fill_ok, font=font_ok)
+        )
+        ws_idx.conditional_formatting.add(
+            status_range,
+            CellIsRule(operator="equal", formula=['"PENDENTE"'], fill=fill_err, font=font_err)
+        )
+
+    ws_idx.freeze_panes = "B6"
+    ws_idx.column_dimensions["A"].width = 4
+    ws_idx.column_dimensions["B"].width = 22
+    ws_idx.column_dimensions["C"].width = 14
+    ws_idx.column_dimensions["D"].width = 44
+    ws_idx.column_dimensions["E"].width = 8
+    ws_idx.column_dimensions["F"].width = 18
+    ws_idx.column_dimensions["G"].width = 20
 
     # =========================================================================
-    # 3. ABA BALANCETE COMPLETO (COM COLUNAS 'VERIFICAR' E 'DOCS')
+    # 3. ABA BALANCETE (BALANCETE ANEXADO + LINKS CLICÁVEIS PARA AS FICHAS)
     # =========================================================================
-    ws_bal = wb.create_sheet(title=sanitize_sheet_name("Balancete", used_sheet_names))
+    ws_bal = wb.create_sheet(title=BALANCETE_SHEET)
     ws_bal.views.sheetView[0].showGridLines = True
 
-    ws_bal["B2"] = "BALANCETE DE VERIFICAÇÃO CONTÁBIL"
-    ws_bal["B2"].font = font_title
-    ws_bal["B3"] = f"{company} • CNPJ: {cnpj} • Período: {period}"
-    ws_bal["B3"].font = font_small
+    ws_bal.merge_cells("B1:K1")
+    ws_bal["B1"] = "BALANCETE DE VERIFICAÇÃO"
+    ws_bal["B1"].font = font_banner
+    ws_bal["B1"].fill = fill_olive_bar
+    ws_bal["B1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws_bal.row_dimensions[1].height = 28
 
-    headers_bal = ["Código", "Classificação", "Descrição da Conta", "Saldo Anterior", "Débito", "Crédito", "Saldo Atual", "D/C", "VERIFICAR", "DOCS"]
-    for col_i, h in enumerate(headers_bal, start=2):
+    ws_bal["B2"] = f"{company} • CNPJ: {cnpj or 'N/I'} • Período: {period or 'N/I'}"
+    ws_bal["B2"].font = font_small
+
+    lnk_idx_from_bal = ws_bal["J2"]
+    lnk_idx_from_bal.value = "→ Ver Fichas de Conciliação"
+    lnk_idx_from_bal.hyperlink = f"#{_quote_sheet(FICHAS_SHEET)}!A1"
+    lnk_idx_from_bal.font = font_link
+
+    bal_headers = [
+        "Código", "Classificação", "Descrição da Conta",
+        "Saldo Anterior", "Débito", "Crédito", "Saldo Atual",
+        "D/C", "Ficha (Link)", "Status"
+    ]
+    for col_i, h in enumerate(bal_headers, start=2):
         cell = ws_bal.cell(row=5, column=col_i, value=h)
-        cell.font = font_header
+        cell.font = font_header_white
         cell.fill = fill_navy
-        cell.alignment = Alignment(horizontal="center" if col_i in (2, 9, 10, 11) else "left", vertical="center")
+        cell.border = thin_border
+        cell.alignment = Alignment(
+            horizontal="center" if col_i in (2, 9, 10, 11) else ("right" if col_i in (5, 6, 7, 8) else "left"),
+            vertical="center"
+        )
+    ws_bal.row_dimensions[5].height = 22
 
-    fichas_by_code = {f.get("code"): f for f in fichas}
+    fichas_by_code = {str(f.get("code") or "").strip(): f for f in fichas_list if f.get("code")}
+    fichas_by_class = {str(f.get("classification") or "").strip(): f for f in fichas_list if f.get("classification")}
 
     r_bal = 6
     for b in balancete_rows:
-        code_b = b.get("code", "")
-        class_b = b.get("classification", "")
-        desc_b = b.get("description", "")
-        cur_b = float(b.get("current_balance", 0))
-        is_ana = b.get("is_analytical", False)
+        code_b = str(b.get("code") or "").strip()
+        class_b = str(b.get("classification") or "").strip()
+        desc_b = str(b.get("description") or "").strip()
+        init_b = _get_float(b, "initial_balance")
+        deb_b = _get_float(b, "debit")
+        cred_b = _get_float(b, "credit")
+        cur_b = _get_float(b, "final_balance", "current_balance")
+        is_ana = bool(b.get("is_analytical"))
 
-        ws_bal.cell(row=r_bal, column=2, value=code_b).alignment = Alignment(horizontal="center")
-        ws_bal.cell(row=r_bal, column=3, value=class_b)
-        ws_bal.cell(row=r_bal, column=4, value=desc_b)
+        f_match = fichas_by_code.get(code_b) or (fichas_by_class.get(class_b) if is_ana else None)
 
-        c_init = ws_bal.cell(row=r_bal, column=5, value=float(b.get("initial_balance", 0)))
-        c_init.number_format = '#,##0.00'
-        c_deb = ws_bal.cell(row=r_bal, column=6, value=float(b.get("debit", 0)))
-        c_deb.number_format = '#,##0.00'
-        c_cred = ws_bal.cell(row=r_bal, column=7, value=float(b.get("credit", 0)))
-        c_cred.number_format = '#,##0.00'
-        c_cur = ws_bal.cell(row=r_bal, column=8, value=abs(cur_b))
-        c_cur.number_format = '#,##0.00'
+        c_cod = ws_bal.cell(row=r_bal, column=2, value=code_b)
+        c_cod.alignment = Alignment(horizontal="center")
 
-        ws_bal.cell(row=r_bal, column=9, value="D" if cur_b >= 0 else "C").alignment = Alignment(horizontal="center")
+        c_cls = ws_bal.cell(row=r_bal, column=3, value=class_b)
+        c_dsc = ws_bal.cell(row=r_bal, column=4, value=desc_b)
 
-        # Colunas VERIFICAR e DOCS
-        v_cell = ws_bal.cell(row=r_bal, column=10)
-        d_cell = ws_bal.cell(row=r_bal, column=11)
-        v_cell.alignment = Alignment(horizontal="center")
-        d_cell.alignment = Alignment(horizontal="center")
+        c_init = ws_bal.cell(row=r_bal, column=5, value=init_b)
+        c_init.number_format = "#,##0.00"
+        c_deb = ws_bal.cell(row=r_bal, column=6, value=deb_b)
+        c_deb.number_format = "#,##0.00"
+        c_cred = ws_bal.cell(row=r_bal, column=7, value=cred_b)
+        c_cred.number_format = "#,##0.00"
+        c_cur = ws_bal.cell(row=r_bal, column=8, value=cur_b)
+        c_cur.number_format = "#,##0.00"
 
-        if not is_ana or not (class_b.startswith("1.") or class_b.startswith("2.")):
-            v_cell.value = "-"
-            d_cell.value = "-"
+        c_dc = ws_bal.cell(row=r_bal, column=9, value="D" if cur_b >= 0 else "C")
+        c_dc.alignment = Alignment(horizontal="center")
+
+        c_lnk = ws_bal.cell(row=r_bal, column=10)
+        c_lnk.alignment = Alignment(horizontal="center")
+        c_st = ws_bal.cell(row=r_bal, column=11)
+        c_st.alignment = Alignment(horizontal="center")
+
+        if f_match:
+            q_sh = _quote_sheet(f_match["_sheet_name"])
+            # Clickable hyperlink on BOTH Código and Ficha (Link) columns!
+            c_cod.hyperlink = f"#{q_sh}!A1"
+            c_cod.font = font_link
+            c_lnk.value = f"Abrir Ficha ({f_match['_sheet_name']})"
+            c_lnk.hyperlink = f"#{q_sh}!A1"
+            c_lnk.font = font_link
+            c_st.value = f"={q_sh}!C9"
+            c_st.font = font_bold
         else:
-            f_match = fichas_by_code.get(code_b)
-            if not f_match:
-                v_cell.value = "SEM FICHA"
-                v_cell.fill = fill_slate
-                v_cell.font = font_bold
-                d_cell.value = "0"
-            else:
-                st = f_match.get("status", "")
-                docs_count = len(f_match.get("documents", []))
-                d_cell.value = str(docs_count)
-                is_dispensed = f_match.get("dispensed", False)
+            c_cod.font = font_bold if not is_ana else font_regular
+            c_lnk.value = "-"
+            c_lnk.font = font_small
+            c_st.value = "-"
+            c_st.font = font_small
 
-                if is_dispensed:
-                    v_cell.value = "DISPENSADA"
-                    v_cell.fill = fill_slate
-                    v_cell.font = font_status_ok
-                elif "CONCILIADA" in st and "SEM" not in st and docs_count > 0:
-                    v_cell.value = "OK"
-                    v_cell.fill = fill_ok
-                    v_cell.font = font_status_ok
-                elif docs_count == 0 and float(f_match.get("difference", 0)) == 0:
-                    v_cell.value = "SEM DOCUMENTO"
-                    v_cell.fill = fill_warn
-                    v_cell.font = font_status_warn
-                elif float(f_match.get("difference", 0)) != 0 and docs_count > 0:
-                    v_cell.value = f"VALOR DIVERGENTE (R$ {float(f_match.get('difference', 0)):.2f})"
-                    v_cell.fill = fill_err
-                    v_cell.font = font_status_err
-                else:
-                    v_cell.value = "DIVERGENTE + SEM DOC"
-                    v_cell.fill = fill_err
-                    v_cell.font = font_status_err
-
+        row_font = font_bold if not is_ana else font_regular
         for col_i in range(2, 12):
-            ws_bal.cell(row=r_bal, column=col_i).border = thin_border
-            if col_i not in (10,):
-                ws_bal.cell(row=r_bal, column=col_i).font = font_regular
+            cell = ws_bal.cell(row=r_bal, column=col_i)
+            cell.border = thin_border
+            if not is_ana:
+                cell.fill = fill_light
+            if col_i not in (2, 10, 11):
+                cell.font = row_font
 
         r_bal += 1
 
+    if balancete_rows:
+        bal_status_range = f"K6:K{r_bal - 1}"
+        ws_bal.conditional_formatting.add(
+            bal_status_range,
+            CellIsRule(operator="equal", formula=['"CONTA CONCILIADA"'], fill=fill_ok, font=font_ok)
+        )
+        ws_bal.conditional_formatting.add(
+            bal_status_range,
+            CellIsRule(operator="equal", formula=['"PENDÊNCIA DE CONCILIAÇÃO"'], fill=fill_err, font=font_err)
+        )
+
+    ws_bal.freeze_panes = "B6"
+    ws_bal.column_dimensions["A"].width = 4
     ws_bal.column_dimensions["B"].width = 12
-    ws_bal.column_dimensions["C"].width = 18
-    ws_bal.column_dimensions["D"].width = 38
+    ws_bal.column_dimensions["C"].width = 20
+    ws_bal.column_dimensions["D"].width = 42
     ws_bal.column_dimensions["E"].width = 16
     ws_bal.column_dimensions["F"].width = 16
     ws_bal.column_dimensions["G"].width = 16
     ws_bal.column_dimensions["H"].width = 16
     ws_bal.column_dimensions["I"].width = 6
-    ws_bal.column_dimensions["J"].width = 28
-    ws_bal.column_dimensions["K"].width = 10
+    ws_bal.column_dimensions["J"].width = 22
+    ws_bal.column_dimensions["K"].width = 28
 
     # =========================================================================
-    # 4. ABAS INDIVIDUAIS DAS FICHAS DE CONCILIAÇÃO (COM FÓRMULAS VIVAS)
+    # 4. ABAS INDIVIDUAIS DAS FICHAS DE CONCILIAÇÃO (UMA POR CONTA ANALÍTICA)
     # =========================================================================
-    for f in fichas:
-        c_code = f.get("code", "")
-        sh_title = ficha_sheet_map.get(c_code, sanitize_sheet_name(c_code, used_sheet_names))
+    ref_date_default = period.split("-")[-1].strip() if "-" in period else elab_date
+    q_capa = _quote_sheet(CAPA_SHEET)
+    q_bal = _quote_sheet(BALANCETE_SHEET)
+    q_fichas = _quote_sheet(FICHAS_SHEET)
+
+    for f in fichas_list:
+        c_code = str(f.get("code") or "").strip()
+        c_class = str(f.get("classification") or "").strip()
+        c_desc = str(f.get("description") or "Valor Incorreto").strip()
+        bal_num = _get_float(f, "balance_sheet_balance", "final_balance", "current_balance")
+        sh_title = f["_sheet_name"]
+        bal_row = bal_row_by_key.get(c_code) or bal_row_by_class.get(c_class)
+
         ws_f = wb.create_sheet(title=sh_title)
         ws_f.views.sheetView[0].showGridLines = True
 
-        c_class = f.get("classification", "")
-        c_desc = f.get("description", "Valor Incorreto")
-        bal_num = float(f.get("current_balance", 0))
+        # Top banner
+        ws_f.merge_cells("B1:E1")
+        ws_f["B1"] = f"FICHA DE CONCILIAÇÃO — {c_code} | {c_desc}"
+        ws_f["B1"].font = font_banner
+        ws_f["B1"].fill = fill_olive_bar
+        ws_f["B1"].alignment = Alignment(horizontal="center", vertical="center")
+        ws_f.row_dimensions[1].height = 26
 
-        # Cabeçalho da Ficha
-        ws_f["B2"] = "FICHA DE CONCILIAÇÃO CONTÁBIL"
-        ws_f["B2"].font = font_title
-        ws_f["B3"] = f"{company} • Período Base: {period}"
-        ws_f["B3"].font = font_small
+        # Return hyperlinks
+        back_idx = ws_f["B2"]
+        back_idx.value = "← Fichas de Conciliação"
+        back_idx.hyperlink = f"#{q_fichas}!A1"
+        back_idx.font = font_link
 
-        ws_f["B5"] = "Classificação Contábil:"
+        back_bal = ws_f["C2"]
+        back_bal.value = "← Voltar para Balancete"
+        back_bal.hyperlink = f"#{q_bal}!B{bal_row}" if bal_row else f"#{q_bal}!A1"
+        back_bal.font = font_link
+
+        # Metadata header dynamically linked to Capa
+        ws_f["B4"] = "Empresa:"
+        ws_f["B4"].font = font_bold
+        ws_f["C4"] = f"={q_capa}!D5"
+        ws_f["C4"].font = font_bold
+        ws_f["D4"] = "Período:"
+        ws_f["D4"].font = font_bold
+        ws_f["E4"] = f"={q_capa}!D7"
+        ws_f["E4"].font = font_regular
+
+        ws_f["B5"] = "Nº da Conta:"
         ws_f["B5"].font = font_bold
         ws_f["C5"] = c_class
         ws_f["C5"].font = font_bold
-
-        ws_f["D5"] = "Código Reduzido:"
+        ws_f["D5"] = "Código:"
         ws_f["D5"].font = font_bold
         ws_f["E5"] = c_code
         ws_f["E5"].font = font_bold
@@ -334,134 +567,172 @@ def export_balance_sheet_map_to_excel(
         ws_f["B6"].font = font_bold
         ws_f["C6"] = c_desc
         ws_f["C6"].font = font_bold
+        ws_f["D6"] = "Data:"
+        ws_f["D6"].font = font_bold
+        ws_f["E6"] = f"={q_capa}!D8"
+        ws_f["E6"].font = font_regular
 
-        ws_f["B7"] = "Responsável / Data:"
-        ws_f["C7"] = f"{meta.get('preparer_name', '')} ({meta.get('preparer_date', '')})"
-        ws_f["D7"] = "Revisor / Data:"
-        ws_f["E7"] = f"{meta.get('reviewer_name', '')} ({meta.get('reviewer_date', '')})"
+        ws_f["B7"] = "Responsável:"
+        ws_f["B7"].font = font_bold
+        ws_f["C7"] = f"={q_capa}!D9"
+        ws_f["C7"].font = font_regular
+        ws_f["D7"] = "Revisor:"
+        ws_f["D7"].font = font_bold
+        ws_f["E7"] = f"={q_capa}!D10"
+        ws_f["E7"].font = font_regular
 
-        # Status da Ficha com Fórmula Viva
-        ws_f["B9"] = "STATUS DA CONCILIAÇÃO:"
-        ws_f["B9"].font = font_bold
-        # A fórmula do status avalia se a linha da conferência de débito e crédito é 0
-        ws_f["C9"] = '=IF(AND(ROUND(C21,2)=0, ROUND(D21,2)=0), "CONTA CONCILIADA", "PENDÊNCIA DE CONCILIAÇÃO")'
-        ws_f["C9"].font = font_bold
-        ws_f["C9"].fill = fill_slate
-
-        # Tabela de Lançamentos
-        headers_tbl = ["DATA", "HISTÓRICO DO LANÇAMENTO", "DÉBITO (R$)", "CRÉDITO (R$)"]
-        for col_i, h in enumerate(headers_tbl, start=2):
-            cell = ws_f.cell(row=11, column=col_i, value=h)
-            cell.font = font_header
-            cell.fill = fill_navy
-            cell.alignment = Alignment(horizontal="center" if col_i in (2, 4, 5) else "left", vertical="center")
-
-        # Linha 1 fixa: SALDO CONFORME DOC. SUPORTE
-        ws_f["B12"] = period.split("-")[-1].strip() if "-" in period else "31/12/2025"
-        ws_f["B12"].alignment = Alignment(horizontal="center")
-        ws_f["C12"] = "SALDO CONFORME DOC. SUPORTE"
-
-        items = f.get("items", [])
-        init_item = items[0] if items else {}
-        deb_init = float(init_item.get("debit", 0)) if init_item else (abs(bal_num) if bal_num >= 0 else 0)
-        cred_init = float(init_item.get("credit", 0)) if init_item else (abs(bal_num) if bal_num < 0 else 0)
-
-        c12_d = ws_f["D12"]
-        c12_d.value = deb_init
-        c12_d.number_format = '#,##0.00'
-        c12_c = ws_f["E12"]
-        c12_c.value = cred_init
-        c12_c.number_format = '#,##0.00'
-
-        # Linhas adicionais editáveis (13 a 17)
-        for r_item in range(13, 18):
-            item_data = items[r_item - 12] if len(items) > (r_item - 12) else {}
-            ws_f[f"B{r_item}"] = item_data.get("date", "")
-            ws_f[f"B{r_item}"].alignment = Alignment(horizontal="center")
-            ws_f[f"C{r_item}"] = item_data.get("history", "")
-            d_val = ws_f[f"D{r_item}"]
-            d_val.value = float(item_data.get("debit", 0)) if item_data else 0
-            d_val.number_format = '#,##0.00'
-            c_val = ws_f[f"E{r_item}"]
-            c_val.value = float(item_data.get("credit", 0)) if item_data else 0
-            c_val.number_format = '#,##0.00'
+        for r_hdr in range(4, 8):
             for col_x in ("B", "C", "D", "E"):
-                ws_f[f"{col_x}{r_item}"].border = thin_border
-                ws_f[f"{col_x}{r_item}"].font = font_regular
+                ws_f[f"{col_x}{r_hdr}"].border = thin_border
+                if col_x in ("B", "D"):
+                    ws_f[f"{col_x}{r_hdr}"].fill = fill_slate
 
+        # STATUS DA CONCILIAÇÃO (Row 9 — live formula checking D26 and E26!)
+        ws_f["B9"] = "STATUS:"
+        ws_f["B9"].font = font_bold
+        ws_f["B9"].fill = fill_slate
+        ws_f["B9"].border = thin_border
+
+        ws_f.merge_cells("C9:E9")
+        ws_f["C9"] = '=IF(AND(ROUND(D26,2)=0,ROUND(E26,2)=0),"CONTA CONCILIADA","PENDÊNCIA DE CONCILIAÇÃO")'
+        ws_f["C9"].font = font_bold
+        ws_f["C9"].alignment = Alignment(horizontal="center", vertical="center")
+        for col_x in ("C", "D", "E"):
+            ws_f[f"{col_x}9"].border = thin_border
+        ws_f.row_dimensions[9].height = 24
+
+        ws_f.conditional_formatting.add(
+            "C9:E9",
+            CellIsRule(operator="equal", formula=['"CONTA CONCILIADA"'], fill=fill_ok, font=font_ok)
+        )
+        ws_f.conditional_formatting.add(
+            "C9:E9",
+            CellIsRule(operator="equal", formula=['"PENDÊNCIA DE CONCILIAÇÃO"'], fill=fill_err, font=font_err)
+        )
+
+        # Table Headers (Row 11)
+        tbl_headers = ["DATA", "HISTÓRICO", "DÉBITO (R$)", "CRÉDITO (R$)"]
+        for col_i, h in enumerate(tbl_headers, start=2):
+            cell = ws_f.cell(row=11, column=col_i, value=h)
+            cell.font = font_header_white
+            cell.fill = fill_navy
+            cell.border = thin_border
+            cell.alignment = Alignment(horizontal="center" if col_i in (2, 4, 5) else "left", vertical="center")
+        ws_f.row_dimensions[11].height = 22
+
+        # Row 12 (Fixed row: SALDO CONFORME DOC. SUPORTE) + Rows 13..22 (10 editable rows)
+        items = f.get("items") or []
+        first_item = items[0] if items else {}
+        first_date = str(first_item.get("date") or ref_date_default).strip()
+        first_desc = str(first_item.get("description") or first_item.get("history") or "SALDO CONFORME DOC. SUPORTE").strip()
+        first_deb = _get_float(first_item, "debit", default=0.0) if first_item else 0.0
+        first_cred = _get_float(first_item, "credit", default=0.0) if first_item else 0.0
+
+        ws_f["B12"] = first_date
+        ws_f["B12"].alignment = Alignment(horizontal="center")
+        ws_f["C12"] = first_desc
+        ws_f["D12"] = first_deb if first_deb != 0 else None
+        ws_f["D12"].number_format = "#,##0.00"
+        ws_f["E12"] = first_cred if first_cred != 0 else None
+        ws_f["E12"].number_format = "#,##0.00"
         for col_x in ("B", "C", "D", "E"):
             ws_f[f"{col_x}12"].border = thin_border
             ws_f[f"{col_x}12"].font = font_regular
 
-        # Linha SOMA (Linha 18): =SUM(D12:D17) e =SUM(E12:E17)
-        ws_f["B18"] = ""
-        ws_f["C18"] = "SOMA DOS LANÇAMENTOS"
-        ws_f["C18"].font = font_bold
-        ws_f["D18"] = "=SUM(D12:D17)"
-        ws_f["D18"].font = font_bold
-        ws_f["D18"].number_format = '#,##0.00'
-        ws_f["E18"] = "=SUM(E12:E17)"
-        ws_f["E18"].font = font_bold
-        ws_f["E18"].number_format = '#,##0.00'
-        for col_x in ("B", "C", "D", "E"):
-            ws_f[f"{col_x}18"].border = thin_border
-            ws_f[f"{col_x}18"].fill = fill_slate
+        for r_item in range(13, 23):
+            idx_it = r_item - 12
+            it = items[idx_it] if idx_it < len(items) else {}
+            ws_f[f"B{r_item}"] = str(it.get("date") or "").strip() if it else ""
+            ws_f[f"B{r_item}"].alignment = Alignment(horizontal="center")
+            ws_f[f"C{r_item}"] = str(it.get("description") or it.get("history") or "").strip() if it else ""
+            d_v = _get_float(it, "debit", default=0.0) if it else 0.0
+            c_v = _get_float(it, "credit", default=0.0) if it else 0.0
+            ws_f[f"D{r_item}"] = d_v if d_v != 0 else None
+            ws_f[f"D{r_item}"].number_format = "#,##0.00"
+            ws_f[f"E{r_item}"] = c_v if c_v != 0 else None
+            ws_f[f"E{r_item}"].number_format = "#,##0.00"
+            for col_x in ("B", "C", "D", "E"):
+                ws_f[f"{col_x}{r_item}"].border = thin_border
+                ws_f[f"{col_x}{r_item}"].font = font_regular
 
-        # Linha SALDO DA CONCILIAÇÃO (Linha 19): Se Débito > Crédito, Débito = Dif, senão Crédito = Dif
-        ws_f["C19"] = "SALDO DA CONCILIAÇÃO"
-        ws_f["C19"].font = font_bold
-        ws_f["D19"] = "=IF(D18>E18, D18-E18, 0)"
-        ws_f["D19"].font = font_bold
-        ws_f["D19"].number_format = '#,##0.00'
-        ws_f["E19"] = "=IF(E18>D18, E18-D18, 0)"
-        ws_f["E19"].font = font_bold
-        ws_f["E19"].number_format = '#,##0.00'
+        # Row 23: SOMA
+        ws_f["C23"] = "SOMA"
+        ws_f["C23"].font = font_bold
+        ws_f["D23"] = "=SUM(D12:D22)"
+        ws_f["D23"].font = font_bold
+        ws_f["D23"].number_format = "#,##0.00"
+        ws_f["E23"] = "=SUM(E12:E22)"
+        ws_f["E23"].font = font_bold
+        ws_f["E23"].number_format = "#,##0.00"
         for col_x in ("B", "C", "D", "E"):
-            ws_f[f"{col_x}19"].border = thin_border
+            ws_f[f"{col_x}23"].border = thin_border
+            ws_f[f"{col_x}23"].fill = fill_slate
 
-        # Linha SALDO DO BALANCETE (Linha 20): Saldo contábil oficial
-        ws_f["C20"] = "SALDO DO BALANCETE"
-        ws_f["C20"].font = font_bold
-        ws_f["D20"] = abs(bal_num) if bal_num >= 0 else 0
-        ws_f["D20"].font = font_bold
-        ws_f["D20"].number_format = '#,##0.00'
-        ws_f["E20"] = abs(bal_num) if bal_num < 0 else 0
-        ws_f["E20"].font = font_bold
-        ws_f["E20"].number_format = '#,##0.00'
+        # Row 24: SALDO DA CONCILIAÇÃO
+        ws_f["C24"] = "SALDO DA CONCILIAÇÃO"
+        ws_f["C24"].font = font_bold
+        ws_f["D24"] = "=IF(D23>E23,D23-E23,0)"
+        ws_f["D24"].font = font_bold
+        ws_f["D24"].number_format = "#,##0.00"
+        ws_f["E24"] = "=IF(E23>D23,E23-D23,0)"
+        ws_f["E24"].font = font_bold
+        ws_f["E24"].number_format = "#,##0.00"
         for col_x in ("B", "C", "D", "E"):
-            ws_f[f"{col_x}20"].border = thin_border
-            ws_f[f"{col_x}20"].fill = fill_slate
+            ws_f[f"{col_x}24"].border = thin_border
 
-        # Linha CONFERÊNCIA [FICHA - BALANCETE] (Linha 21): =ROUND(D19-D20, 2) e =ROUND(E19-E20, 2)
-        ws_f["C21"] = "CONFERÊNCIA [FICHA] − [BALANCETE]"
-        ws_f["C21"].font = font_bold
-        ws_f["D21"] = "=ROUND(D19-D20, 2)"
-        ws_f["D21"].font = font_bold
-        ws_f["D21"].number_format = '#,##0.00'
-        ws_f["E21"] = "=ROUND(E19-E20, 2)"
-        ws_f["E21"].font = font_bold
-        ws_f["E21"].number_format = '#,##0.00'
-        for col_x in ("B", "C", "D", "E"):
-            ws_f[f"{col_x}21"].border = double_bottom_border
-
-        # Seção de Documentos Suporte Anexados
-        ws_f["B23"] = "DOCUMENTOS SUPORTE ANEXADOS:"
-        ws_f["B23"].font = font_bold
-        docs = f.get("documents", [])
-        if docs:
-            for d_idx, doc in enumerate(docs, start=24):
-                ws_f[f"C{d_idx}"] = f"📎 {doc.get('name', 'Comprovante')} ({doc.get('size_str', '')}) - {doc.get('date', '')}"
-                ws_f[f"C{d_idx}"].font = font_small
+        # Row 25: SALDO DO BALANCETE (linked live to Balancete sheet!)
+        ws_f["C25"] = "SALDO DO BALANCETE"
+        ws_f["C25"].font = font_bold
+        if bal_row:
+            ws_f["D25"] = f"=IF({q_bal}!H{bal_row}>=0,ABS({q_bal}!H{bal_row}),0)"
+            ws_f["E25"] = f"=IF({q_bal}!H{bal_row}<0,ABS({q_bal}!H{bal_row}),0)"
         else:
-            ws_f["C24"] = "⚠️ Nenhum documento anexado." if not f.get("dispensed") else f"Dispensada: {f.get('justification', 'Sem saldo e sem movimento')}"
-            ws_f["C24"].font = font_status_warn if not f.get("dispensed") else font_small
+            ws_f["D25"] = abs(bal_num) if bal_num >= 0 else 0.0
+            ws_f["E25"] = abs(bal_num) if bal_num < 0 else 0.0
+        ws_f["D25"].font = font_bold
+        ws_f["D25"].number_format = "#,##0.00"
+        ws_f["E25"].font = font_bold
+        ws_f["E25"].number_format = "#,##0.00"
+        for col_x in ("B", "C", "D", "E"):
+            ws_f[f"{col_x}25"].border = thin_border
+            ws_f[f"{col_x}25"].fill = fill_slate
 
-        ws_f.column_dimensions["B"].width = 16
-        ws_f.column_dimensions["C"].width = 44
-        ws_f.column_dimensions["D"].width = 22
-        ws_f.column_dimensions["E"].width = 22
+        # Row 26: CONFERÊNCIA [FICHA] - [BALANCETE]
+        ws_f["C26"] = "CONFERÊNCIA [FICHA] − [BALANCETE]"
+        ws_f["C26"].font = font_bold
+        ws_f["D26"] = "=ROUND(D24-D25,2)"
+        ws_f["D26"].font = font_bold
+        ws_f["D26"].number_format = "#,##0.00"
+        ws_f["E26"] = "=ROUND(E24-E25,2)"
+        ws_f["E26"].font = font_bold
+        ws_f["E26"].number_format = "#,##0.00"
+        for col_x in ("B", "C", "D", "E"):
+            ws_f[f"{col_x}26"].border = total_border
 
-    # Salva o arquivo final
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        ws_f.conditional_formatting.add(
+            "D26:E26",
+            CellIsRule(operator="equal", formula=["0"], fill=fill_ok, font=font_ok)
+        )
+        ws_f.conditional_formatting.add(
+            "D26:E26",
+            CellIsRule(operator="notEqual", formula=["0"], fill=fill_err, font=font_err)
+        )
+
+        # Optional Supporting Documents list
+        docs = f.get("documents") or []
+        if docs:
+            ws_f["B28"] = "DOCUMENTO SUPORTE:"
+            ws_f["B28"].font = font_bold
+            for d_idx, doc in enumerate(docs, start=29):
+                ws_f[f"C{d_idx}"] = f"{doc.get('name', 'Documento')} ({doc.get('uploaded_at', '')})"
+                ws_f[f"C{d_idx}"].font = font_small
+
+        ws_f.column_dimensions["A"].width = 4
+        ws_f.column_dimensions["B"].width = 18
+        ws_f.column_dimensions["C"].width = 46
+        ws_f.column_dimensions["D"].width = 20
+        ws_f.column_dimensions["E"].width = 20
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     wb.save(output_path)
     return output_path

@@ -112,22 +112,34 @@ class TestBalanceSheetEngine(unittest.TestCase):
 
             wb = openpyxl.load_workbook(tmp_path, data_only=False)
             self.assertIn("Capa", wb.sheetnames)
-            self.assertIn("Índice de Fichas", wb.sheetnames)
+            self.assertIn("Fichas de Conciliação", wb.sheetnames)
             self.assertIn("Balancete", wb.sheetnames)
-            self.assertTrue(any("10001" in name for name in wb.sheetnames))
-            self.assertTrue(any("20001" in name for name in wb.sheetnames))
+            self.assertIn("10001", wb.sheetnames)
+            self.assertIn("20001", wb.sheetnames)
 
-            # Verify that formula is present in Ficha
-            ficha_sheet_name = [s for s in wb.sheetnames if "10001" in s][0]
-            ws = wb[ficha_sheet_name]
-            # Check SOMA row has SUM formula
-            has_sum_formula = False
-            for row in ws.iter_rows(values_only=False):
-                for cell in row:
-                    if isinstance(cell.value, str) and "=SUM(" in cell.value:
-                        has_sum_formula = True
-                        break
-            self.assertTrue(has_sum_formula)
+            # Verify clickable internal hyperlinks on Fichas de Conciliação and Balancete
+            ws_idx = wb["Fichas de Conciliação"]
+            self.assertEqual(ws_idx["C6"].hyperlink.target, "#'10001'!A1")
+            self.assertEqual(ws_idx["C7"].hyperlink.target, "#'20001'!A1")
+            self.assertIn("COUNTIF", str(ws_idx["G3"].value))
+
+            ws_bal = wb["Balancete"]
+            self.assertEqual(ws_bal["B6"].hyperlink.target, "#'10001'!A1")
+            self.assertEqual(ws_bal["J6"].hyperlink.target, "#'10001'!A1")
+            self.assertEqual(ws_bal["H6"].value, 130.0)
+            self.assertEqual(ws_bal["H7"].value, -130.0)
+
+            # Verify live formulas and return links inside individual Ficha tab
+            ws = wb["10001"]
+            self.assertEqual(ws["B2"].hyperlink.target, "#'Fichas de Conciliação'!A1")
+            self.assertEqual(ws["C4"].value, "='Capa'!D5")
+            self.assertIn("D26", str(ws["C9"].value))
+            self.assertIn("E26", str(ws["C9"].value))
+            self.assertEqual(ws["D23"].value, "=SUM(D12:D22)")
+            self.assertEqual(ws["E23"].value, "=SUM(E12:E22)")
+            self.assertIn("'Balancete'!H6", str(ws["D25"].value))
+            self.assertEqual(ws["D26"].value, "=ROUND(D24-D25,2)")
+            self.assertEqual(ws["E26"].value, "=ROUND(E24-E25,2)")
 
         finally:
             if os.path.exists(tmp_path):
