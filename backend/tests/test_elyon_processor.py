@@ -138,6 +138,118 @@ class TestElyonProcessor(unittest.TestCase):
         self.assertEqual(exp_resp.status_code, 200, exp_resp.text)
         self.assertTrue(exp_resp.content.startswith(b"PK"))
 
+    def test_multi_bank_detection_and_filtering(self):
+        """Verifies ELYON detects multiple banks in Col N, asks user to choose, and filters strictly by chosen bank."""
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        wb = openpyxl.Workbook()
+        ws_ext = wb.active
+        ws_ext.title = "Extrato"
+        ws_ext.append(["Data", "Hist", "Doc", "Tipo", "Valor"])
+        ws_ext.append([dt.date(2026, 10, 10), "PIX ITAU", "1", "C", 1000.00])
+
+        ws_rec = wb.create_sheet("Recebidos")
+        ws_rec.append([None, "Emissão", "Competência", "Venc", "Pagto", "Data Conciliação", "Título", "Proprietário", "Valor", "Corrigido", "Juros", "Desc", "Conta", "Banco"])
+        ws_rec.append([None, dt.date(2026, 10, 1), dt.date(2026, 10, 1), None, dt.date(2026, 10, 10), dt.date(2026, 10, 10), "NF 1", "CLIENTE A", 1000.0, 1000.0, None, None, "Duplicatas", "03 - Itaú - Elyon"])
+        ws_rec.append([None, dt.date(2026, 10, 1), dt.date(2026, 10, 1), None, dt.date(2026, 10, 10), dt.date(2026, 10, 10), "NF 2", "CLIENTE B", 500.0, 500.0, None, None, "Duplicatas", "02 - Banco do Brasil - Elyon"])
+
+        ws_pag = wb.create_sheet("Pagos")
+        ws_pag.append([None, "Emissão", "Competência", "Venc", "Pagto", "Data Conciliação", "Título", "Proprietário", "Valor", "Corrigido", "Acr", "Desc", "Conta", "Banco"])
+        ws_pag.append([None, dt.date(2026, 10, 5), dt.date(2026, 10, 5), None, dt.date(2026, 10, 10), dt.date(2026, 10, 10), "DARF", "RECEITA FEDERAL", 250.0, 250.0, None, None, "Impostos", "28 - Santander Allserv"])
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        raw_xlsx = buf.getvalue()
+
+        client = TestClient(app)
+
+        # 1. First call without bank_filter -> detects 3 banks and sets needs_bank_selection = True
+        r1 = client.post(
+            "/api/bank/companies/elyon/process",
+            files={"workbook_file": ("multi_banco.xlsx", raw_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r1.status_code, 200, r1.text)
+        d1 = r1.json()
+        self.assertTrue(d1["needs_bank_selection"])
+        self.assertIsNone(d1["selected_bank"])
+        bank_names = [b["name"] for b in d1["available_banks"]]
+        self.assertEqual(bank_names, ["02 - Banco do Brasil - Elyon", "03 - Itaú - Elyon", "28 - Santander Allserv"])
+
+        # 2. Second call choosing "03 - Itaú - Elyon" -> strictly matches Extrato (R$ 1.000,00 -> Diferença 0,00!)
+        r2 = client.post(
+            "/api/bank/companies/elyon/process",
+            files={"workbook_file": ("multi_banco.xlsx", raw_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            data={"bank_filter": "03 - Itaú - Elyon"},
+        )
+        self.assertEqual(r2.status_code, 200, r2.text)
+        d2 = r2.json()
+        self.assertFalse(d2["needs_bank_selection"])
+        self.assertEqual(d2["selected_bank"], "03 - Itaú - Elyon")
+        self.assertEqual(d2["summary"]["count_relatorio"], 1)
+        self.assertEqual(d2["summary"]["days_ok"], 1)
+        self.assertEqual(d2["summary"]["days_divergent"], 0)
+        self.assertAlmostEqual(d2["summary"]["total_diferenca"], 0.0, places=2)
+
+    def test_associacoes_condominio_consolidate_transform_and_export(self):
+        """Tests ASSOCIAÇÕES E CONDOMÍNIO multi-file consolidation, PAGAMENTO(-)/RECEBIMENTO(+) transformation, and Excel export."""
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        # File 1: Excel with 2 sheets (Col A=HISTÓRICO, B=DATA, C=DÉBITO, D=CRÉDITO)
+        wb1 = openpyxl.Workbook()
+        ws1 = wb1.active
+        ws1.title = "Jan"
+        ws1.append(["HISTÓRICO", "DATA", "DÉBITO", "CRÉDITO"])
+        ws1.append(["TAXA CONDOMINIAL APTO 101", dt.date(2026, 1, 10), 850.00, 0.00])
+        ws1.append(["CONTA DE ENERGIA ENEL", dt.date(2026, 1, 12), 0.00, 420.50])
+        ws2 = wb1.create_sheet("Fev")
+        ws2.append(["HISTÓRICO", "DATA", "DÉBITO", "CRÉDITO"])
+        ws2.append(["TAXA CONDOMINIAL APTO 102", dt.date(2026, 2, 10), 850.00, None])
+
+        buf1 = io.BytesIO()
+        wb1.save(buf1)
+
+        # File 2: CSV statement
+        csv2 = "HISTÓRICO;DATA;DÉBITO;CRÉDITO\nMANUTENCAO ELEVADOR;15/02/2026;0,00;300,00\n"
+
+        client = TestClient(app)
+        resp = client.post(
+            "/api/bank/companies/associacoes/process",
+            files=[
+                ("files", ("extrato_jan_fev.xlsx", buf1.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")),
+                ("files", ("extrato_extra.csv", csv2.encode("utf-8"), "text/csv")),
+            ],
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        data = resp.json()
+        self.assertEqual(data["summary"]["files_count"], 2)
+        self.assertEqual(data["summary"]["count_total"], 4)
+        self.assertEqual(data["summary"]["count_recebimentos"], 2)
+        self.assertEqual(data["summary"]["count_pagamentos"], 2)
+        self.assertAlmostEqual(data["summary"]["total_recebimentos"], 1700.00, places=2)
+        self.assertAlmostEqual(data["summary"]["total_pagamentos"], -720.50, places=2)
+        self.assertAlmostEqual(data["summary"]["total_liquido"], 979.50, places=2)
+
+        tr = data["transformado"]
+        self.assertEqual(tr[0]["history"], "RECEBIMENTO TAXA CONDOMINIAL APTO 101")
+        self.assertAlmostEqual(tr[0]["amount"], 850.00, places=2)
+        self.assertEqual(tr[1]["history"], "PAGAMENTO CONTA DE ENERGIA ENEL")
+        self.assertAlmostEqual(tr[1]["amount"], -420.50, places=2)
+        self.assertEqual(tr[3]["history"], "PAGAMENTO MANUTENCAO ELEVADOR")
+        self.assertAlmostEqual(tr[3]["amount"], -300.00, places=2)
+
+        # Export to Excel and check Transformado + Consolidado sheets
+        exp = client.post("/api/bank/companies/associacoes/export-excel", json=data)
+        self.assertEqual(exp.status_code, 200, exp.text)
+        wb_out = openpyxl.load_workbook(io.BytesIO(exp.content), data_only=False)
+        self.assertEqual(wb_out.sheetnames, ["Transformado", "Consolidado"])
+        ws_tr = wb_out["Transformado"]
+        self.assertEqual([ws_tr["A1"].value, ws_tr["B1"].value, ws_tr["C1"].value], ["DATA", "HISTÓRICO", "VALOR"])
+        self.assertEqual(ws_tr["B2"].value, "RECEBIMENTO TAXA CONDOMINIAL APTO 101")
+        self.assertEqual(ws_tr["C3"].value, -420.5)
+        self.assertEqual(ws_tr["C6"].value, "=SUM(C2:C5)")
+
 
 if __name__ == "__main__":
     unittest.main()

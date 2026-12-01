@@ -3862,12 +3862,15 @@ async def bank_company_elyon_process_endpoint(
     pagos_file: Optional[UploadFile] = File(None),
     recebidos_file: Optional[UploadFile] = File(None),
     extrato_file: Optional[UploadFile] = File(None),
+    bank_filter: Optional[str] = Form(None),
 ):
     """
     Executa a regra específica da ELYON (equivalente à macro RelatorioConferenciaUnificado):
     - Modo 1 arquivo: recebe `workbook_file` (.xlsm/.xlsx/.xls) com abas Pagos, Recebidos e Extrato.
     - Modo 3 arquivos: recebe `pagos_file`, `recebidos_file` e (opcional) `extrato_file`.
-    Retorna o Relatório consolidado (Pagos negativos + Recebidos positivos) e a Conferência diária.
+    - `bank_filter` (opcional): nome do banco da coluna N ('Banco') para filtrar Pagos e Recebidos
+      ou 'ALL' para consolidar todos os bancos. Quando há mais de 1 banco e nenhum foi escolhido,
+      retorna `needs_bank_selection=True` junto com `available_banks`.
     """
     import tempfile
     from app.engine.elyon_processor import process_elyon_workbook, process_elyon_separate_files
@@ -3888,7 +3891,7 @@ async def bank_company_elyon_process_endpoint(
             wb_path = await save_temp(workbook_file, ".xlsm")
             if not wb_path:
                 raise HTTPException(400, "Selecione a planilha ELYON (.xlsm, .xlsx ou .xls).")
-            return process_elyon_workbook(wb_path)
+            return process_elyon_workbook(wb_path, bank_filter=bank_filter)
 
         p_path = await save_temp(pagos_file)
         r_path = await save_temp(recebidos_file)
@@ -3899,7 +3902,12 @@ async def bank_company_elyon_process_endpoint(
                 400,
                 "Envie a planilha unificada (.xlsm/.xlsx) ou os arquivos separados (Pagos, Recebidos e Extrato)."
             )
-        return process_elyon_separate_files(pagos_path=p_path, recebidos_path=r_path, extrato_path=e_path)
+        return process_elyon_separate_files(
+            pagos_path=p_path,
+            recebidos_path=r_path,
+            extrato_path=e_path,
+            bank_filter=bank_filter,
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -3920,7 +3928,11 @@ async def bank_company_elyon_export_excel_endpoint(
     from app.engine.elyon_processor import export_elyon_to_excel
 
     EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    out_filename = f"ELYON_Relatorio_Conferencia_{uuid.uuid4().hex[:6]}.xlsx"
+    sel_bank = str(payload.get("selected_bank") or "").strip()
+    bank_slug = ""
+    if sel_bank and sel_bank.upper() != "ALL":
+        bank_slug = "_" + re.sub(r"[^A-Za-z0-9_-]+", "_", sel_bank).strip("_")[:35]
+    out_filename = f"ELYON{bank_slug}_Relatorio_Conferencia_{uuid.uuid4().hex[:6]}.xlsx"
     out_path = EXPORT_DIR / out_filename
 
     try:
@@ -3932,6 +3944,74 @@ async def bank_company_elyon_export_excel_endpoint(
         )
     except Exception as exc:
         raise HTTPException(500, f"Erro ao exportar planilha ELYON: {str(exc)}")
+
+
+@router.post("/bank/companies/associacoes/process")
+async def bank_company_associacoes_process_endpoint(
+    files: List[UploadFile] = File(...),
+):
+    """
+    Executa a rotina específica de ASSOCIAÇÕES E CONDOMÍNIO (equivalente às macros
+    ConsolidarMultiplosArquivos + TransformarConsolidado):
+    - Consolida múltiplos arquivos Excel/CSV (todas as abas) em `Consolidado`
+    - Transforma em `Transformado` (`DATA`, `HISTÓRICO`, `VALOR`), prefixando
+      `PAGAMENTO ` (crédito -> negativo) e `RECEBIMENTO ` (débito -> positivo).
+    """
+    import tempfile
+    from app.engine.associacoes_processor import process_associacoes_files
+
+    allowed_exts = (".xlsx", ".xls", ".xlsm", ".csv")
+    tmp_specs: List[Tuple[str, str]] = []
+    try:
+        for uf in files:
+            if not uf or not uf.filename:
+                continue
+            suf = Path(uf.filename).suffix.lower()
+            if suf not in allowed_exts:
+                raise HTTPException(
+                    400,
+                    f"Arquivo '{uf.filename}' com formato não suportado. Envie planilhas Excel (.xlsx, .xls, .xlsm) ou CSV."
+                )
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suf) as tf:
+                tf.write(await uf.read())
+                tmp_specs.append((tf.name, uf.filename))
+
+        if not tmp_specs:
+            raise HTTPException(400, "Envie ao menos um arquivo de extrato para consolidar e transformar.")
+
+        return process_associacoes_files(tmp_specs)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(400, f"Erro ao processar arquivos de Associações e Condomínio: {str(exc)}")
+    finally:
+        for tp, _ in tmp_specs:
+            try:
+                os.remove(tp)
+            except OSError:
+                pass
+
+
+@router.post("/bank/companies/associacoes/export-excel")
+async def bank_company_associacoes_export_excel_endpoint(
+    payload: Dict[str, Any]
+):
+    """Exporta o resultado consolidado e transformado de Associações e Condomínio (.xlsx)."""
+    from app.engine.associacoes_processor import export_associacoes_to_excel
+
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    out_filename = f"Associacoes_Condominio_Transformado_{uuid.uuid4().hex[:6]}.xlsx"
+    out_path = EXPORT_DIR / out_filename
+
+    try:
+        export_associacoes_to_excel(payload, str(out_path))
+        return FileResponse(
+            path=str(out_path),
+            filename=out_filename,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"Erro ao exportar planilha de Associações e Condomínio: {str(exc)}")
 
 
 # ==============================================================================

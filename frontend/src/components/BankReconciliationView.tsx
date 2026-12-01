@@ -20,23 +20,28 @@ import {
   Building2,
   ChevronDown,
   Layers,
-  RotateCcw
+  RotateCcw,
+  X
 } from "lucide-react";
 import {
   BankReconciliationReport,
   ElyonProcessResult,
+  AssociacoesProcessResult,
   convertBankPdfToExcel,
   runBankReconciliation,
   downloadBankReconciliationExcel,
   listBankReconciliations,
   getBankReconciliation,
   processElyonBankFiles,
-  exportElyonExcel
+  exportElyonExcel,
+  processAssociacoesBankFiles,
+  exportAssociacoesExcel
 } from "@/lib/api";
 
 interface CompanyAutomationItem {
-  id: "ELYON";
+  id: "ELYON" | "ASSOCIACOES_CONDOMINIO";
   name: string;
+  shortName: string;
   badge: string;
   description: string;
 }
@@ -45,8 +50,16 @@ const COMPANY_AUTOMATIONS: CompanyAutomationItem[] = [
   {
     id: "ELYON",
     name: "ELYON",
+    shortName: "ELYON",
     badge: "Relatório + Conferência",
-    description: "Consolida Pagos (-) e Recebidos (+) no Relatório e confere totais diários com o Extrato.",
+    description: "Consolida Pagos (-) e Recebidos (+) no Relatório, filtra por banco e confere com o Extrato.",
+  },
+  {
+    id: "ASSOCIACOES_CONDOMINIO",
+    name: "ASSOCIAÇÕES E CONDOMÍNIO",
+    shortName: "Associações",
+    badge: "Consolidar + Transformar",
+    description: "Consolida vários extratos Excel/CSV e transforma históricos em PAGAMENTO (-) e RECEBIMENTO (+).",
   },
 ];
 
@@ -88,6 +101,17 @@ export default function BankReconciliationView({
   const [elyonOnlyDiff, setElyonOnlyDiff] = useState(false);
   const [elyonOriginFilter, setElyonOriginFilter] = useState<"ALL" | "PAGO" | "RECEBIDO">("ALL");
   const [elyonSearch, setElyonSearch] = useState("");
+
+  // ASSOCIAÇÕES E CONDOMÍNIO specialized state
+  const [assocFiles, setAssocFiles] = useState<File[]>([]);
+  const [assocDragOver, setAssocDragOver] = useState(false);
+  const [assocBusy, setAssocBusy] = useState(false);
+  const [assocExportBusy, setAssocExportBusy] = useState(false);
+  const [assocResult, setAssocResult] = useState<AssociacoesProcessResult | null>(null);
+  const [assocSubTab, setAssocSubTab] = useState<"transformado" | "consolidado">("transformado");
+  const [assocOriginFilter, setAssocOriginFilter] = useState<"ALL" | "RECEBIMENTO" | "PAGAMENTO">("ALL");
+  const [assocSearch, setAssocSearch] = useState("");
+  const assocFileInputRef = useRef<HTMLInputElement>(null);
 
   // Close Empresas dropdown on outside click
   useEffect(() => {
@@ -213,8 +237,7 @@ export default function BankReconciliationView({
     }
   };
 
-  const handleProcessElyon = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runElyonWithBank = async (bankFilter?: string | null) => {
     setError("");
     setSuccessMsg("");
 
@@ -231,23 +254,46 @@ export default function BankReconciliationView({
     try {
       const res = await processElyonBankFiles(
         elyonInputMode === "workbook"
-          ? { workbookFile: elyonWorkbookFile }
+          ? { workbookFile: elyonWorkbookFile, bankFilter: bankFilter || undefined }
           : {
               pagosFile: elyonPagosFile,
               recebidosFile: elyonRecebidosFile,
               extratoFile: elyonExtratoFile,
+              bankFilter: bankFilter || undefined,
             }
       );
       setElyonResult(res);
       setElyonSubTab("conferencia");
-      setSuccessMsg(
-        `Relatório e Conferência ELYON gerados com sucesso! ${res.summary.count_relatorio} lançamentos consolidados (${res.summary.count_recebidos} recebidos e ${res.summary.count_pagos} pagos) em ${res.summary.days_total} data(s).`
-      );
+
+      if (res.needs_bank_selection && (res.available_banks?.length || 0) > 1) {
+        setSuccessMsg(
+          `Encontramos ${res.available_banks?.length} bancos diferentes nos arquivos. Escolha abaixo de qual banco deseja seguir a conferência!`
+        );
+      } else {
+        const bankLabel =
+          res.selected_bank && res.selected_bank !== "ALL"
+            ? ` (${res.selected_bank})`
+            : res.selected_bank === "ALL"
+            ? " (Todos os bancos)"
+            : "";
+        setSuccessMsg(
+          `Relatório e Conferência ELYON${bankLabel} gerados! ${res.summary.count_relatorio} lançamentos consolidados (${res.summary.count_recebidos} recebidos e ${res.summary.count_pagos} pagos) em ${res.summary.days_total} data(s).`
+        );
+      }
     } catch (err: any) {
       setError(err?.message || "Erro ao executar rotina ELYON.");
     } finally {
       setElyonBusy(false);
     }
+  };
+
+  const handleProcessElyon = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runElyonWithBank(null);
+  };
+
+  const handleSelectElyonBank = async (bankName: string) => {
+    await runElyonWithBank(bankName);
   };
 
   const handleExportElyonExcel = async () => {
@@ -259,7 +305,11 @@ export default function BankReconciliationView({
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "ELYON_Relatorio_Conferencia.xlsx";
+      const bankSlug =
+        elyonResult.selected_bank && elyonResult.selected_bank !== "ALL"
+          ? "_" + elyonResult.selected_bank.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 35)
+          : "";
+      a.download = `ELYON${bankSlug}_Relatorio_Conferencia.xlsx`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -283,6 +333,76 @@ export default function BankReconciliationView({
     setElyonOriginFilter("ALL");
     setError("");
     setSuccessMsg("");
+  };
+
+  const handleAddAssocFiles = (incoming: FileList | File[]) => {
+    const arr = Array.from(incoming || []);
+    if (arr.length === 0) return;
+    setAssocFiles((prev) => {
+      const existingKeys = new Set(prev.map((f) => `${f.name}_${f.size}_${f.lastModified}`));
+      const fresh = arr.filter((f) => !existingKeys.has(`${f.name}_${f.size}_${f.lastModified}`));
+      return [...prev, ...fresh];
+    });
+  };
+
+  const handleRemoveAssocFile = (index: number) => {
+    setAssocFiles((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  const handleProcessAssoc = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setSuccessMsg("");
+    if (assocFiles.length === 0) {
+      setError("Selecione ou arraste um ou mais arquivos de extrato (.xlsx, .xls, .xlsm ou .csv).");
+      return;
+    }
+
+    setAssocBusy(true);
+    try {
+      const res = await processAssociacoesBankFiles(assocFiles);
+      setAssocResult(res);
+      setAssocSubTab("transformado");
+      setSuccessMsg(
+        `Consolidação e transformação concluídas! ${res.summary.files_count} arquivo(s) processado(s) com ${res.summary.count_total} lançamento(s) (${res.summary.count_recebimentos} recebimentos e ${res.summary.count_pagamentos} pagamentos).`
+      );
+    } catch (err: any) {
+      setError(err?.message || "Erro ao consolidar e transformar extratos.");
+    } finally {
+      setAssocBusy(false);
+    }
+  };
+
+  const handleExportAssocExcel = async () => {
+    if (!assocResult) return;
+    setAssocExportBusy(true);
+    setError("");
+    try {
+      const blob = await exportAssociacoesExcel(assocResult);
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "Associacoes_Condominio_Transformado.xlsx";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      setSuccessMsg("Planilha Excel (Transformado + Consolidado) baixada com sucesso!");
+    } catch (err: any) {
+      setError(err?.message || "Erro ao exportar planilha de Associações e Condomínio.");
+    } finally {
+      setAssocExportBusy(false);
+    }
+  };
+
+  const handleClearAssoc = () => {
+    setAssocResult(null);
+    setAssocFiles([]);
+    setAssocSearch("");
+    setAssocOriginFilter("ALL");
+    setError("");
+    setSuccessMsg("");
+    if (assocFileInputRef.current) assocFileInputRef.current.value = "";
   };
 
   const filteredMovements = (report?.movements || []).filter((m) => {
@@ -360,7 +480,11 @@ export default function BankReconciliationView({
                 }`}
               >
                 <Building2 className="h-4 w-4" />
-                <span>{tab === "company" ? `Empresas: ${selectedCompany}` : "Empresas"}</span>
+                <span>
+                  {tab === "company"
+                    ? `Empresas: ${COMPANY_AUTOMATIONS.find((c) => c.id === selectedCompany)?.shortName || selectedCompany}`
+                    : "Empresas"}
+                </span>
                 <ChevronDown className={`h-3.5 w-3.5 transition-transform ${companiesMenuOpen ? "rotate-180" : ""}`} />
               </button>
 
@@ -1210,7 +1334,7 @@ export default function BankReconciliationView({
                   )}
                 </div>
 
-                {elyonResult && (
+                {elyonResult && !elyonResult.needs_bank_selection && (
                   <button
                     type="button"
                     onClick={handleExportElyonExcel}
@@ -1229,9 +1353,111 @@ export default function BankReconciliationView({
             </form>
           </div>
 
+          {/* PERGUNTA INTERATIVA QUANDO HÁ VÁRIOS BANCOS NOS ARQUIVOS */}
+          {elyonResult && elyonResult.needs_bank_selection && (elyonResult.available_banks?.length || 0) > 1 && (
+            <div className="rounded-2xl border-2 border-indigo-300 bg-gradient-to-br from-indigo-50/90 to-white p-6 shadow-sm space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-white shrink-0">
+                  <Landmark className="h-5 w-5" />
+                </div>
+                <div>
+                  <h4 className="text-sm sm:text-base font-black text-slate-900">
+                    De qual banco você deseja seguir a conferência?
+                  </h4>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Identificamos <strong>{elyonResult.available_banks?.length} bancos diferentes</strong> na coluna <strong>Banco (Col. N)</strong> de Pagos e Recebidos. Selecione abaixo o banco correspondente ao Extrato enviado:
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {(elyonResult.available_banks || []).map((bank) => (
+                  <button
+                    key={bank.name}
+                    type="button"
+                    disabled={elyonBusy}
+                    onClick={() => void handleSelectElyonBank(bank.name)}
+                    className="group text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-indigo-500 hover:bg-indigo-50/40 hover:shadow-sm transition cursor-pointer disabled:opacity-50"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-black text-slate-900 group-hover:text-indigo-700 truncate" title={bank.name}>
+                        {bank.name}
+                      </span>
+                      <ArrowRight className="h-4 w-4 text-slate-300 group-hover:text-indigo-600 shrink-0 transition" />
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                      <span className="rounded-full bg-emerald-100 text-emerald-800 px-2 py-0.5">
+                        {bank.count_recebidos} receb.
+                      </span>
+                      <span className="rounded-full bg-rose-100 text-rose-800 px-2 py-0.5">
+                        {bank.count_pagos} pagos
+                      </span>
+                      <span className="rounded-full bg-slate-100 text-slate-700 px-2 py-0.5 font-mono">
+                        Líq.: {fmtMoney(bank.total_net)}
+                      </span>
+                    </div>
+                  </button>
+                ))}
+
+                <button
+                  type="button"
+                  disabled={elyonBusy}
+                  onClick={() => void handleSelectElyonBank("ALL")}
+                  className="group text-left rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-4 hover:border-slate-500 hover:bg-slate-100/70 transition cursor-pointer disabled:opacity-50"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-black text-slate-700">
+                      Todos os bancos (Consolidado)
+                    </span>
+                    <ArrowRight className="h-4 w-4 text-slate-400 group-hover:text-slate-700 shrink-0" />
+                  </div>
+                  <p className="mt-2 text-[11px] text-slate-500">
+                    Somar todos os {elyonResult.available_banks?.length} bancos juntos sem filtrar.
+                  </p>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* RESULTADO ELYON */}
-          {elyonResult && (
+          {elyonResult && !elyonResult.needs_bank_selection && (
             <div className="space-y-5">
+              {/* Barra do Banco Selecionado (permite trocar de banco em 1 clique sem reenviar arquivos) */}
+              {(elyonResult.available_banks?.length || 0) > 0 && (
+                <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-xs">
+                    <Landmark className="h-4 w-4 text-indigo-700 shrink-0" />
+                    <span className="font-semibold text-slate-600">Banco em conferência:</span>
+                    <span className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-black text-white">
+                      {elyonResult.selected_bank === "ALL"
+                        ? "Todos os bancos (Consolidado)"
+                        : elyonResult.selected_bank}
+                    </span>
+                  </div>
+
+                  {(elyonResult.available_banks?.length || 0) > 1 && (
+                    <div className="flex items-center gap-2">
+                      <label htmlFor="elyon-bank-switcher" className="text-[11px] font-bold text-slate-600 whitespace-nowrap">
+                        Trocar banco:
+                      </label>
+                      <select
+                        id="elyon-bank-switcher"
+                        value={elyonResult.selected_bank || "ALL"}
+                        disabled={elyonBusy}
+                        onChange={(e) => void handleSelectElyonBank(e.target.value)}
+                        className="rounded-lg border border-indigo-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      >
+                        {(elyonResult.available_banks || []).map((b) => (
+                          <option key={b.name} value={b.name}>
+                            {b.name} ({b.count_total} lanç.)
+                          </option>
+                        ))}
+                        <option value="ALL">Todos os bancos (Consolidado)</option>
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
               {/* KPIs */}
               <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4">
@@ -1467,6 +1693,380 @@ export default function BankReconciliationView({
                                 }`}
                               >
                                 {fmtMoney(row.amount)}
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4B: EMPRESAS ESPECÍFICAS — ASSOCIAÇÕES E CONDOMÍNIO */}
+      {tab === "company" && selectedCompany === "ASSOCIACOES_CONDOMINIO" && (
+        <div className="space-y-6">
+          <input
+            ref={assocFileInputRef}
+            type="file"
+            multiple
+            accept=".xlsx,.xls,.xlsm,.csv"
+            onChange={(e) => {
+              if (e.target.files) handleAddAssocFiles(e.target.files);
+              e.target.value = "";
+            }}
+            className="hidden"
+          />
+
+          {/* Card de Upload Múltiplo */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+              <div className="flex items-center gap-3">
+                <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-teal-50 border border-teal-200 text-teal-700 shrink-0">
+                  <Building2 className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-base font-black text-slate-900 tracking-tight">
+                      ASSOCIAÇÕES E CONDOMÍNIO — Consolidar &amp; Transformar Extratos
+                    </h3>
+                    <span className="rounded-full bg-teal-100 px-2.5 py-0.5 text-[10px] font-bold text-teal-800">
+                      Múltiplos Arquivos Excel/CSV
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Consolida todos os extratos selecionados na aba <strong>Consolidado</strong> e transforma na aba <strong>Transformado</strong> (<code>DATA | HISTÓRICO | VALOR</code>) com prefixo automático <strong>PAGAMENTO</strong> (-) e <strong>RECEBIMENTO</strong> (+).
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Regra da Macro */}
+            <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-4 py-3 text-[11px] text-slate-600 flex flex-wrap gap-x-6 gap-y-1">
+              <span>
+                <strong className="text-slate-800">Entrada:</strong> Col. A = HISTÓRICO • Col. B = DATA • Col. C = DÉBITO • Col. D = CRÉDITO
+              </span>
+              <span>
+                <strong className="text-rose-700">Crédito ≠ 0:</strong> vira negativo com prefixo <code className="bg-white px-1 rounded">PAGAMENTO </code>
+              </span>
+              <span>
+                <strong className="text-emerald-700">Débito ≠ 0:</strong> vira positivo com prefixo <code className="bg-white px-1 rounded">RECEBIMENTO </code>
+              </span>
+            </div>
+
+            <form onSubmit={handleProcessAssoc} className="space-y-4">
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setAssocDragOver(true);
+                }}
+                onDragLeave={() => setAssocDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setAssocDragOver(false);
+                  if (e.dataTransfer.files) handleAddAssocFiles(e.dataTransfer.files);
+                }}
+                onClick={() => assocFileInputRef.current?.click()}
+                className={`cursor-pointer rounded-xl border-2 border-dashed p-6 text-center transition ${
+                  assocDragOver
+                    ? "border-teal-500 bg-teal-50/50 scale-[1.005]"
+                    : "border-slate-300 bg-slate-50/40 hover:border-teal-400"
+                }`}
+              >
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-teal-50 border border-teal-100 text-teal-600 mb-3">
+                  <UploadCloud className="h-6 w-6" />
+                </div>
+                <p className="text-xs font-bold text-slate-800">
+                  Arraste vários extratos aqui ou clique para selecionar múltiplos arquivos (.xlsx, .xls, .xlsm, .csv)
+                </p>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Você pode selecionar todos os arquivos da pasta de uma vez ou adicionar mais arquivos antes de consolidar.
+                </p>
+              </div>
+
+              {assocFiles.length > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-700">
+                      {assocFiles.length} arquivo(s) na fila de consolidação:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => assocFileInputRef.current?.click()}
+                      className="text-xs font-bold text-teal-700 hover:underline"
+                    >
+                      + Adicionar mais arquivos
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {assocFiles.map((f, idx) => (
+                      <span
+                        key={`${f.name}_${idx}`}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-teal-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 shadow-2xs"
+                      >
+                        <FileSpreadsheet className="h-3.5 w-3.5 text-teal-600 shrink-0" />
+                        <span className="max-w-[240px] truncate">{f.name}</span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRemoveAssocFile(idx);
+                          }}
+                          className="text-slate-400 hover:text-rose-600 p-0.5 rounded"
+                          title="Remover arquivo"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={assocBusy || assocFiles.length === 0}
+                    className="inline-flex items-center gap-2 rounded-xl bg-teal-600 px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-teal-700 disabled:opacity-45 transition cursor-pointer"
+                  >
+                    {assocBusy ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Layers className="h-4 w-4" />
+                    )}
+                    <span>{assocBusy ? "Consolidando e Transformando..." : "Consolidar e Transformar"}</span>
+                  </button>
+
+                  {(assocResult || assocFiles.length > 0) && (
+                    <button
+                      type="button"
+                      onClick={handleClearAssoc}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition cursor-pointer"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>Limpar Registros</span>
+                    </button>
+                  )}
+                </div>
+
+                {assocResult && (
+                  <button
+                    type="button"
+                    onClick={handleExportAssocExcel}
+                    disabled={assocExportBusy}
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 transition cursor-pointer"
+                  >
+                    {assocExportBusy ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Download className="h-4 w-4" />
+                    )}
+                    <span>Baixar Excel (Transformado + Consolidado)</span>
+                  </button>
+                )}
+              </div>
+            </form>
+          </div>
+
+          {/* RESULTADO ASSOCIAÇÕES E CONDOMÍNIO */}
+          {assocResult && (
+            <div className="space-y-5">
+              {/* KPIs */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="rounded-xl border border-slate-200 bg-white p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    Arquivos / Lançamentos
+                  </p>
+                  <p className="mt-1 text-base font-black font-mono text-slate-900">
+                    {assocResult.summary.files_count} arq. · {assocResult.summary.count_total} linhas
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
+                    Recebimentos ({assocResult.summary.count_recebimentos})
+                  </p>
+                  <p className="mt-1 text-base font-black font-mono text-emerald-800">
+                    {fmtMoney(assocResult.summary.total_recebimentos)}
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-rose-700">
+                    Pagamentos ({assocResult.summary.count_pagamentos})
+                  </p>
+                  <p className="mt-1 text-base font-black font-mono text-rose-800">
+                    {fmtMoney(assocResult.summary.total_pagamentos)}
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-blue-700">
+                    Saldo Líquido
+                  </p>
+                  <p className="mt-1 text-base font-black font-mono text-blue-900">
+                    {fmtMoney(assocResult.summary.total_liquido)}
+                  </p>
+                </div>
+              </div>
+
+              {/* Abas Transformado vs Consolidado */}
+              <div className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 bg-slate-50/70">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setAssocSubTab("transformado")}
+                      className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+                        assocSubTab === "transformado"
+                          ? "bg-teal-600 text-white shadow-xs"
+                          : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                      }`}
+                    >
+                      Transformado ({assocResult.transformado.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAssocSubTab("consolidado")}
+                      className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+                        assocSubTab === "consolidado"
+                          ? "bg-teal-600 text-white shadow-xs"
+                          : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                      }`}
+                    >
+                      Consolidado ({assocResult.consolidado.length})
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {assocSubTab === "transformado" && (
+                      <div className="flex items-center gap-1 text-xs">
+                        {(["ALL", "RECEBIMENTO", "PAGAMENTO"] as const).map((orig) => (
+                          <button
+                            key={orig}
+                            type="button"
+                            onClick={() => setAssocOriginFilter(orig)}
+                            className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                              assocOriginFilter === orig
+                                ? "bg-teal-600 text-white"
+                                : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                            }`}
+                          >
+                            {orig === "ALL" ? "Todos" : orig === "RECEBIMENTO" ? "Recebimentos (+)" : "Pagamentos (-)"}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="relative">
+                      <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={assocSearch}
+                        onChange={(e) => setAssocSearch(e.target.value)}
+                        placeholder="Buscar histórico, data ou arquivo..."
+                        className="pl-8 pr-3 py-1 rounded-lg border border-slate-200 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-teal-500 w-56"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {assocSubTab === "transformado" ? (
+                  <div className="overflow-x-auto max-h-[520px]">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-900 text-white uppercase tracking-wider font-bold sticky top-0">
+                        <tr>
+                          <th className="py-2.5 px-4 text-center w-28">DATA</th>
+                          <th className="py-2.5 px-3 text-center w-28">TIPO</th>
+                          <th className="py-2.5 px-4">HISTÓRICO TRANSFORMADO</th>
+                          <th className="py-2.5 px-4 text-right w-36">VALOR</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {assocResult.transformado
+                          .filter((row) => {
+                            if (assocOriginFilter !== "ALL" && row.origin !== assocOriginFilter) return false;
+                            if (assocSearch.trim()) {
+                              const q = assocSearch.trim().toLowerCase();
+                              return (
+                                row.history.toLowerCase().includes(q) ||
+                                row.date_br.includes(q) ||
+                                (row.source_file || "").toLowerCase().includes(q)
+                              );
+                            }
+                            return true;
+                          })
+                          .map((row, idx) => (
+                            <tr key={`${row.date}_${idx}`} className="hover:bg-slate-50">
+                              <td className="py-2.5 px-4 text-center font-mono text-slate-700">{row.date_br}</td>
+                              <td className="py-2.5 px-3 text-center">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                    row.origin === "RECEBIMENTO"
+                                      ? "bg-emerald-100 text-emerald-800"
+                                      : row.origin === "PAGAMENTO"
+                                      ? "bg-rose-100 text-rose-800"
+                                      : "bg-slate-100 text-slate-600"
+                                  }`}
+                                >
+                                  {row.origin}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4 text-slate-800 font-medium">{row.history}</td>
+                              <td
+                                className={`py-2.5 px-4 text-right font-mono font-bold ${
+                                  row.amount < 0
+                                    ? "text-rose-700"
+                                    : row.amount > 0
+                                    ? "text-emerald-700"
+                                    : "text-slate-600"
+                                }`}
+                              >
+                                {fmtMoney(row.amount)}
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto max-h-[520px]">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-900 text-white uppercase tracking-wider font-bold sticky top-0">
+                        <tr>
+                          <th className="py-2.5 px-4">HISTÓRICO</th>
+                          <th className="py-2.5 px-4 text-center w-28">DATA</th>
+                          <th className="py-2.5 px-4 text-right w-32">DÉBITO</th>
+                          <th className="py-2.5 px-4 text-right w-32">CRÉDITO</th>
+                          <th className="py-2.5 px-4 w-48">ARQUIVO ORIGEM</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {assocResult.consolidado
+                          .filter((row) => {
+                            if (!assocSearch.trim()) return true;
+                            const q = assocSearch.trim().toLowerCase();
+                            return (
+                              row.history.toLowerCase().includes(q) ||
+                              row.date_br.includes(q) ||
+                              row.source_file.toLowerCase().includes(q)
+                            );
+                          })
+                          .map((row, idx) => (
+                            <tr key={`${row.date}_${idx}`} className="hover:bg-slate-50">
+                              <td className="py-2.5 px-4 text-slate-800">{row.history}</td>
+                              <td className="py-2.5 px-4 text-center font-mono text-slate-700">{row.date_br}</td>
+                              <td className="py-2.5 px-4 text-right font-mono text-emerald-700">
+                                {row.debit ? fmtMoney(row.debit) : "—"}
+                              </td>
+                              <td className="py-2.5 px-4 text-right font-mono text-rose-700">
+                                {row.credit ? fmtMoney(row.credit) : "—"}
+                              </td>
+                              <td className="py-2.5 px-4 text-[11px] text-slate-500 truncate max-w-[200px]" title={row.source_file}>
+                                {row.source_file}
                               </td>
                             </tr>
                           ))}

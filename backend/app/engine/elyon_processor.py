@@ -214,9 +214,10 @@ def _extract_pagos_or_recebidos(
     Replicates VBA macro extraction on `Pagos` / `Recebidos`:
       - Col F (idx 5): Data Conciliação / Pagamento
       - Col H (idx 7): Proprietário
-      - Col M (idx 12): Conta
+      - Col M (idx 12): Conta / Histórico
       - Col G (idx 6): Título
       - Col J (idx 9): Corrigido (Valor)
+      - Col N (idx 13): Banco (used for multi-bank filtering)
     Falls back to header-name matching only if standard F/J columns have no data.
     """
     col_date = 5    # F
@@ -224,8 +225,26 @@ def _extract_pagos_or_recebidos(
     col_owner = 7   # H
     col_val = 9     # J
     col_acct = 12   # M
+    col_bank = 13   # N
 
-    def run_extract(c_date: int, c_owner: int, c_acct: int, c_title: int, c_val: int) -> List[Dict[str, Any]]:
+    def _detect_bank_col(default_col: int) -> int:
+        for hdr_row in rows[:15]:
+            norm_cells = [_norm_key(c) for c in hdr_row]
+            b_idx = next((i for i, c in enumerate(norm_cells) if c == "banco" or c.startswith("banco ")), None)
+            if b_idx is not None:
+                return b_idx
+        return default_col
+
+    resolved_bank_col = _detect_bank_col(col_bank)
+
+    def run_extract(
+        c_date: int,
+        c_owner: int,
+        c_acct: int,
+        c_title: int,
+        c_val: int,
+        c_bank: int,
+    ) -> List[Dict[str, Any]]:
         entries: List[Dict[str, Any]] = []
         for idx in range(1, len(rows)):  # VBA starts at row 2 (index 1)
             row = rows[idx]
@@ -239,6 +258,7 @@ def _extract_pagos_or_recebidos(
             owner = _clean_text(row[c_owner]) if (c_owner >= 0 and len(row) > c_owner) else ""
             acct = _clean_text(row[c_acct]) if (c_acct >= 0 and len(row) > c_acct) else ""
             title = _clean_text(row[c_title]) if (c_title >= 0 and len(row) > c_title) else ""
+            bank = _clean_text(row[c_bank]) if (c_bank >= 0 and len(row) > c_bank) else ""
 
             parts = [p for p in (owner, acct, title) if p]
             historico = f"{prefix} {' '.join(parts)}".strip() if parts else prefix
@@ -255,10 +275,11 @@ def _extract_pagos_or_recebidos(
                 "owner": owner,
                 "account": acct,
                 "title": title,
+                "bank": bank,
             })
         return entries
 
-    entries = run_extract(col_date, col_owner, col_acct, col_title, col_val)
+    entries = run_extract(col_date, col_owner, col_acct, col_title, col_val, resolved_bank_col)
     if entries:
         return entries
 
@@ -273,9 +294,10 @@ def _extract_pagos_or_recebidos(
             if det_val is None:
                 det_val = next((i for i, c in enumerate(norm_cells) if c == "valor" or "valor" in c), col_val)
             det_owner = next((i for i, c in enumerate(norm_cells) if "propriet" in c or "fornec" in c or "cliente" in c), -1)
-            det_acct = next((i for i, c in enumerate(norm_cells) if c == "conta" or "categoria" in c), -1)
+            det_acct = next((i for i, c in enumerate(norm_cells) if c == "conta" or "categoria" in c or "historic" in c), -1)
             det_title = next((i for i, c in enumerate(norm_cells) if "titulo" in c or "documento" in c or "nf" == c), -1)
-            return run_extract(det_date, det_owner, det_acct, det_title, det_val)
+            det_bank = next((i for i, c in enumerate(norm_cells) if c == "banco" or c.startswith("banco ")), -1)
+            return run_extract(det_date, det_owner, det_acct, det_title, det_val, det_bank)
 
     return entries
 
@@ -346,13 +368,77 @@ def build_elyon_result(
     pagos_entries: List[Dict[str, Any]],
     recebidos_entries: List[Dict[str, Any]],
     extrato_entries: List[Dict[str, Any]],
+    bank_filter: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Combines Pagos + Recebidos into sorted `Relatório`, and computes daily
     `Conferencia` (Valor Extrato vs Valor Relatório vs Diferença).
+    Detects all unique banks from Col N ('Banco') and optionally filters
+    Pagos & Recebidos to the user-selected bank.
     """
+    # 1. Summarize all available banks across Pagos + Recebidos before filtering
+    bank_stats: Dict[str, Dict[str, Any]] = {}
+    for entry in [*pagos_entries, *recebidos_entries]:
+        b_name = str(entry.get("bank") or "").strip()
+        if not b_name:
+            continue
+        b_key = _norm_key(b_name)
+        if b_key not in bank_stats:
+            bank_stats[b_key] = {
+                "name": b_name,
+                "count_pagos": 0,
+                "count_recebidos": 0,
+                "total_pagos": Decimal("0.00"),
+                "total_recebidos": Decimal("0.00"),
+            }
+        st = bank_stats[b_key]
+        if entry["origin"] == "PAGO":
+            st["count_pagos"] += 1
+            st["total_pagos"] += entry["amount_dec"]
+        else:
+            st["count_recebidos"] += 1
+            st["total_recebidos"] += entry["amount_dec"]
+
+    available_banks = [
+        {
+            "name": st["name"],
+            "count_pagos": st["count_pagos"],
+            "count_recebidos": st["count_recebidos"],
+            "count_total": st["count_pagos"] + st["count_recebidos"],
+            "total_pagos": float(st["total_pagos"].quantize(Decimal("0.01"))),
+            "total_recebidos": float(st["total_recebidos"].quantize(Decimal("0.01"))),
+            "total_net": float((st["total_recebidos"] + st["total_pagos"]).quantize(Decimal("0.01"))),
+        }
+        for st in sorted(bank_stats.values(), key=lambda x: x["name"].lower())
+    ]
+
+    # 2. Apply bank filter if requested
+    raw_filter = str(bank_filter or "").strip()
+    selected_bank: Optional[str] = None
+    needs_bank_selection = False
+    active_pagos = pagos_entries
+    active_recebidos = recebidos_entries
+
+    if raw_filter.upper() == "ALL":
+        selected_bank = "ALL"
+        needs_bank_selection = False
+    elif raw_filter:
+        norm_target = _norm_key(raw_filter)
+        matched_entry = bank_stats.get(norm_target)
+        selected_bank = matched_entry["name"] if matched_entry else raw_filter
+        active_pagos = [p for p in pagos_entries if _norm_key(p.get("bank", "")) == norm_target]
+        active_recebidos = [r for r in recebidos_entries if _norm_key(r.get("bank", "")) == norm_target]
+        needs_bank_selection = False
+    else:
+        if len(available_banks) == 1:
+            selected_bank = available_banks[0]["name"]
+            needs_bank_selection = False
+        elif len(available_banks) > 1:
+            selected_bank = None
+            needs_bank_selection = True
+
     relatorio = sorted(
-        [*pagos_entries, *recebidos_entries],
+        [*active_pagos, *active_recebidos],
         key=lambda item: (item["date"], 0 if item["origin"] == "RECEBIDO" else 1, item["history"]),
     )
 
@@ -390,8 +476,8 @@ def build_elyon_result(
             "status": "OK" if is_ok else "DIVERGENTE",
         })
 
-    total_pagos = sum((p["amount_dec"] for p in pagos_entries), Decimal("0.00")).quantize(Decimal("0.01"))
-    total_recebidos = sum((r["amount_dec"] for r in recebidos_entries), Decimal("0.00")).quantize(Decimal("0.01"))
+    total_pagos = sum((p["amount_dec"] for p in active_pagos), Decimal("0.00")).quantize(Decimal("0.01"))
+    total_recebidos = sum((r["amount_dec"] for r in active_recebidos), Decimal("0.00")).quantize(Decimal("0.01"))
     total_relatorio = (total_recebidos + total_pagos).quantize(Decimal("0.01"))
     total_extrato = sum(ext_by_date.values(), Decimal("0.00")).quantize(Decimal("0.01"))
     total_diferenca = (total_extrato - total_relatorio).quantize(Decimal("0.01"))
@@ -406,15 +492,19 @@ def build_elyon_result(
             "owner": r["owner"],
             "account": r["account"],
             "title": r["title"],
+            "bank": r.get("bank", ""),
         }
         for r in relatorio
     ]
 
     return {
         "company": "ELYON",
+        "selected_bank": selected_bank,
+        "needs_bank_selection": needs_bank_selection,
+        "available_banks": available_banks,
         "summary": {
-            "count_pagos": len(pagos_entries),
-            "count_recebidos": len(recebidos_entries),
+            "count_pagos": len(active_pagos),
+            "count_recebidos": len(active_recebidos),
             "count_relatorio": len(clean_relatorio),
             "count_extrato": len(extrato_entries),
             "total_pagos": float(total_pagos),
@@ -431,7 +521,7 @@ def build_elyon_result(
     }
 
 
-def process_elyon_workbook(workbook_path: str) -> Dict[str, Any]:
+def process_elyon_workbook(workbook_path: str, bank_filter: Optional[str] = None) -> Dict[str, Any]:
     """Processes a single .xlsm/.xlsx/.xls workbook containing Pagos, Recebidos and Extrato sheets."""
     sheets = _read_all_sheets(workbook_path)
     pagos_rows = _find_sheet_by_keywords(sheets, ("pago",))
@@ -451,13 +541,14 @@ def process_elyon_workbook(workbook_path: str) -> Dict[str, Any]:
     if not pagos_entries and not recebidos_entries and not extrato_entries:
         raise ValueError("Nenhum lançamento válido encontrado nas abas Pagos, Recebidos ou Extrato.")
 
-    return build_elyon_result(pagos_entries, recebidos_entries, extrato_entries)
+    return build_elyon_result(pagos_entries, recebidos_entries, extrato_entries, bank_filter=bank_filter)
 
 
 def process_elyon_separate_files(
     pagos_path: Optional[str] = None,
     recebidos_path: Optional[str] = None,
     extrato_path: Optional[str] = None,
+    bank_filter: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Processes up to 3 separate files (Pagos, Recebidos, Extrato) for ELYON."""
     pagos_entries: List[Dict[str, Any]] = []
@@ -488,7 +579,7 @@ def process_elyon_separate_files(
             "Verifique se as colunas F (Data) e J (Valor) em Pagos/Recebidos ou A (Data) e E (Valor) no Extrato estão preenchidas."
         )
 
-    return build_elyon_result(pagos_entries, recebidos_entries, extrato_entries)
+    return build_elyon_result(pagos_entries, recebidos_entries, extrato_entries, bank_filter=bank_filter)
 
 
 def export_elyon_to_excel(result: Dict[str, Any], out_path: str) -> str:

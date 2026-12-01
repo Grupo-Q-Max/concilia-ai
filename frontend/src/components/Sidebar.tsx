@@ -13,6 +13,8 @@ import {
   Landmark,
   FileSpreadsheet,
   X,
+  ChevronDown,
+  ChevronRight,
 } from "lucide-react";
 
 export type NavTab =
@@ -50,7 +52,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
 }) => {
   const [collapsed, setCollapsed] = React.useState(false);
+  const [conciliadorOpen, setConciliadorOpen] = React.useState(false);
   const isReceivable = accountType === "RECEIVABLE";
+  const isConciliadorTab = currentTab !== "bank" && currentTab !== "balancete";
 
   useEffect(() => {
     try {
@@ -58,6 +62,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
       if (saved === "1") setCollapsed(true);
     } catch {}
   }, []);
+
+  // Ao trocar para Módulo Bancário ou Mapa de Conciliação, recolhe automaticamente os subitens do Conciliador
+  useEffect(() => {
+    if (!isConciliadorTab) {
+      setConciliadorOpen(false);
+    }
+  }, [isConciliadorTab]);
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
@@ -74,16 +85,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
     onCloseMobile?.();
   };
 
-  // Opções principais do Conciliador Contábil (Razão)
-  const conciliadorItems = [
+  const handleClickPrimaryConciliador = () => {
+    if (currentTab === "composition") {
+      setConciliadorOpen((prev) => !prev);
+    } else {
+      setConciliadorOpen(true);
+      onSelectTab("composition");
+    }
+  };
+
+  // Sub-opções do Conciliador Contábil (abrem ao clicar em Composição Saldo Final)
+  const conciliadorSubItems = [
     { id: "dashboard", label: "Dashboard Financeiro", icon: LayoutDashboard },
-    {
-      id: "composition",
-      label: "Composição Saldo Final",
-      icon: Scale,
-      badge: counts.open + counts.divergences,
-      badgeColor: "bg-blue-100 text-blue-900",
-    },
     {
       id: "reconciled",
       label: "Notas Conciliadas",
@@ -115,6 +128,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     },
     { id: "history", label: "Histórico de Arquivos", icon: History },
   ];
+
+  const compositionBadge = counts.open + counts.divergences;
 
   // Opções separadas de Conciliação Bancária & Extratos
   const bankItems = [{ id: "bank", label: "Conciliação Bancária", icon: Landmark }];
@@ -164,37 +179,86 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <p className="px-3 text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">
             Conciliador Contábil
           </p>
-          {conciliadorItems.map((item) => {
-            const Icon = item.icon;
-            const isActive = currentTab === item.id;
-            return (
-              <button
-                key={item.id}
-                title={item.label}
-                aria-current={isActive ? "page" : undefined}
-                onClick={() => handleSelect(item.id as NavTab)}
-                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-                  isActive
-                    ? "bg-navy-900 text-white shadow-sm"
-                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+
+          {/* Item único principal: Composição Saldo Final (expande os demais ao clicar) */}
+          <button
+            type="button"
+            title="Composição Saldo Final (clique para abrir/recolher as telas do Conciliador)"
+            aria-expanded={conciliadorOpen}
+            aria-current={currentTab === "composition" ? "page" : undefined}
+            onClick={handleClickPrimaryConciliador}
+            className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+              currentTab === "composition" || (isConciliadorTab && !conciliadorOpen)
+                ? "bg-navy-900 text-white shadow-sm"
+                : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+            }`}
+          >
+            <div className="flex items-center space-x-3 min-w-0">
+              <Scale
+                className={`w-4 h-4 shrink-0 ${
+                  currentTab === "composition" || (isConciliadorTab && !conciliadorOpen)
+                    ? "text-blue-400"
+                    : "text-slate-500"
                 }`}
-              >
-                <div className="flex items-center space-x-3 min-w-0">
-                  <Icon className={`w-4 h-4 shrink-0 ${isActive ? "text-blue-400" : "text-slate-500"}`} />
-                  <span className="nav-label truncate">{item.label}</span>
-                </div>
-                {item.badge !== undefined && item.badge > 0 ? (
-                  <span
-                    className={`nav-count text-xs px-2 py-0.5 rounded-full font-mono font-bold shrink-0 ${
-                      isActive ? "bg-white/20 text-white" : item.badgeColor
+              />
+              <span className="nav-label truncate">Composição Saldo Final</span>
+            </div>
+            <div className="nav-count flex items-center space-x-1.5 shrink-0">
+              {compositionBadge > 0 && (
+                <span
+                  className={`text-xs px-2 py-0.5 rounded-full font-mono font-bold ${
+                    currentTab === "composition" || (isConciliadorTab && !conciliadorOpen)
+                      ? "bg-white/20 text-white"
+                      : "bg-blue-100 text-blue-900"
+                  }`}
+                >
+                  {compositionBadge}
+                </span>
+              )}
+              {conciliadorOpen ? (
+                <ChevronDown className="w-3.5 h-3.5 opacity-75" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 opacity-75" />
+              )}
+            </div>
+          </button>
+
+          {/* Sub-itens expandidos do Conciliador Contábil */}
+          {conciliadorOpen && !collapsed && (
+            <div className="ml-3 pl-2.5 border-l border-white/15 space-y-1 pt-1">
+              {conciliadorSubItems.map((item) => {
+                const Icon = item.icon;
+                const isActive = currentTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    title={item.label}
+                    aria-current={isActive ? "page" : undefined}
+                    onClick={() => handleSelect(item.id as NavTab)}
+                    className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs font-medium transition-colors ${
+                      isActive
+                        ? "bg-navy-900 text-white shadow-sm"
+                        : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
                     }`}
                   >
-                    {item.badge}
-                  </span>
-                ) : null}
-              </button>
-            );
-          })}
+                    <div className="flex items-center space-x-2.5 min-w-0">
+                      <Icon className={`w-3.5 h-3.5 shrink-0 ${isActive ? "text-blue-400" : "text-slate-500"}`} />
+                      <span className="nav-label truncate">{item.label}</span>
+                    </div>
+                    {item.badge !== undefined && item.badge > 0 ? (
+                      <span
+                        className={`nav-count text-[11px] px-1.5 py-0.5 rounded-full font-mono font-bold shrink-0 ${
+                          isActive ? "bg-white/20 text-white" : item.badgeColor
+                        }`}
+                      >
+                        {item.badge}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {/* SEPARADOR: MÓDULO DE CONCILIAÇÃO BANCÁRIA */}
           <div className="pt-3 mt-3 border-t border-white/10">

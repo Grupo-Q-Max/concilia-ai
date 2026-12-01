@@ -1076,6 +1076,17 @@ export interface ElyonRelatorioRow {
   owner: string;
   account: string;
   title: string;
+  bank?: string;
+}
+
+export interface ElyonAvailableBank {
+  name: string;
+  count_pagos: number;
+  count_recebidos: number;
+  count_total: number;
+  total_pagos: number;
+  total_recebidos: number;
+  total_net: number;
 }
 
 export interface ElyonConferenciaRow {
@@ -1089,6 +1100,9 @@ export interface ElyonConferenciaRow {
 
 export interface ElyonProcessResult {
   company: string;
+  selected_bank?: string | null;
+  needs_bank_selection?: boolean;
+  available_banks?: ElyonAvailableBank[];
   summary: {
     count_pagos: number;
     count_recebidos: number;
@@ -1112,12 +1126,14 @@ export async function processElyonBankFiles(params: {
   pagosFile?: File | null;
   recebidosFile?: File | null;
   extratoFile?: File | null;
+  bankFilter?: string | null;
 }): Promise<ElyonProcessResult> {
   const form = new FormData();
   if (params.workbookFile) form.append("workbook_file", params.workbookFile);
   if (params.pagosFile) form.append("pagos_file", params.pagosFile);
   if (params.recebidosFile) form.append("recebidos_file", params.recebidosFile);
   if (params.extratoFile) form.append("extrato_file", params.extratoFile);
+  if (params.bankFilter) form.append("bank_filter", params.bankFilter);
 
   const res = await authFetch(`${API_BASE}/bank/companies/elyon/process`, {
     method: "POST",
@@ -1149,6 +1165,79 @@ export async function exportElyonExcel(result: ElyonProcessResult): Promise<Blob
       if (parsed.detail) detail = parsed.detail;
     } catch {}
     throw new Error(detail || `Erro ao exportar planilha ELYON (HTTP ${res.status}).`);
+  }
+  return res.blob();
+}
+
+export interface AssociacoesTransformadoRow {
+  date: string;
+  date_br: string;
+  history: string;
+  amount: number;
+  origin: "RECEBIMENTO" | "PAGAMENTO" | "NEUTRO";
+  source_file?: string;
+}
+
+export interface AssociacoesConsolidadoRow {
+  history: string;
+  date: string;
+  date_br: string;
+  debit: number;
+  credit: number;
+  source_file: string;
+  source_sheet: string;
+}
+
+export interface AssociacoesProcessResult {
+  company: string;
+  summary: {
+    files_count: number;
+    count_total: number;
+    count_recebimentos: number;
+    count_pagamentos: number;
+    total_recebimentos: number;
+    total_pagamentos: number;
+    total_liquido: number;
+  };
+  files: { filename: string; sheets_read: number; rows_extracted: number }[];
+  transformado: AssociacoesTransformadoRow[];
+  consolidado: AssociacoesConsolidadoRow[];
+}
+
+export async function processAssociacoesBankFiles(files: File[]): Promise<AssociacoesProcessResult> {
+  const form = new FormData();
+  files.forEach((f) => form.append("files", f));
+
+  const res = await authFetch(`${API_BASE}/bank/companies/associacoes/process`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao processar extratos de Associações e Condomínio (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function exportAssociacoesExcel(result: AssociacoesProcessResult): Promise<Blob> {
+  const res = await authFetch(`${API_BASE}/bank/companies/associacoes/export-excel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(result),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao exportar planilha (HTTP ${res.status}).`);
   }
   return res.blob();
 }
