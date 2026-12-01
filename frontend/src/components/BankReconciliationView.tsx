@@ -87,6 +87,27 @@ export default function BankReconciliationView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
+  const [dragZone, setDragZone] = useState<string | null>(null);
+
+  const makeDropProps = (zone: string, onFile: (file: File) => void) => ({
+    onDragOver: (e: React.DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (dragZone !== zone) setDragZone(zone);
+    },
+    onDragLeave: (e: React.DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (dragZone === zone) setDragZone(null);
+    },
+    onDrop: (e: React.DragEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setDragZone(null);
+      const dropped = e.dataTransfer.files?.[0];
+      if (dropped) onFile(dropped);
+    },
+  });
 
   // ELYON specialized state
   const [elyonInputMode, setElyonInputMode] = useState<"workbook" | "separate">("workbook");
@@ -237,16 +258,21 @@ export default function BankReconciliationView({
     }
   };
 
-  const runElyonWithBank = async (bankFilter?: string | null) => {
+  const runElyonWithBank = async (
+    bankFilter?: string | null,
+    extratoOverride?: File | null
+  ) => {
     setError("");
     setSuccessMsg("");
+
+    const activeExtrato = extratoOverride !== undefined ? extratoOverride : elyonExtratoFile;
 
     if (elyonInputMode === "workbook" && !elyonWorkbookFile) {
       setError("Selecione a planilha ELYON (.xlsm, .xlsx ou .xls) com as abas Pagos, Recebidos e Extrato.");
       return;
     }
-    if (elyonInputMode === "separate" && !elyonPagosFile && !elyonRecebidosFile && !elyonExtratoFile) {
-      setError("Selecione pelo menos um arquivo (Pagos, Recebidos ou Extrato) para processar.");
+    if (elyonInputMode === "separate" && !elyonPagosFile && !elyonRecebidosFile) {
+      setError("Selecione pelo menos um arquivo (Pagos ou Recebidos) para iniciar.");
       return;
     }
 
@@ -258,16 +284,16 @@ export default function BankReconciliationView({
           : {
               pagosFile: elyonPagosFile,
               recebidosFile: elyonRecebidosFile,
-              extratoFile: elyonExtratoFile,
+              extratoFile: activeExtrato,
               bankFilter: bankFilter || undefined,
             }
       );
       setElyonResult(res);
-      setElyonSubTab("conferencia");
+      setElyonSubTab(activeExtrato || elyonInputMode === "workbook" ? "conferencia" : "relatorio");
 
       if (res.needs_bank_selection && (res.available_banks?.length || 0) > 1) {
         setSuccessMsg(
-          `Encontramos ${res.available_banks?.length} bancos diferentes nos arquivos. Escolha abaixo de qual banco deseja seguir a conferência!`
+          `Encontramos ${res.available_banks?.length} bancos diferentes nos arquivos. Selecione abaixo o banco desejado para anexar o extrato correspondente.`
         );
       } else {
         const bankLabel =
@@ -276,9 +302,19 @@ export default function BankReconciliationView({
             : res.selected_bank === "ALL"
             ? " (Todos os bancos)"
             : "";
-        setSuccessMsg(
-          `Relatório e Conferência ELYON${bankLabel} gerados! ${res.summary.count_relatorio} lançamentos consolidados (${res.summary.count_recebidos} recebidos e ${res.summary.count_pagos} pagos) em ${res.summary.days_total} data(s).`
-        );
+        if (activeExtrato && res.summary.count_extrato === 0) {
+          setError(
+            `O arquivo de extrato "${activeExtrato.name}" foi lido, mas nenhum lançamento com data e valor foi reconhecido. Verifique se o arquivo possui colunas de Data e Valor (ou Crédito/Débito).`
+          );
+        } else if (activeExtrato) {
+          setSuccessMsg(
+            `Conferência ELYON${bankLabel} atualizada com o extrato "${activeExtrato.name}"! ${res.summary.count_extrato} lançamento(s) lido(s) do extrato e ${res.summary.count_relatorio} no relatório.`
+          );
+        } else {
+          setSuccessMsg(
+            `Relatório ELYON${bankLabel} carregado (${res.summary.count_recebidos} recebidos e ${res.summary.count_pagos} pagos). Agora anexe o Extrato deste banco abaixo para fazer a conferência dia a dia.`
+          );
+        }
       }
     } catch (err: any) {
       setError(err?.message || "Erro ao executar rotina ELYON.");
@@ -289,11 +325,20 @@ export default function BankReconciliationView({
 
   const handleProcessElyon = async (e: React.FormEvent) => {
     e.preventDefault();
-    await runElyonWithBank(null);
+    setElyonExtratoFile(null);
+    await runElyonWithBank(null, null);
   };
 
   const handleSelectElyonBank = async (bankName: string) => {
-    await runElyonWithBank(bankName);
+    // Ao escolher ou trocar de banco, limpa o extrato anterior para evitar cruzar extratos de bancos diferentes
+    setElyonExtratoFile(null);
+    await runElyonWithBank(bankName, null);
+  };
+
+  const handleAttachElyonExtrato = async (file: File | null) => {
+    setElyonExtratoFile(file);
+    if (!elyonResult || elyonResult.needs_bank_selection) return;
+    await runElyonWithBank(elyonResult.selected_bank || "ALL", file);
   };
 
   const handleExportElyonExcel = async () => {
@@ -559,18 +604,25 @@ export default function BankReconciliationView({
             <form onSubmit={handleRunReconciliation} className="space-y-4">
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 {/* Statement Input */}
-                <div className="rounded-xl border border-dashed border-slate-300 p-4 hover:border-blue-400">
+                <div
+                  {...makeDropProps("reconcile_statement", (f) => setStatementFile(f))}
+                  className={`rounded-xl border-2 border-dashed p-4 transition ${
+                    dragZone === "reconcile_statement"
+                      ? "border-blue-500 bg-blue-50/70"
+                      : "border-slate-300 hover:border-blue-400"
+                  }`}
+                >
                   <label className="block text-xs font-bold text-slate-700 mb-1">
                     1. Extrato Bancário (PDF, Excel ou CSV) *
                   </label>
                   <p className="text-[11px] text-slate-400 mb-2">
-                    Extratos Itaú, Bradesco, Santander, Banco do Brasil, CEF, etc.
+                    Arraste o arquivo aqui ou clique para selecionar (Itaú, Bradesco, Santander, BB, CEF, etc.).
                   </p>
                   <input
                     type="file"
                     accept=".pdf,.xlsx,.xls,.csv"
                     onChange={(e) => setStatementFile(e.target.files?.[0] || null)}
-                    className="block w-full text-xs text-slate-500 file:mr-3 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-blue-700 hover:file:bg-blue-100"
+                    className="block w-full text-xs text-slate-500 file:mr-3 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-blue-700 hover:file:bg-blue-100 cursor-pointer"
                   />
                   {statementFile && (
                     <p className="mt-2 text-xs font-bold text-blue-600 truncate">
@@ -580,7 +632,17 @@ export default function BankReconciliationView({
                 </div>
 
                 {/* Ledger Input */}
-                <div className="rounded-xl border border-dashed border-slate-300 p-4 hover:border-blue-400">
+                <div
+                  {...makeDropProps("reconcile_ledger", (f) => {
+                    setUseCurrentJob(false);
+                    setLedgerFile(f);
+                  })}
+                  className={`rounded-xl border-2 border-dashed p-4 transition ${
+                    dragZone === "reconcile_ledger"
+                      ? "border-blue-500 bg-blue-50/70"
+                      : "border-slate-300 hover:border-blue-400"
+                  }`}
+                >
                   <label className="block text-xs font-bold text-slate-700 mb-1">
                     2. Razão Contábil da Conta Bancária
                   </label>
@@ -595,26 +657,45 @@ export default function BankReconciliationView({
                         />
                         <span>Usar Razão já importado atualmente: <strong>{activeJobFilename || "Razão Ativo"}</strong></span>
                       </label>
-                      {!useCurrentJob && (
-                        <input
-                          type="file"
-                          accept=".xlsx,.xls,.csv"
-                          onChange={(e) => setLedgerFile(e.target.files?.[0] || null)}
-                          className="block w-full text-xs text-slate-500 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-100 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-200"
-                        />
+                      {!useCurrentJob ? (
+                        <>
+                          <p className="text-[11px] text-slate-400">
+                            Arraste a planilha do Razão aqui ou clique para selecionar.
+                          </p>
+                          <input
+                            type="file"
+                            accept=".xlsx,.xls,.csv"
+                            onChange={(e) => setLedgerFile(e.target.files?.[0] || null)}
+                            className="block w-full text-xs text-slate-500 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-100 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-200 cursor-pointer"
+                          />
+                        </>
+                      ) : (
+                        <p className="text-[11px] text-slate-400">
+                          Ou arraste outra planilha de Razão diretamente para este quadro.
+                        </p>
+                      )}
+                      {!useCurrentJob && ledgerFile && (
+                        <p className="mt-1 text-xs font-bold text-blue-600 truncate">
+                          ✓ {ledgerFile.name} ({(ledgerFile.size / 1024).toFixed(1)} KB)
+                        </p>
                       )}
                     </div>
                   ) : (
                     <>
                       <p className="text-[11px] text-slate-400 mb-2">
-                        Planilha do Razão da conta de Banco (1.1.1.02...)
+                        Arraste a planilha do Razão da conta de Banco (1.1.1.02...) ou clique para selecionar.
                       </p>
                       <input
                         type="file"
                         accept=".xlsx,.xls,.csv"
                         onChange={(e) => setLedgerFile(e.target.files?.[0] || null)}
-                        className="block w-full text-xs text-slate-500 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-100 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-200"
+                        className="block w-full text-xs text-slate-500 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-100 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-200 cursor-pointer"
                       />
+                      {ledgerFile && (
+                        <p className="mt-2 text-xs font-bold text-blue-600 truncate">
+                          ✓ {ledgerFile.name} ({(ledgerFile.size / 1024).toFixed(1)} KB)
+                        </p>
+                      )}
                     </>
                   )}
                 </div>
@@ -1037,13 +1118,20 @@ export default function BankReconciliationView({
             </p>
           </div>
 
-          <div className="border-2 border-dashed border-blue-200 bg-blue-50/30 rounded-2xl p-8 text-center space-y-4">
+          <div
+            {...makeDropProps("convert_pdf", (f) => setConvertFile(f))}
+            className={`border-2 border-dashed rounded-2xl p-8 text-center space-y-4 transition ${
+              dragZone === "convert_pdf"
+                ? "border-blue-500 bg-blue-100/50"
+                : "border-blue-200 bg-blue-50/30 hover:border-blue-400"
+            }`}
+          >
             <div className="w-12 h-12 rounded-xl bg-blue-100 text-blue-700 mx-auto flex items-center justify-center font-bold">
               <FileSpreadsheet className="w-6 h-6" />
             </div>
             <div>
               <p className="text-sm font-bold text-slate-800">
-                Selecione o Extrato Bancário em PDF
+                Arraste o Extrato Bancário em PDF aqui ou clique para selecionar
               </p>
               <p className="text-xs text-slate-500 mt-0.5">
                 Valores negativos para pagamentos, positivos para recebimentos e saldos diários preservados.
@@ -1200,7 +1288,7 @@ export default function BankReconciliationView({
                   }`}
                 >
                   <Layers className="h-3.5 w-3.5" />
-                  <span>3 Arquivos Separados</span>
+                  <span>Pagos e Recebidos</span>
                 </button>
               </div>
             </div>
@@ -1214,18 +1302,25 @@ export default function BankReconciliationView({
                 <strong className="text-slate-800">Recebidos:</strong> Col. F = Data • H/M/G = Histórico (<code className="bg-white px-1 rounded">RECEBIMENTO ...</code>) • J = Valor (+)
               </span>
               <span>
-                <strong className="text-slate-800">Extrato:</strong> Col. A = Data • Col. E = Valor (ou PDF bancário)
+                <strong className="text-slate-800">Extrato:</strong> {elyonInputMode === "separate" ? "anexado após selecionar o banco (Excel, CSV ou PDF)" : "Col. A = Data • Col. E = Valor (ou detecção automática)"}
               </span>
             </div>
 
             <form onSubmit={handleProcessElyon} className="space-y-4">
               {elyonInputMode === "workbook" ? (
-                <div className="rounded-xl border-2 border-dashed border-slate-300 p-6 hover:border-indigo-400 transition bg-slate-50/40">
+                <div
+                  {...makeDropProps("elyon_workbook", (f) => setElyonWorkbookFile(f))}
+                  className={`rounded-xl border-2 border-dashed p-6 transition ${
+                    dragZone === "elyon_workbook"
+                      ? "border-indigo-500 bg-indigo-50/70"
+                      : "border-slate-300 hover:border-indigo-400 bg-slate-50/40"
+                  }`}
+                >
                   <label className="block text-xs font-bold text-slate-800 mb-1">
                     Planilha ELYON (.xlsm, .xlsx ou .xls) com abas Pagos, Recebidos e Extrato *
                   </label>
                   <p className="text-[11px] text-slate-500 mb-3">
-                    Ex.: <code className="bg-white px-1.5 py-0.5 rounded border border-slate-200">EDIÇÃO EXTRATO TESTE.xlsm</code> — o sistema lê automaticamente as abas <strong>Pagos</strong>, <strong>Recebidos</strong> e <strong>Extrato</strong>.
+                    Arraste o arquivo aqui ou clique para selecionar (ex.: <code className="bg-white px-1.5 py-0.5 rounded border border-slate-200">EDIÇÃO EXTRATO TESTE.xlsm</code>).
                   </p>
                   <input
                     type="file"
@@ -1241,14 +1336,21 @@ export default function BankReconciliationView({
                   )}
                 </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {/* Slot 1: Pagos */}
-                  <div className="rounded-xl border border-dashed border-slate-300 p-4 hover:border-indigo-400 transition">
+                  <div
+                    {...makeDropProps("elyon_pagos", (f) => setElyonPagosFile(f))}
+                    className={`rounded-xl border-2 border-dashed p-4 transition ${
+                      dragZone === "elyon_pagos"
+                        ? "border-rose-500 bg-rose-50/70"
+                        : "border-slate-300 hover:border-indigo-400"
+                    }`}
+                  >
                     <label className="block text-xs font-bold text-slate-800 mb-1">
                       1. Arquivo Pagos (.xlsx / .xls / .csv)
                     </label>
                     <p className="text-[11px] text-slate-400 mb-2">
-                      Lançamentos viram negativos com prefixo <code>PGTO</code>.
+                      Arraste o arquivo aqui ou clique para selecionar. Lançamentos viram negativos com prefixo <code>PGTO</code>.
                     </p>
                     <input
                       type="file"
@@ -1264,12 +1366,19 @@ export default function BankReconciliationView({
                   </div>
 
                   {/* Slot 2: Recebidos */}
-                  <div className="rounded-xl border border-dashed border-slate-300 p-4 hover:border-indigo-400 transition">
+                  <div
+                    {...makeDropProps("elyon_recebidos", (f) => setElyonRecebidosFile(f))}
+                    className={`rounded-xl border-2 border-dashed p-4 transition ${
+                      dragZone === "elyon_recebidos"
+                        ? "border-emerald-500 bg-emerald-50/70"
+                        : "border-slate-300 hover:border-indigo-400"
+                    }`}
+                  >
                     <label className="block text-xs font-bold text-slate-800 mb-1">
                       2. Arquivo Recebidos (.xlsx / .xls / .csv)
                     </label>
                     <p className="text-[11px] text-slate-400 mb-2">
-                      Lançamentos entram positivos com prefixo <code>RECEBIMENTO</code>.
+                      Arraste o arquivo aqui ou clique para selecionar. Lançamentos entram positivos com prefixo <code>RECEBIMENTO</code>.
                     </p>
                     <input
                       type="file"
@@ -1280,27 +1389,6 @@ export default function BankReconciliationView({
                     {elyonRecebidosFile && (
                       <p className="mt-2 text-[11px] font-semibold text-emerald-700 truncate">
                         ✓ {elyonRecebidosFile.name}
-                      </p>
-                    )}
-                  </div>
-
-                  {/* Slot 3: Extrato */}
-                  <div className="rounded-xl border border-dashed border-slate-300 p-4 hover:border-indigo-400 transition">
-                    <label className="block text-xs font-bold text-slate-800 mb-1">
-                      3. Arquivo Extrato (.xlsx / .csv / .pdf)
-                    </label>
-                    <p className="text-[11px] text-slate-400 mb-2">
-                      Usado na aba Conferencia para comparar totais diários.
-                    </p>
-                    <input
-                      type="file"
-                      accept=".xlsx,.xls,.xlsm,.csv,.pdf"
-                      onChange={(e) => setElyonExtratoFile(e.target.files?.[0] || null)}
-                      className="block w-full text-xs text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-1.5 file:text-xs file:font-bold file:text-blue-700 hover:file:bg-blue-100 cursor-pointer"
-                    />
-                    {elyonExtratoFile && (
-                      <p className="mt-2 text-[11px] font-semibold text-emerald-700 truncate">
-                        ✓ {elyonExtratoFile.name}
                       </p>
                     )}
                   </div>
@@ -1319,7 +1407,13 @@ export default function BankReconciliationView({
                     ) : (
                       <UploadCloud className="h-4 w-4" />
                     )}
-                    <span>{elyonBusy ? "Processando ELYON..." : "Iniciar Relatório e Conferência"}</span>
+                    <span>
+                      {elyonBusy
+                        ? "Processando ELYON..."
+                        : elyonInputMode === "separate"
+                        ? "Carregar Pagos e Recebidos"
+                        : "Iniciar Relatório e Conferência"}
+                    </span>
                   </button>
 
                   {elyonResult && (
@@ -1365,7 +1459,7 @@ export default function BankReconciliationView({
                     De qual banco você deseja seguir a conferência?
                   </h4>
                   <p className="text-xs text-slate-600 mt-0.5">
-                    Identificamos <strong>{elyonResult.available_banks?.length} bancos diferentes</strong> na coluna <strong>Banco (Col. N)</strong> de Pagos e Recebidos. Selecione abaixo o banco correspondente ao Extrato enviado:
+                    Identificamos <strong>{elyonResult.available_banks?.length} bancos diferentes</strong> na coluna <strong>Banco (Col. N)</strong> de Pagos e Recebidos. Selecione abaixo o banco desejado para gerar o Relatório e habilitar o campo do Extrato correspondente:
                   </p>
                 </div>
               </div>
@@ -1456,6 +1550,83 @@ export default function BankReconciliationView({
                       </select>
                     </div>
                   )}
+                </div>
+              )}
+
+              {/* ETAPA 2 (Modo Pagos e Recebidos): Extrato habilitado após selecionar o banco */}
+              {elyonInputMode === "separate" && (
+                <div
+                  {...makeDropProps("elyon_extrato", (f) => void handleAttachElyonExtrato(f))}
+                  className={`rounded-2xl border-2 border-dashed p-5 transition ${
+                    dragZone === "elyon_extrato"
+                      ? "border-blue-500 bg-blue-50/80"
+                      : elyonExtratoFile
+                      ? "border-emerald-300 bg-emerald-50/40"
+                      : "border-blue-300 bg-blue-50/30 hover:border-blue-400"
+                  }`}
+                >
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center rounded-full bg-blue-600 px-2.5 py-0.5 text-[10px] font-black text-white">
+                          Passo 2 • Extrato Bancário
+                        </span>
+                        <h4 className="text-xs sm:text-sm font-black text-slate-900">
+                          Anexar Extrato de{" "}
+                          <span className="text-indigo-700">
+                            {elyonResult.selected_bank === "ALL"
+                              ? "Todos os bancos"
+                              : elyonResult.selected_bank || "Banco Selecionado"}
+                          </span>
+                        </h4>
+                      </div>
+                      <p className="text-[11px] text-slate-600">
+                        Arraste o extrato aqui ou clique para selecionar (<code>.xlsx</code>, <code>.xls</code>, <code>.csv</code> ou <code>.pdf</code>). O sistema identifica automaticamente as colunas de Data, Valor (ou Crédito/Débito) e ignora linhas de saldo.
+                      </p>
+                      {elyonExtratoFile && (
+                        <p className="text-xs font-bold text-emerald-700 flex items-center gap-1.5 pt-1">
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            Extrato carregado: {elyonExtratoFile.name} ({elyonResult.summary.count_extrato} lançamento(s) reconhecido(s))
+                          </span>
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <label className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-blue-700 transition cursor-pointer">
+                        {elyonBusy ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <UploadCloud className="h-4 w-4" />
+                        )}
+                        <span>{elyonExtratoFile ? "Trocar Extrato" : "Selecionar Extrato"}</span>
+                        <input
+                          type="file"
+                          accept=".xlsx,.xls,.xlsm,.csv,.pdf"
+                          disabled={elyonBusy}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0] || null;
+                            e.target.value = "";
+                            if (f) void handleAttachElyonExtrato(f);
+                          }}
+                          className="hidden"
+                        />
+                      </label>
+
+                      {elyonExtratoFile && (
+                        <button
+                          type="button"
+                          disabled={elyonBusy}
+                          onClick={() => void handleAttachElyonExtrato(null)}
+                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition cursor-pointer disabled:opacity-50"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          <span>Remover</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
               )}
               {/* KPIs */}

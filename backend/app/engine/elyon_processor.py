@@ -406,21 +406,102 @@ def _extract_pagos_or_recebidos(
     return entries
 
 
+_EXTRATO_SKIP_PREFIXES = (
+    "saldo anterior",
+    "saldo inicial",
+    "saldo final",
+    "saldo do dia",
+    "saldo total",
+    "saldo disponivel",
+    "saldo em ",
+    "s a l d o",
+    "total",
+    "subtotal",
+)
+
+
+def _is_extrato_non_tx_row(row: List[Any], hist_col: int = -1) -> bool:
+    """Returns True for balance summary / total / internal auto-application rows that must not be summed."""
+    texts: List[str] = []
+    if hist_col >= 0 and len(row) > hist_col and row[hist_col] is not None:
+        texts.append(_norm_key(row[hist_col]))
+    else:
+        for cell in row:
+            if isinstance(cell, str) and cell.strip():
+                texts.append(_norm_key(cell))
+
+    for t in texts:
+        if not t:
+            continue
+        if t == "saldo" or any(t.startswith(p) for p in _EXTRATO_SKIP_PREFIXES):
+            return True
+        if ("aplic aut" in t or "res/apl aplic" in t or "resg aut" in t) and not any(
+            k in t for k in ("rend", "juros", "irrf", "iof")
+        ):
+            return True
+    return False
+
+
+def _parse_extrato_value(raw_val: Any, dc_flag: Any = None) -> Optional[Decimal]:
+    """Parses a bank statement amount, honoring trailing D/C indicators or a separate D/C column."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    s_raw = str(raw_val).replace("\xa0", " ").strip()
+    if not s_raw:
+        return None
+
+    # Handle trailing D / C / DB / CR markers inside the value cell itself (e.g. "1.234,56 D")
+    inline_sign: Optional[int] = None
+    m_dc = re.match(r"^(.*?)\s*([DC]|DB|CR)\s*$", s_raw, flags=re.IGNORECASE)
+    if m_dc and m_dc.group(1).strip():
+        tag = m_dc.group(2).upper()
+        s_clean = m_dc.group(1).strip()
+        parsed_inline = _parse_number(s_clean)
+        if parsed_inline is not None:
+            inline_sign = -1 if tag in ("D", "DB") else 1
+            num = parsed_inline
+        else:
+            num = _parse_number(raw_val)
+    else:
+        num = _parse_number(raw_val)
+
+    if num is None:
+        return None
+
+    if inline_sign is not None:
+        num = -abs(num) if inline_sign < 0 else abs(num)
+    elif dc_flag is not None:
+        flag = _norm_key(dc_flag)
+        if flag in ("d", "deb", "debito", "db", "saida", "-"):
+            num = -abs(num)
+        elif flag in ("c", "cred", "credito", "cr", "entrada", "+"):
+            num = abs(num)
+
+    return num
+
+
 def _extract_extrato_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
     """
-    Replicates VBA macro extraction on `Extrato`:
-      - Col A (idx 0): Data
-      - Col E (idx 4): Valor
-    Falls back to header detection ('Data' + 'Valor') if Col A/E yield nothing.
+    Extracts bank statement rows robustly across Brazilian bank exports:
+      1. Detects header row dynamically (Data + Valor, or Data + Crédito/Débito, ignoring Saldo columns)
+         and skips summary/balance lines (SALDO ANTERIOR, SALDO DO DIA, TOTAL, APLIC AUT MAIS).
+      2. Falls back to the classic ELYON macro layout (Col A = Data, Col E = Valor) when no
+         explicit header row is detected.
     """
-    def run_extract(c_date: int, c_val: int) -> List[Dict[str, Any]]:
+    if not rows:
+        return []
+
+    def _run_single_val(start_idx: int, c_date: int, c_val: int, c_hist: int = -1, c_dc: int = -1) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
-        for idx in range(1, len(rows)):
+        for idx in range(start_idx, len(rows)):
             row = rows[idx]
             if not row or len(row) <= max(c_date, c_val):
                 continue
+            if _is_extrato_non_tx_row(row, c_hist):
+                continue
             d_val = _parse_date(row[c_date])
-            n_val = _parse_number(row[c_val])
+            dc_flag = row[c_dc] if (c_dc >= 0 and len(row) > c_dc) else None
+            n_val = _parse_extrato_value(row[c_val], dc_flag)
             if d_val is None or n_val is None:
                 continue
             amt_q = n_val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -432,29 +513,150 @@ def _extract_extrato_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
             })
         return out
 
-    entries = run_extract(0, 4)
+    def _run_credit_debit(start_idx: int, c_date: int, c_cred: int, c_deb: int, c_hist: int = -1) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for idx in range(start_idx, len(rows)):
+            row = rows[idx]
+            if not row or len(row) <= c_date:
+                continue
+            if _is_extrato_non_tx_row(row, c_hist):
+                continue
+            d_val = _parse_date(row[c_date])
+            if d_val is None:
+                continue
+            cred_raw = row[c_cred] if (c_cred >= 0 and len(row) > c_cred) else None
+            deb_raw = row[c_deb] if (c_deb >= 0 and len(row) > c_deb) else None
+            c_num = _parse_number(cred_raw)
+            d_num = _parse_number(deb_raw)
+            if c_num is None and d_num is None:
+                continue
+            c_dec = c_num if c_num is not None else Decimal("0.00")
+            d_dec = d_num if d_num is not None else Decimal("0.00")
+            # Bank statement convention: Crédito = inflow (+), Débito = outflow (-)
+            if c_dec != 0 and d_dec == 0:
+                net = c_dec
+            elif d_dec != 0 and c_dec == 0:
+                net = -abs(d_dec)
+            else:
+                net = c_dec - abs(d_dec)
+            amt_q = net.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            out.append({
+                "date": d_val.isoformat(),
+                "date_br": d_val.strftime("%d/%m/%Y"),
+                "amount": float(amt_q),
+                "amount_dec": amt_q,
+            })
+        return out
+
+    # 1. Dynamic header detection across the first 50 rows (handles Itaú, BB, Bradesco, Santander, CEF, etc.)
+    for hdr_idx, row in enumerate(rows[:50]):
+        if not row:
+            continue
+        norm_cells = [_norm_key(c) for c in row]
+        det_date = next(
+            (i for i, c in enumerate(norm_cells) if c == "data" or c.startswith("data ") or c in ("dt", "dt.", "data/hora")),
+            None,
+        )
+        if det_date is None:
+            continue
+
+        det_hist = next(
+            (
+                i
+                for i, c in enumerate(norm_cells)
+                if i != det_date
+                and any(k in c for k in ("lancamento", "historic", "descri", "moviment", "detalhe", "operacao"))
+                and "valor" not in c
+                and "saldo" not in c
+            ),
+            -1,
+        )
+        det_dc = next(
+            (
+                i
+                for i, c in enumerate(norm_cells)
+                if c in ("d/c", "dc", "c/d", "sinal", "natureza", "tipo")
+            ),
+            -1,
+        )
+        det_val = next(
+            (
+                i
+                for i, c in enumerate(norm_cells)
+                if ("valor" in c or c in ("vlr", "vlr.", "quantia", "montante"))
+                and "saldo" not in c
+                and "credito" not in c
+                and "debito" not in c
+            ),
+            None,
+        )
+        det_cred = next(
+            (
+                i
+                for i, c in enumerate(norm_cells)
+                if ("credito" in c or "entrada" in c or c in ("cred", "cred."))
+                and "saldo" not in c
+            ),
+            None,
+        )
+        det_deb = next(
+            (
+                i
+                for i, c in enumerate(norm_cells)
+                if ("debito" in c or "saida" in c or c in ("deb", "deb."))
+                and "saldo" not in c
+            ),
+            None,
+        )
+
+        if det_val is not None:
+            entries = _run_single_val(hdr_idx + 1, det_date, det_val, det_hist, det_dc)
+            if entries:
+                return entries
+        if det_cred is not None or det_deb is not None:
+            entries = _run_credit_debit(
+                hdr_idx + 1,
+                det_date,
+                det_cred if det_cred is not None else -1,
+                det_deb if det_deb is not None else -1,
+                det_hist,
+            )
+            if entries:
+                return entries
+
+    # 2. Classic ELYON macro fallback: Col A (0) = Data, Col E (4) = Valor
+    entries = _run_single_val(1, 0, 4)
     if entries:
         return entries
 
-    # Fallback: detect Data & Valor columns by header
-    for row in rows[:20]:
-        norm_cells = [_norm_key(c) for c in row]
-        if any("data" in c for c in norm_cells) and any("valor" in c for c in norm_cells):
-            det_d = next((i for i, c in enumerate(norm_cells) if "data" in c), 0)
-            det_v = next((i for i, c in enumerate(norm_cells) if "valor" in c), 4)
-            return run_extract(det_d, det_v)
+    # 3. Last-resort positional scan: find first column with valid dates and first numeric non-balance column
+    for c_date in range(min(4, max((len(r) for r in rows[:30]), default=0))):
+        dated_rows = [r for r in rows[1:60] if len(r) > c_date and _parse_date(r[c_date]) is not None]
+        if len(dated_rows) < 2:
+            continue
+        max_cols = max((len(r) for r in dated_rows), default=0)
+        for c_val in range(max_cols):
+            if c_val == c_date:
+                continue
+            num_hits = sum(1 for r in dated_rows if len(r) > c_val and _parse_extrato_value(r[c_val]) is not None)
+            if num_hits >= max(2, len(dated_rows) // 2):
+                entries = _run_single_val(1, c_date, c_val)
+                if entries:
+                    return entries
 
-    return entries
+    return []
 
 
 def _extract_extrato_from_pdf(pdf_path: str) -> List[Dict[str, Any]]:
-    """Optional convenience: parses a bank statement PDF via existing bank_reconciler."""
-    from app.engine.bank_reconciler import parse_bank_statement
+    """Parses a bank statement PDF via app.engine.bank_extractor.parse_bank_statement_file."""
+    from app.engine.bank_extractor import parse_bank_statement_file
 
-    parsed = parse_bank_statement(pdf_path)
+    parsed = parse_bank_statement_file(pdf_path)
     out: List[Dict[str, Any]] = []
     for tx in parsed.get("transactions", []):
-        d_val = _parse_date(tx.get("date"))
+        if tx.get("internal"):
+            continue
+        d_val = _parse_date(tx.get("trans_date") or tx.get("date"))
         n_val = _parse_number(tx.get("amount"))
         if d_val is None or n_val is None:
             continue
@@ -674,8 +876,14 @@ def process_elyon_separate_files(
             extrato_entries = _extract_extrato_from_pdf(extrato_path)
         else:
             s_ext = _read_all_sheets(extrato_path)
-            rows = _find_sheet_by_keywords(s_ext, ("extrato",)) or next(iter(s_ext.values()), [])
-            extrato_entries = _extract_extrato_rows(rows)
+            preferred = _find_sheet_by_keywords(s_ext, ("extrato", "lancament", "moviment"))
+            if preferred is not None:
+                extrato_entries = _extract_extrato_rows(preferred)
+            if not extrato_entries:
+                for sheet_rows in s_ext.values():
+                    extrato_entries = _extract_extrato_rows(sheet_rows)
+                    if extrato_entries:
+                        break
 
     if not pagos_entries and not recebidos_entries and not extrato_entries:
         raise ValueError(
