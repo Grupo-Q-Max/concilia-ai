@@ -134,17 +134,20 @@ export const api = {
   },
 
   async getJobs() {
-    const res = await authFetch(`${API_BASE}/jobs`);
+    const res = await authFetch(`${API_BASE}/jobs`, { cache: "no-store" });
+    if (!res.ok) {
+      throw new Error(`Erro ao carregar documentos (HTTP ${res.status})`);
+    }
     return res.json();
   },
 
   async getSettings() {
-    const res = await fetch(`${API_BASE}/settings`);
+    const res = await authFetch(`${API_BASE}/settings`);
     return res.json();
   },
 
   async updateSettings(settings: any) {
-    const res = await fetch(`${API_BASE}/settings`, {
+    const res = await authFetch(`${API_BASE}/settings`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(settings),
@@ -153,7 +156,7 @@ export const api = {
   },
 
   async reprocessJob(jobId: string) {
-    const res = await fetch(`${API_BASE}/reconciliation/${jobId}/reprocess`, {
+    const res = await authFetch(`${API_BASE}/reconciliation/${jobId}/reprocess`, {
       method: "POST",
     });
     return readSafeResponseV5(res, "Reprocessamento");
@@ -427,7 +430,7 @@ export const api = {
   },
 
   async getSummary(jobId: string) {
-    const res = await fetch(`${API_BASE}/reconciliation/${jobId}/summary`);
+    const res = await authFetch(`${API_BASE}/reconciliation/${jobId}/summary`, { cache: "no-store" });
     if (!res.ok) throw new Error("Erro ao carregar resumo");
     return res.json();
   },
@@ -437,7 +440,7 @@ export const api = {
     if (params?.trans_type) q.append("trans_type", params.trans_type);
     if (params?.status) q.append("status", params.status);
     if (params?.search) q.append("search", params.search);
-    const res = await fetch(`${API_BASE}/reconciliation/${jobId}/transactions?${q.toString()}`);
+    const res = await authFetch(`${API_BASE}/reconciliation/${jobId}/transactions?${q.toString()}`, { cache: "no-store" });
     return res.json();
   },
 
@@ -445,22 +448,22 @@ export const api = {
     const url = matchType 
       ? `${API_BASE}/reconciliation/${jobId}/reconciled?match_type=${matchType}`
       : `${API_BASE}/reconciliation/${jobId}/reconciled`;
-    const res = await fetch(url);
+    const res = await authFetch(url, { cache: "no-store" });
     return res.json();
   },
 
   async getOpen(jobId: string) {
-    const res = await fetch(`${API_BASE}/reconciliation/${jobId}/open`);
+    const res = await authFetch(`${API_BASE}/reconciliation/${jobId}/open`, { cache: "no-store" });
     return res.json();
   },
 
   async getDivergences(jobId: string) {
-    const res = await fetch(`${API_BASE}/reconciliation/${jobId}/divergences`);
+    const res = await authFetch(`${API_BASE}/reconciliation/${jobId}/divergences`, { cache: "no-store" });
     return res.json();
   },
 
   async getSupplierSummary(jobId: string) {
-    const res = await fetch(`${API_BASE}/reconciliation/${jobId}/supplier-summary`);
+    const res = await authFetch(`${API_BASE}/reconciliation/${jobId}/supplier-summary`, { cache: "no-store" });
     return res.json();
   },
 
@@ -477,7 +480,7 @@ export const api = {
       confirm_review?: boolean;
     }
   ) {
-    const res = await fetch(`${API_BASE}/reconciliation/${jobId}/manual-match`, {
+    const res = await authFetch(`${API_BASE}/reconciliation/${jobId}/manual-match`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -512,15 +515,21 @@ export const api = {
   },
 
   getTabExportUrl(jobId: string, tab: string) {
-    return `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/export/tab/${encodeURIComponent(tab)}`;
+    const token = getStoredAuthToken();
+    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+    return `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/export/tab/${encodeURIComponent(tab)}${qs}`;
   },
 
   getExcelExportUrl(jobId: string) {
-    return `${API_BASE}/reconciliation/${jobId}/export/excel`;
+    const token = getStoredAuthToken();
+    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+    return `${API_BASE}/reconciliation/${jobId}/export/excel${qs}`;
   },
 
   getPdfExportUrl(jobId: string) {
-    return `${API_BASE}/reconciliation/${jobId}/export/pdf`;
+    const token = getStoredAuthToken();
+    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+    return `${API_BASE}/reconciliation/${jobId}/export/pdf${qs}`;
   }
 };
 
@@ -529,7 +538,7 @@ export async function deleteHistory(jobId?: string) {
   const url = jobId
     ? `${API_BASE}/history/${encodeURIComponent(jobId)}`
     : `${API_BASE}/history`;
-  const response = await fetch(url, { method: "DELETE" });
+  const response = await authFetch(url, { method: "DELETE" });
   if (!response.ok) {
     let detail = "Não foi possível excluir o documento.";
     try {
@@ -580,7 +589,7 @@ export async function previewOpeningV5(
   if (typeof headerRow === "number") {
     form.append("header_row", String(headerRow));
   }
-  const res = await fetch(
+  const res = await authFetch(
     `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/opening/preview`,
     {
       method: "POST",
@@ -603,7 +612,7 @@ export async function validateOpeningV5(
   form.append("file", file);
   form.append("header_row", String(headerRow));
   form.append("mapping_json", JSON.stringify(mapping));
-  const res = await fetch(
+  const res = await authFetch(
     `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/opening/validate`,
     {
       method: "POST",
@@ -636,7 +645,7 @@ export async function attachOpening(
     body.append("column_mapping", JSON.stringify(mapping));
   }
 
-  const res = await fetch(
+  const res = await authFetch(
     `${API_BASE}/reconciliation/${encodeURIComponent(id)}/opening`,
     {
       method: "POST",
@@ -662,7 +671,7 @@ export async function getSmartSuggestions(
     if (params?.offset !== undefined) q.append("offset", String(params.offset));
 
     const qs = q.toString() ? `?${q.toString()}` : "";
-    const res = await fetch(
+    const res = await authFetch(
         `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/suggestions${qs}`,
         { cache: "no-store" }
     );
@@ -734,7 +743,7 @@ async function openingRequestV5(
   url: string,
   options?: RequestInit
 ) {
-  const res = await fetch(url, {
+  const res = await authFetch(url, {
     ...options,
     cache: "no-store"
   });
@@ -799,7 +808,7 @@ export async function undoReconciliationV5(
   origin: "CURRENT" | "OPENING",
   reason: string
 ) {
-  const res = await fetch(
+  const res = await authFetch(
     `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/undo-match`,
     {
       method: "POST",
@@ -839,7 +848,7 @@ export async function undoReconciliationV5(
 
 export async function getUndoHistoryV5(jobId: string) {
 
-  const res = await fetch(
+  const res = await authFetch(
     `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/undo-history`,
     {cache: "no-store"}
   );
@@ -1047,13 +1056,13 @@ export async function listBankReconciliations(): Promise<any[]> {
 }
 
 export async function getBankReconciliation(id: string): Promise<BankReconciliationReport> {
-  const res = await fetch(`${API_BASE}/bank/reconcile/${id}`);
+  const res = await authFetch(`${API_BASE}/bank/reconcile/${id}`, { cache: "no-store" });
   if (!res.ok) throw new Error("Erro ao buscar conciliação bancária.");
   return res.json();
 }
 
 export async function downloadBankReconciliationExcel(id: string): Promise<Blob> {
-  const res = await fetch(`${API_BASE}/bank/export-excel/${id}`);
+  const res = await authFetch(`${API_BASE}/bank/export-excel/${id}`);
   if (!res.ok) throw new Error("Erro ao exportar conciliação bancária.");
   return res.blob();
 }
@@ -1245,7 +1254,12 @@ export async function authFetch(url: string, init?: RequestInit): Promise<Respon
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  return fetch(url, { ...init, headers });
+  const res = await fetch(url, { ...init, headers });
+  if (res.status === 401 && typeof window !== "undefined") {
+    clearStoredAuth();
+    window.dispatchEvent(new Event("concilia-auth-expired"));
+  }
+  return res;
 }
 
 export async function loginUser(email: string, password: string): Promise<{ access_token: string; user: AuthUser }> {

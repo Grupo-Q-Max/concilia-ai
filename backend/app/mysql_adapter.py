@@ -19,6 +19,14 @@ def translate_query_mysql(sql: str) -> Tuple[str, bool]:
     if stripped.upper().startswith("PRAGMA"):
         return stripped, True
 
+    # Handle SQLite BEGIN IMMEDIATE -> MySQL START TRANSACTION
+    if stripped.upper() in ("BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "BEGIN DEFERRED"):
+        return "START TRANSACTION", False
+
+    # Handle SQLite CAST(... AS REAL) -> MySQL CAST(... AS DECIMAL(18,2))
+    if "REAL" in stripped.upper():
+        stripped = re.sub(r"\bAS\s+REAL\b", "AS DECIMAL(18,2)", stripped, flags=re.IGNORECASE)
+
     # Handle INSERT OR REPLACE
     if "INSERT OR REPLACE INTO" in stripped:
         stripped = stripped.replace("INSERT OR REPLACE INTO", "REPLACE INTO")

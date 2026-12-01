@@ -100,6 +100,22 @@ def get_optional_user(authorization: Optional[str] = Header(None)) -> Optional[D
     except HTTPException:
         return None
 
+
+def get_current_user_or_token(authorization: Optional[str] = None, token: Optional[str] = None) -> Dict[str, Any]:
+    """Resolves the authenticated user from either the Authorization header or ?token= query parameter."""
+    effective_auth = authorization or (f"Bearer {token}" if token else None)
+    return get_current_user(effective_auth)
+
+
+def assert_job_owner(conn, job_id: str, user: Dict[str, Any]):
+    """Ensures the requested job exists and belongs strictly to the authenticated user."""
+    row = conn.execute("SELECT id, user_id FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Documento não encontrado.")
+    if row["user_id"] != user["id"]:
+        raise HTTPException(status_code=403, detail="Acesso negado: este documento pertence a outro usuário.")
+    return row
+
 def seed_default_users(conn: sqlite3.Connection):
     """Ensures Fernando and Rodrigo have admin accounts created on startup."""
     default_users = [

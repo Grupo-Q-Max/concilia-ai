@@ -27,10 +27,75 @@ class TestApiIntegration(unittest.TestCase):
         self.assertIn("cent_tolerance", data)
         self.assertIn("enable_exact_match", data)
 
+    def _login(self, email: str, password: str) -> dict:
+        res = self.client.post("/api/auth/login", json={"email": email, "password": password})
+        self.assertEqual(res.status_code, 200, res.text)
+        token = res.json()["access_token"]
+        return {"Authorization": f"Bearer {token}"}
+
     def test_bank_reconciliations_list_endpoint(self):
-        res = self.client.get("/api/bank/reconciliations")
+        # Unauthenticated must be rejected with 401
+        unauth = self.client.get("/api/bank/reconciliations")
+        self.assertEqual(unauth.status_code, 401)
+        # Authenticated succeeds
+        headers = self._login("fernando.sousa@grupoqmax.com.br", "QMax@2026")
+        res = self.client.get("/api/bank/reconciliations", headers=headers)
         self.assertEqual(res.status_code, 200)
         self.assertIsInstance(res.json(), list)
+
+    def test_strict_per_user_job_isolation(self):
+        from app.database import get_connection
+        import uuid
+
+        # Unauthenticated /api/jobs must be rejected
+        self.assertEqual(self.client.get("/api/jobs").status_code, 401)
+
+        headers_fernando = self._login("fernando.sousa@grupoqmax.com.br", "QMax@2026")
+        headers_rodrigo = self._login("rodrigo@grupoqmax.com.br", "QMax@2026")
+
+        job_f = f"iso_f_{uuid.uuid4().hex[:8]}"
+        job_r = f"iso_r_{uuid.uuid4().hex[:8]}"
+        job_null = f"iso_null_{uuid.uuid4().hex[:8]}"
+        conn = get_connection()
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO jobs (id, filename, file_path, created_at, company_name, user_id) VALUES (?, ?, ?, ?, ?, ?)",
+                    (job_f, "f.xlsx", "/tmp/f.xlsx", "2026-12-01T00:00:00", "EMP FERNANDO", "user_fernando_sousa_admin"),
+                )
+                conn.execute(
+                    "INSERT INTO jobs (id, filename, file_path, created_at, company_name, user_id) VALUES (?, ?, ?, ?, ?, ?)",
+                    (job_r, "r.xlsx", "/tmp/r.xlsx", "2026-12-01T00:00:01", "EMP RODRIGO", "user_rodrigo_penhalves_admin"),
+                )
+                conn.execute(
+                    "INSERT INTO jobs (id, filename, file_path, created_at, company_name, user_id) VALUES (?, ?, ?, ?, ?, NULL)",
+                    (job_null, "n.xlsx", "/tmp/n.xlsx", "2026-12-01T00:00:02", "EMP ORFAO"),
+                )
+
+            f_ids = [j["id"] for j in self.client.get("/api/jobs", headers=headers_fernando).json()]
+            r_ids = [j["id"] for j in self.client.get("/api/jobs", headers=headers_rodrigo).json()]
+
+            self.assertIn(job_f, f_ids)
+            self.assertNotIn(job_r, f_ids)
+            self.assertNotIn(job_null, f_ids)
+
+            self.assertIn(job_r, r_ids)
+            self.assertNotIn(job_f, r_ids)
+            self.assertNotIn(job_null, r_ids)
+
+            # Rodrigo cannot read or delete Fernando's job
+            self.assertEqual(
+                self.client.get(f"/api/reconciliation/{job_f}/summary", headers=headers_rodrigo).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.delete(f"/api/history/{job_f}", headers=headers_rodrigo).status_code,
+                403,
+            )
+        finally:
+            with conn:
+                conn.execute("DELETE FROM jobs WHERE id IN (?, ?, ?)", (job_f, job_r, job_null))
+            conn.close()
 
     def test_large_dataset_performance_benchmark(self):
         """

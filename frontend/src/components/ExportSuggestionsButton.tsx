@@ -14,7 +14,7 @@ import {
     Loader2
 } from "lucide-react";
 
-import { api } from "@/lib/api";
+import { api, authFetch } from "@/lib/api";
 
 type Props = {
     jobId: string;
@@ -69,7 +69,7 @@ export default function ExportSuggestionsButton({
 
         try {
 
-            const response = await fetch(
+            const response = await authFetch(
                 api.getTabExportUrl(jobId, tab),
                 {
                     method: "GET",

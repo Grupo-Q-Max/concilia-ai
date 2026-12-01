@@ -592,13 +592,16 @@ def update_system_settings(payload: Dict[str, Any]):
     }
 
 @router.post("/reconciliation/{job_id}/reprocess")
-def reprocess_job(job_id: str):
+def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
     # CONCILIA_V5_REPROCESS_SAFETY_30A4
     from decimal import Decimal
     import logging
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
 
     conn = get_connection()
     try:
+        assert_job_owner(conn, job_id, current_user)
         conn.execute("BEGIN IMMEDIATE")
         job_row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         if not job_row:
@@ -1011,6 +1014,9 @@ async def upload_and_process_ledger(
     Supports multi-file consolidation (e.g. 2 months or 2 branches together).
     """
     # CONCILIA_V5_IMPORT_CONFIRM_29D32
+    from app.auth import get_current_user
+    auth_user = get_current_user(authorization)
+
     from app.operations_security_v5 import validate_uploaded_file_v5
     import hashlib
     import re
@@ -1263,9 +1269,7 @@ async def upload_and_process_ledger(
         summary = reconcile_result["summary"]
         
         # 4. Save into Database
-        from app.auth import get_optional_user
-        auth_user = get_optional_user(authorization)
-        user_id = auth_user["id"] if auth_user else None
+        user_id = auth_user["id"]
 
         conn = get_connection()
         with conn:
@@ -1404,74 +1408,84 @@ async def upload_and_process_ledger(
 
 @router.get("/jobs")
 def list_jobs(authorization: Optional[str] = Header(None)):
-    from app.auth import get_optional_user
-    user = get_optional_user(authorization)
+    from app.auth import get_current_user
+    user = get_current_user(authorization)
     conn = get_connection()
-    if user and user.get("role") != "ADMIN":
+    try:
         rows = conn.execute(
-            "SELECT * FROM jobs WHERE user_id = ? OR user_id IS NULL ORDER BY created_at DESC", 
+            "SELECT * FROM jobs WHERE user_id = ? ORDER BY created_at DESC",
             (user["id"],)
         ).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC").fetchall()
-    jobs = [dict(r) for r in rows]
-    conn.close()
-    return jobs
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
 
 @router.get("/reconciliation/{job_id}/summary")
-def get_job_summary(job_id: str):
+def get_job_summary(job_id: str, authorization: Optional[str] = Header(None)):
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
     conn = get_connection()
-    job_row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-    if not job_row:
+    try:
+        assert_job_owner(conn, job_id, current_user)
+        job_row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if not job_row:
+            raise HTTPException(status_code=404, detail="Job não encontrado.")
+        job_data = dict(job_row)
+        
+        # Load summary & math audit
+        math_explanation = json.loads(job_data["math_explanation"]) if job_data["math_explanation"] else {}
+        meta = json.loads(job_data["metadata_json"]) if job_data["metadata_json"] else {}
+        summary = refresh_live_summary(conn, job_id, meta.get("summary", {}))
+        summary["composition_v3"] = current_composition(conn, job_data)
+
+        # CONCILIA_V5_CLOSING_29E4
+        from app.engine.closing_v5 import closing_summary_v5
+
+        summary["closing_v5"] = closing_summary_v5(
+            job_data, summary["composition_v3"]
+        )
+
+        
+        # Get counts
+        counts = conn.execute("""
+        SELECT 
+            status, COUNT(*) as cnt, SUM(CAST(amount AS REAL)) as total_amt
+        FROM transactions 
+        WHERE job_id = ?
+        GROUP BY status
+        """, (job_id,)).fetchall()
+        
+        # CONCILIA_V5_MONTHLY_29E3B
+        from app.engine.monthly_v5 import monthly_evolution_v5
+        monthly_evolution = monthly_evolution_v5(conn, job_id)
+        status_distribution = [dict(c) for c in counts]
+        
+        return {
+            "job": job_data,
+            "summary": summary,
+            "math_audit": math_explanation,
+            "status_distribution": status_distribution,
+            "monthly_evolution": monthly_evolution
+        }
+    finally:
         conn.close()
-        raise HTTPException(status_code=404, detail="Job não encontrado.")
-    job_data = dict(job_row)
-    
-    # Load summary & math audit
-    math_explanation = json.loads(job_data["math_explanation"]) if job_data["math_explanation"] else {}
-    meta = json.loads(job_data["metadata_json"]) if job_data["metadata_json"] else {}
-    summary = refresh_live_summary(conn, job_id, meta.get("summary", {}))
-    summary["composition_v3"] = current_composition(conn, job_data)
-
-    # CONCILIA_V5_CLOSING_29E4
-    from app.engine.closing_v5 import closing_summary_v5
-
-    summary["closing_v5"] = closing_summary_v5(
-        job_data, summary["composition_v3"]
-    )
-
-    
-    # Get counts
-    counts = conn.execute("""
-    SELECT 
-        status, COUNT(*) as cnt, SUM(CAST(amount AS REAL)) as total_amt
-    FROM transactions 
-    WHERE job_id = ?
-    GROUP BY status
-    """, (job_id,)).fetchall()
-    
-    # CONCILIA_V5_MONTHLY_29E3B
-    from app.engine.monthly_v5 import monthly_evolution_v5
-    monthly_evolution = monthly_evolution_v5(conn, job_id)
-    status_distribution = [dict(c) for c in counts]
-    
-    conn.close()
-    return {
-        "job": job_data,
-        "summary": summary,
-        "math_audit": math_explanation,
-        "status_distribution": status_distribution,
-        "monthly_evolution": monthly_evolution
-    }
 
 @router.get("/reconciliation/{job_id}/transactions")
 def get_transactions(
     job_id: str,
     trans_type: Optional[str] = None,
     status: Optional[str] = None,
-    search: Optional[str] = None
+    search: Optional[str] = None,
+    authorization: Optional[str] = Header(None)
 ):
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
     conn = get_connection()
+    try:
+        assert_job_owner(conn, job_id, current_user)
+    except HTTPException:
+        conn.close()
+        raise
     query = "SELECT * FROM transactions WHERE job_id = ?"
     params = [job_id]
     
@@ -1493,11 +1507,14 @@ def get_transactions(
     return items
 
 @router.get("/reconciliation/{job_id}/reconciled")
-def get_reconciled_pairs(job_id: str, match_type: Optional[str] = None):
+def get_reconciled_pairs(job_id: str, match_type: Optional[str] = None, authorization: Optional[str] = Header(None)):
     # CONCILIA_V5_REAL_STATUS
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
     conn = get_connection()
 
     try:
+        assert_job_owner(conn, job_id, current_user)
         query = """
             SELECT r.*,
                 i.remaining_amount AS invoice_remaining,
@@ -1582,10 +1599,13 @@ def get_reconciled_pairs(job_id: str, match_type: Optional[str] = None):
 
 
 @router.get("/reconciliation/{job_id}/open")
-def get_open_invoices(job_id: str):
+def get_open_invoices(job_id: str, authorization: Optional[str] = Header(None)):
     from app.engine.reconciler import v5_reference
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
     conn = get_connection()
     try:
+        assert_job_owner(conn, job_id, current_user)
         job = conn.execute("SELECT account_type FROM jobs WHERE id = ?", (job_id,)).fetchone()
         acc_type = job["account_type"] if job and "account_type" in job.keys() else "PAYABLE"
         inv_type = "DEBIT" if acc_type == "RECEIVABLE" else "CREDIT"
@@ -1608,10 +1628,13 @@ def get_open_invoices(job_id: str):
         conn.close()
 
 @router.get("/reconciliation/{job_id}/divergences")
-def get_divergences(job_id: str):
+def get_divergences(job_id: str, authorization: Optional[str] = Header(None)):
     from app.engine.reconciler import v5_reference
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
     conn = get_connection()
     try:
+        assert_job_owner(conn, job_id, current_user)
         job = conn.execute("SELECT account_type FROM jobs WHERE id = ?", (job_id,)).fetchone()
         acc_type = job["account_type"] if job and "account_type" in job.keys() else "PAYABLE"
         pay_type = "CREDIT" if acc_type == "RECEIVABLE" else "DEBIT"
@@ -1646,10 +1669,13 @@ def get_divergences(job_id: str):
         conn.close()
 
 @router.get("/reconciliation/{job_id}/supplier-summary")
-def get_supplier_summary(job_id: str):
+def get_supplier_summary(job_id: str, authorization: Optional[str] = Header(None)):
     from app.engine.full_snapshot_v5 import supplier_summary_v5
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
     conn = get_connection()
     try:
+        assert_job_owner(conn, job_id, current_user)
         rows = conn.execute(
             "SELECT * FROM transactions WHERE job_id = ?",
             (job_id,)
@@ -1660,12 +1686,14 @@ def get_supplier_summary(job_id: str):
         conn.close()
 
 @router.post("/reconciliation/{job_id}/manual-match")
-def manual_match(job_id: str, payload: ManualMatchRequest):
+def manual_match(job_id: str, payload: ManualMatchRequest, authorization: Optional[str] = Header(None)):
     from decimal import Decimal
     from fastapi import HTTPException
     from datetime import datetime
     import uuid
     import logging
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
 
     # CONCILIA_V5_MANUAL_SAFETY_30A3A
     from app.engine.manual_safety_v5 import (
@@ -1683,6 +1711,7 @@ def manual_match(job_id: str, payload: ManualMatchRequest):
     conn = get_connection()
 
     try:
+        assert_job_owner(conn, job_id, current_user)
         conn.execute("BEGIN IMMEDIATE")
 
         job_row = conn.execute(
@@ -2020,9 +2049,11 @@ def manual_match(job_id: str, payload: ManualMatchRequest):
 
 
 @router.get("/reconciliation/{job_id}/export/excel")
-def export_excel(job_id: str):
+def export_excel(job_id: str, token: Optional[str] = Query(None), authorization: Optional[str] = Header(None)):
 
     # CONCILIA_V5_FULL_EXCEL_ROUTE_25G
+    from app.auth import get_current_user_or_token, assert_job_owner
+    current_user = get_current_user_or_token(authorization, token)
 
     import logging
     import re
@@ -2046,6 +2077,7 @@ def export_excel(job_id: str):
     try:
 
         conn = get_connection()
+        assert_job_owner(conn, job_id, current_user)
 
         try:
 
@@ -2159,9 +2191,11 @@ def export_excel(job_id: str):
             conn.close()
 
 @router.get("/reconciliation/{job_id}/export/pdf")
-def export_pdf(job_id: str):
+def export_pdf(job_id: str, token: Optional[str] = Query(None), authorization: Optional[str] = Header(None)):
 
     # CONCILIA_V5_FULL_PDF_ROUTE_26_TURBO
+    from app.auth import get_current_user_or_token, assert_job_owner
+    current_user = get_current_user_or_token(authorization, token)
 
     import logging
     import re
@@ -2185,6 +2219,7 @@ def export_pdf(job_id: str):
     try:
 
         conn = get_connection()
+        assert_job_owner(conn, job_id, current_user)
 
         try:
 
@@ -2280,36 +2315,44 @@ def export_pdf(job_id: str):
             conn.close()
 
 
-# CONCILIA AI V2 - History management
+# CONCILIA AI V2 - History management (Strictly isolated per user)
 @router.delete("/history")
-def delete_history_v2():
+def delete_history_v2(authorization: Optional[str] = Header(None)):
+    from app.auth import get_current_user
+    current_user = get_current_user(authorization)
     conn = get_connection()
     try:
+        user_jobs = conn.execute("SELECT id FROM jobs WHERE user_id = ?", (current_user["id"],)).fetchall()
+        job_ids = [r["id"] for r in user_jobs]
         with conn:
-            conn.execute("DELETE FROM reconciliations")
-            try:
-                conn.execute("DELETE FROM opening_matches_v5")
-            except Exception:
-                pass
-            try:
-                conn.execute("DELETE FROM opening_compositions")
-            except Exception:
-                pass
-            try:
-                conn.execute("DELETE FROM audit_logs")
-            except Exception:
-                pass
-            conn.execute("DELETE FROM transactions")
-            conn.execute("DELETE FROM jobs")
-        return {"success": True}
+            for jid in job_ids:
+                conn.execute("DELETE FROM reconciliations WHERE job_id = ?", (jid,))
+                try:
+                    conn.execute("DELETE FROM opening_matches_v5 WHERE job_id = ?", (jid,))
+                except Exception:
+                    pass
+                try:
+                    conn.execute("DELETE FROM opening_compositions WHERE job_id = ?", (jid,))
+                except Exception:
+                    pass
+                try:
+                    conn.execute("DELETE FROM audit_logs WHERE job_id = ?", (jid,))
+                except Exception:
+                    pass
+                conn.execute("DELETE FROM transactions WHERE job_id = ?", (jid,))
+                conn.execute("DELETE FROM jobs WHERE id = ? AND user_id = ?", (jid, current_user["id"]))
+        return {"success": True, "deleted_count": len(job_ids)}
     finally:
         conn.close()
 
 
 @router.delete("/history/{job_id}")
-def delete_history_job_v2(job_id: str):
+def delete_history_job_v2(job_id: str, authorization: Optional[str] = Header(None)):
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
     conn = get_connection()
     try:
+        assert_job_owner(conn, job_id, current_user)
         with conn:
             conn.execute("DELETE FROM reconciliations WHERE job_id = ?", (job_id,))
             try:
@@ -2326,7 +2369,7 @@ def delete_history_job_v2(job_id: str):
                 pass
             conn.execute("DELETE FROM transactions WHERE job_id = ?", (job_id,))
             result = conn.execute(
-                "DELETE FROM jobs WHERE id = ?", (job_id,)
+                "DELETE FROM jobs WHERE id = ? AND user_id = ?", (job_id, current_user["id"])
             )
             if result.rowcount == 0:
                 raise HTTPException(
@@ -2341,8 +2384,11 @@ def delete_history_job_v2(job_id: str):
 async def opening_preview(
     job_id: str,
     file: UploadFile = File(...),
-    header_row: Optional[int] = Form(None)
+    header_row: Optional[int] = Form(None),
+    authorization: Optional[str] = Header(None)
 ):
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
     from app.operations_security_v5 import validate_uploaded_file_v5
     validate_uploaded_file_v5(file, allowed={".xls", ".xlsx", ".csv"})
     from app.engine.opening_import import inspect_opening_spreadsheet
@@ -2355,6 +2401,7 @@ async def opening_preview(
 
     conn = get_connection()
     try:
+        assert_job_owner(conn, job_id, current_user)
         job = conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
         if not job:
             raise HTTPException(404, f"Razão contábil base não encontrado no sistema (ID: {job_id}).")
@@ -2381,8 +2428,11 @@ async def opening_validate(
     job_id: str,
     file: UploadFile = File(...),
     header_row: int = Form(...),
-    mapping_json: str = Form(...)
+    mapping_json: str = Form(...),
+    authorization: Optional[str] = Header(None)
 ):
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
     from app.operations_security_v5 import validate_uploaded_file_v5
     validate_uploaded_file_v5(file, allowed={".xls", ".xlsx", ".csv"})
     from app.engine.opening_import import validate_opening_spreadsheet
@@ -2402,6 +2452,7 @@ async def opening_validate(
 
     conn = get_connection()
     try:
+        assert_job_owner(conn, job_id, current_user)
         job = conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
         if not job:
             raise HTTPException(404, f"Razão contábil base não encontrado no sistema (ID: {job_id}).")
@@ -2427,8 +2478,11 @@ async def attach_opening(
     job_id: str,
     file: UploadFile = File(...),
     header_row: Optional[int] = Form(None),
-    column_mapping: Optional[str] = Form(None)
+    column_mapping: Optional[str] = Form(None),
+    authorization: Optional[str] = Header(None)
 ):
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
     from app.operations_security_v5 import validate_uploaded_file_v5
     validate_uploaded_file_v5(file, allowed={".xls", ".xlsx", ".csv"})
     from app.engine.opening_import import read_opening
@@ -2440,6 +2494,7 @@ async def attach_opening(
 
     conn = get_connection()
     try:
+        assert_job_owner(conn, job_id, current_user)
         job = conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
         if not job:
             raise HTTPException(
@@ -2511,32 +2566,36 @@ async def attach_opening(
     finally: conn.close()
 
 @router.get('/reconciliation/{job_id}/export/tab/{tab}')
-def export_tab(job_id: str, tab: str):
+def export_tab(job_id: str, tab: str, token: Optional[str] = Query(None), authorization: Optional[str] = Header(None)):
+    from app.auth import get_current_user_or_token, assert_job_owner
+    effective_auth = authorization or (f"Bearer {token}" if token else None)
+    current_user = get_current_user_or_token(authorization, token)
     from app.engine.tab_export import make_workbook
     from fastapi.responses import StreamingResponse
     conn=get_connection()
     try:
+        assert_job_owner(conn, job_id, current_user)
         job=conn.execute('SELECT * FROM jobs WHERE id=?',(job_id,)).fetchone()
         if not job: raise HTTPException(404,'Documento inexistente')
         job=dict(job)
     finally: conn.close()
     if tab=='dashboard':
-        data=get_job_summary(job_id)
+        data=get_job_summary(job_id, authorization=effective_auth)
         summary=data['summary']
         sheets={'Resumo':[{'Empresa':job['company_name'],'Periodo':job['period'],'Saldo anterior':job['initial_balance'],'Debitos':job['total_debits'],'Creditos':job['total_credits'],'Saldo final':job['final_reported_balance'],**{k:v for k,v in summary.items() if not isinstance(v,(dict,list))}}], 'Evolucao mensal':data['monthly_evolution'],'Status':data['status_distribution']}
     elif tab=='composition':
-        c=get_job_summary(job_id)['summary']['composition_v3']
+        c=get_job_summary(job_id, authorization=effective_auth)['summary']['composition_v3']
         sheets={
             'Resumo': [{k:v for k,v in c.items()
                         if k not in ('rows','payment_details')}],
             'Composicao': c['rows'],
             'Detalhamento das Baixas': c['payment_details']
         }
-    elif tab=='reconciled': sheets={'Conciliados':get_reconciled_pairs(job_id)}
-    elif tab=='open': sheets={'Notas em aberto':get_open_invoices(job_id)}
+    elif tab=='reconciled': sheets={'Conciliados':get_reconciled_pairs(job_id, authorization=effective_auth)}
+    elif tab=='open': sheets={'Notas em aberto':get_open_invoices(job_id, authorization=effective_auth)}
     elif tab=='divergences':
-        d=get_divergences(job_id); sheets={'Divergencias':d['divergent_pairs'],'Debitos sem provisao':d['unmapped_debits']}
-    elif tab=='manual': sheets={'Notas pendentes':get_open_invoices(job_id),'Pagamentos pendentes':get_divergences(job_id)['unmapped_debits']}
+        d=get_divergences(job_id, authorization=effective_auth); sheets={'Divergencias':d['divergent_pairs'],'Debitos sem provisao':d['unmapped_debits']}
+    elif tab=='manual': sheets={'Notas pendentes':get_open_invoices(job_id, authorization=effective_auth),'Pagamentos pendentes':get_divergences(job_id, authorization=effective_auth)['unmapped_debits']}
 
     # CONCILIA_V5_SUGGESTION_EXPORT_24B
     elif tab == 'suggestions':
@@ -2648,8 +2707,8 @@ def export_tab(job_id: str, tab: str):
         finally:
             read_conn.close()
 
-    elif tab=='suppliers': sheets={'Fornecedores':get_supplier_summary(job_id)}
-    elif tab=='history': sheets={'Historico':[{k:j.get(k) for k in ('filename','company_name','cnpj','period','created_at','status','initial_balance','final_reported_balance')} for j in list_jobs()]}
+    elif tab=='suppliers': sheets={'Fornecedores':get_supplier_summary(job_id, authorization=effective_auth)}
+    elif tab=='history': sheets={'Historico':[{k:j.get(k) for k in ('filename','company_name','cnpj','period','created_at','status','initial_balance','final_reported_balance')} for j in list_jobs(authorization=effective_auth)]}
     else: raise HTTPException(400,'Aba desconhecida')
     return StreamingResponse(make_workbook(sheets),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="ConciliaAI_{tab}_{job_id[:8]}.xlsx"'})
 
@@ -2969,11 +3028,15 @@ def get_suggestions_v5(
     job_id: str,
     stage: Optional[int] = Query(None),
     limit: Optional[int] = Query(None),
-    offset: int = Query(0)
+    offset: int = Query(0),
+    authorization: Optional[str] = Header(None)
 ):
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
     conn = get_connection()
 
     try:
+        assert_job_owner(conn, job_id, current_user)
         job = conn.execute(
             "SELECT * FROM jobs WHERE id=?",
             (job_id,)
@@ -3073,7 +3136,9 @@ class OpeningApprovalV5(BaseModel):
 
 
 @router.get("/reconciliation/{job_id}/opening-suggestions")
-def get_opening_suggestions_v5(job_id: str):
+def get_opening_suggestions_v5(job_id: str, authorization: Optional[str] = Header(None)):
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
 
     from app.engine.opening_storage_v5 import (
         opening_suggestions,
@@ -3083,7 +3148,7 @@ def get_opening_suggestions_v5(job_id: str):
     conn = get_connection()
 
     try:
-
+        assert_job_owner(conn, job_id, current_user)
         conn.execute("BEGIN")
 
         job = conn.execute(
@@ -3137,8 +3202,11 @@ def get_opening_suggestions_v5(job_id: str):
 @router.post("/reconciliation/{job_id}/opening-approve")
 def approve_opening_v5(
     job_id: str,
-    payload: OpeningApprovalV5
+    payload: OpeningApprovalV5,
+    authorization: Optional[str] = Header(None)
 ):
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
 
     import logging
 
@@ -3149,7 +3217,7 @@ def approve_opening_v5(
     conn = get_connection()
 
     try:
-
+        assert_job_owner(conn, job_id, current_user)
         conn.execute("BEGIN IMMEDIATE")
 
         job = conn.execute(
@@ -3256,7 +3324,9 @@ class UndoMatchV5Request(BaseModel):
 
 
 @router.post("/reconciliation/{job_id}/undo-match")
-def undo_match_v5(job_id: str, payload: UndoMatchV5Request):
+def undo_match_v5(job_id: str, payload: UndoMatchV5Request, authorization: Optional[str] = Header(None)):
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
 
     import logging
 
@@ -3277,7 +3347,7 @@ def undo_match_v5(job_id: str, payload: UndoMatchV5Request):
     conn = get_connection()
 
     try:
-
+        assert_job_owner(conn, job_id, current_user)
         conn.execute("BEGIN IMMEDIATE")
 
         job = conn.execute(
@@ -3388,14 +3458,16 @@ def undo_match_v5(job_id: str, payload: UndoMatchV5Request):
 
 
 @router.get("/reconciliation/{job_id}/undo-history")
-def get_undo_history_v5(job_id: str):
+def get_undo_history_v5(job_id: str, authorization: Optional[str] = Header(None)):
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
 
     import json
 
     conn = get_connection()
 
     try:
-
+        assert_job_owner(conn, job_id, current_user)
         job = conn.execute(
             "SELECT id FROM jobs WHERE id=?",
             (job_id,)
@@ -3574,10 +3646,15 @@ async def bank_reconcile_endpoint(
     3. Pontos de atenção contábil e recomendações
     4. Posição final e laudo de conciliação
     """
+    from app.auth import get_current_user, assert_job_owner
+    auth_u = get_current_user(authorization)
+    b_user_id = auth_u["id"]
+
     from app.engine.bank_extractor import parse_bank_statement_file
     from app.engine.bank_reconciler import run_bank_reconciliation
     import tempfile
 
+    conn = None
     try:
         # 1. Process Bank Statement
         st_suffix = Path(statement_file.filename or "statement.pdf").suffix.lower()
@@ -3606,6 +3683,7 @@ async def bank_reconcile_endpoint(
         led_filename = ""
 
         if job_id:
+            assert_job_owner(conn, job_id, auth_u)
             job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not job:
                 raise HTTPException(404, "Razão contábil informado não encontrado.")
@@ -3670,9 +3748,6 @@ async def bank_reconcile_endpoint(
             or result.get("posicao_final", {}).get("status")
             or "CONCILIADO"
         )
-        from app.auth import get_optional_user
-        auth_u = get_optional_user(authorization)
-        b_user_id = auth_u["id"] if auth_u else None
 
         with conn:
             conn.execute("""
@@ -3703,51 +3778,67 @@ async def bank_reconcile_endpoint(
             status_code=400,
             detail=f"Falha no processamento da conciliação bancária: {str(exc)}"
         )
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 @router.get("/bank/reconciliations")
 def list_bank_reconciliations(authorization: Optional[str] = Header(None)):
-    from app.auth import get_optional_user
-    auth_u = get_optional_user(authorization)
+    from app.auth import get_current_user
+    auth_u = get_current_user(authorization)
     conn = get_connection()
-    if auth_u and auth_u.get("role") != "ADMIN":
+    try:
         rows = conn.execute("""
             SELECT id, job_id, user_id, company_name, bank_name, account_code, period,
                    statement_filename, ledger_filename, status, created_at
             FROM bank_reconciliations
-            WHERE user_id = ? OR user_id IS NULL
+            WHERE user_id = ?
             ORDER BY created_at DESC
             LIMIT 50
         """, (auth_u["id"],)).fetchall()
-    else:
-        rows = conn.execute("""
-            SELECT id, job_id, user_id, company_name, bank_name, account_code, period,
-                   statement_filename, ledger_filename, status, created_at
-            FROM bank_reconciliations
-            ORDER BY created_at DESC
-            LIMIT 50
-        """).fetchall()
-    return [dict(r) for r in rows]
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
 
 
 @router.get("/bank/reconcile/{reconcile_id}")
-def get_bank_reconciliation(reconcile_id: str):
+def get_bank_reconciliation(reconcile_id: str, authorization: Optional[str] = Header(None)):
+    from app.auth import get_current_user
+    auth_u = get_current_user(authorization)
     conn = get_connection()
-    row = conn.execute("SELECT * FROM bank_reconciliations WHERE id = ?", (reconcile_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Conciliação bancária não encontrada.")
-    return json.loads(row["result_json"])
+    try:
+        row = conn.execute("SELECT * FROM bank_reconciliations WHERE id = ?", (reconcile_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Conciliação bancária não encontrada.")
+        if row["user_id"] != auth_u["id"]:
+            raise HTTPException(403, "Acesso negado: esta conciliação pertence a outro usuário.")
+        return json.loads(row["result_json"])
+    finally:
+        conn.close()
 
 
 @router.get("/bank/export-excel/{reconcile_id}")
-def export_bank_reconciliation_excel_endpoint(reconcile_id: str):
+def export_bank_reconciliation_excel_endpoint(
+    reconcile_id: str,
+    token: Optional[str] = Query(None),
+    authorization: Optional[str] = Header(None)
+):
+    from app.auth import get_current_user_or_token
+    auth_u = get_current_user_or_token(authorization, token)
     conn = get_connection()
-    row = conn.execute("SELECT * FROM bank_reconciliations WHERE id = ?", (reconcile_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Conciliação bancária não encontrada.")
+    try:
+        row = conn.execute("SELECT * FROM bank_reconciliations WHERE id = ?", (reconcile_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Conciliação bancária não encontrada.")
+        if row["user_id"] != auth_u["id"]:
+            raise HTTPException(403, "Acesso negado: esta conciliação pertence a outro usuário.")
+        result_json_str = row["result_json"]
+    finally:
+        conn.close()
 
     from app.engine.bank_reconciler import export_bank_reconciliation_to_excel
-    data = json.loads(row["result_json"])
+    data = json.loads(result_json_str)
     out_filename = f"Conciliacao_Bancaria_{data.get('company_name', 'Empresa')[:30]}_{reconcile_id[:8]}.xlsx"
     out_filename = re.sub(r"[^A-Za-z0-9_.-]", "_", out_filename)
     out_path = EXPORT_DIR / out_filename

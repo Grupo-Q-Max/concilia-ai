@@ -26,7 +26,7 @@ import { UploadModal } from "@/components/UploadModal";
 import { SettingsModal } from "@/components/SettingsModal";
 import LoginView from "@/components/LoginView";
 import { UserManagementModal } from "@/components/UserManagementModal";
-import { api, deleteHistory, getStoredAuthUser, clearStoredAuth, AuthUser } from "@/lib/api";
+import { api, deleteHistory, getStoredAuthUser, getStoredAuthToken, clearStoredAuth, getMe, AuthUser } from "@/lib/api";
 import { Loader2, AlertCircle, FileSpreadsheet, History as HistoryIcon } from "lucide-react";
 
 export default function Home() {
@@ -56,39 +56,87 @@ export default function Home() {
   const [isAuditOpen, setIsAuditOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
+  const resetWorkspaceState = () => {
+    setJobs([]);
+    setActiveJobId(null);
+    setJobSummary(null);
+    setReconciledItems([]);
+    setOpenItems([]);
+    setDivergencesData({ divergent_pairs: [], unmapped_debits: [] });
+    setSupplierSummary([]);
+    setError(null);
+  };
+
   // Load jobs list
   const loadJobs = async () => {
     try {
       setLoading(true);
+      setError(null);
       const list = await api.getJobs();
       setJobs(list);
-      if (list.length > 0 && !activeJobId) {
-        setActiveJobId(list[0].id);
-      } else if (list.length === 0) {
+      if (list.length > 0) {
+        const stillExists = list.some((j: any) => j.id === activeJobId);
+        if (!activeJobId || !stillExists) {
+          setActiveJobId(list[0].id);
+        }
+      } else {
+        setActiveJobId(null);
+        setJobSummary(null);
+        setReconciledItems([]);
+        setOpenItems([]);
+        setDivergencesData({ divergent_pairs: [], unmapped_debits: [] });
+        setSupplierSummary([]);
         setLoading(false);
       }
     } catch (err: any) {
-      setError("Erro ao carregar histórico: certifique-se de que o backend FastAPI está em execução na porta 8000.");
+      setError("Erro ao carregar histórico: verifique sua sessão ou conexão com o servidor.");
       setLoading(false);
     }
   };
 
-  useEffect(() => {
-    const user = getStoredAuthUser();
-    if (user) {
-      setCurrentUser(user);
-      loadJobs();
-    }
-    setAuthChecked(true);
-  }, []);
-
   const handleLogout = () => {
     clearStoredAuth();
     setCurrentUser(null);
-    setJobs([]);
-    setActiveJobId(null);
-    setJobSummary(null);
+    resetWorkspaceState();
   };
+
+  useEffect(() => {
+    let active = true;
+    const validateSession = async () => {
+      const token = getStoredAuthToken();
+      const storedUser = getStoredAuthUser();
+      if (!token || !storedUser) {
+        clearStoredAuth();
+        if (active) setAuthChecked(true);
+        return;
+      }
+      try {
+        const liveUser = await getMe();
+        if (active) {
+          setCurrentUser(liveUser);
+          setAuthChecked(true);
+          loadJobs();
+        }
+      } catch {
+        clearStoredAuth();
+        if (active) {
+          setCurrentUser(null);
+          resetWorkspaceState();
+          setAuthChecked(true);
+        }
+      }
+    };
+    validateSession();
+
+    const onAuthExpired = () => {
+      handleLogout();
+    };
+    window.addEventListener("concilia-auth-expired", onAuthExpired);
+    return () => {
+      active = false;
+      window.removeEventListener("concilia-auth-expired", onAuthExpired);
+    };
+  }, []);
 
   const handleUploadSuccess = async (newJobId: string) => {
     await loadJobs();
@@ -298,6 +346,7 @@ export default function Home() {
     return (
       <LoginView
         onLoginSuccess={(user) => {
+          resetWorkspaceState();
           setCurrentUser(user);
           loadJobs();
         }}
