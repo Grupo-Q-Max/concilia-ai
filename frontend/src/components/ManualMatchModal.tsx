@@ -7,14 +7,9 @@ import {
   Check, 
   AlertCircle, 
   ArrowRight, 
-  Filter, 
-  Equal, 
-  Building2,
-  DollarSign,
   FileText,
-  ChevronDown,
-  ChevronUp,
-  Loader2
+  Loader2,
+  X
 } from "lucide-react";
 import { Transaction } from "@/lib/api";
 import { displayNf } from "@/components/SmartSuggestions";
@@ -42,8 +37,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
   const [selectedInv, setSelectedInv] = useState<string | null>(null);
   const [selectedPay, setSelectedPay] = useState<string | null>(null);
   
-  // Filtros
-  const [filterSameAmount, setFilterSameAmount] = useState(false);
+  // Filtros de busca manual
   const [searchInv, setSearchInv] = useState("");
   const [searchPay, setSearchPay] = useState("");
 
@@ -94,63 +88,44 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
     return num.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
   };
 
-  // Conjuntos de valores para o filtro de mesmo valor
-  const invoiceAmounts = useMemo(() => {
-    return new Set(openInvoices.map((i) => parseFloat(String(i.remaining_amount || i.amount || "0")).toFixed(2)));
-  }, [openInvoices]);
+  const matchesAmountQuery = (amtStr: string, query: string) => {
+    const normalizedQuery = query.replace(/\s+/g, "").replace(/\./g, "").replace(",", ".");
+    const brAmt = amtStr.replace(".", ",");
+    return amtStr.includes(query) || brAmt.includes(query) || (normalizedQuery.length > 0 && amtStr.includes(normalizedQuery));
+  };
 
-  const paymentAmounts = useMemo(() => {
-    return new Set(unmappedPayments.map((p) => parseFloat(String(p.remaining_amount || p.amount || "0")).toFixed(2)));
-  }, [unmappedPayments]);
-
-  // Valores comuns existentes em ambos os lados
-  const commonAmounts = useMemo(() => {
-    const common = new Set<string>();
-    invoiceAmounts.forEach((amt) => {
-      if (paymentAmounts.has(amt)) {
-        common.add(amt);
-      }
-    });
-    return common;
-  }, [invoiceAmounts, paymentAmounts]);
-
-  // Lista filtrada de Notas em Aberto
+  // Lista filtrada de Notas em Aberto (100% manual, sem sugestões automáticas)
   const filteredInvoices = useMemo(() => {
     return openInvoices.filter((inv) => {
       const amtStr = parseFloat(String(inv.remaining_amount || inv.amount || "0")).toFixed(2);
-      if (filterSameAmount && !commonAmounts.has(amtStr)) {
-        return false;
-      }
       if (searchInv) {
-        const q = searchInv.toLowerCase();
+        const q = searchInv.trim().toLowerCase();
         const nfVal = displayNf(inv.extracted_nf, inv.history);
         const matchesNf = (inv.extracted_nf && inv.extracted_nf.toLowerCase().includes(q)) || (nfVal && nfVal.toLowerCase().includes(q));
         const matchesSup = inv.extracted_supplier && inv.extracted_supplier.toLowerCase().includes(q);
         const matchesHist = inv.history && inv.history.toLowerCase().includes(q);
-        const matchesVal = amtStr.includes(q);
-        return matchesNf || matchesSup || matchesHist || matchesVal;
+        const matchesVal = matchesAmountQuery(amtStr, q);
+        return Boolean(matchesNf || matchesSup || matchesHist || matchesVal);
       }
       return true;
     });
-  }, [openInvoices, filterSameAmount, commonAmounts, searchInv]);
+  }, [openInvoices, searchInv]);
 
-  // Lista filtrada de Pagamentos Pendentes
+  // Lista filtrada de Pagamentos / Recebimentos Pendentes (100% manual, sem sugestões automáticas)
   const filteredPayments = useMemo(() => {
     return unmappedPayments.filter((pay) => {
       const amtStr = parseFloat(String(pay.remaining_amount || pay.amount || "0")).toFixed(2);
-      if (filterSameAmount && !commonAmounts.has(amtStr)) {
-        return false;
-      }
       if (searchPay) {
-        const q = searchPay.toLowerCase();
+        const q = searchPay.trim().toLowerCase();
         const matchesSup = pay.extracted_supplier && pay.extracted_supplier.toLowerCase().includes(q);
         const matchesHist = pay.history && pay.history.toLowerCase().includes(q);
-        const matchesVal = amtStr.includes(q);
-        return matchesSup || matchesHist || matchesVal;
+        const matchesVal = matchesAmountQuery(amtStr, q);
+        const matchesRow = String(pay.row_index || "").includes(q);
+        return Boolean(matchesSup || matchesHist || matchesVal || matchesRow);
       }
       return true;
     });
-  }, [unmappedPayments, filterSameAmount, commonAmounts, searchPay]);
+  }, [unmappedPayments, searchPay]);
 
   const invObj = openInvoices.find((i) => i.id === selectedInv);
   const payObj = unmappedPayments.find((p) => p.id === selectedPay);
@@ -195,13 +170,13 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
       );
 
       const approved = window.confirm(
-        "Confirmar conciliacao manual?\n\n" +
+        "Confirmar conciliação manual?\n\n" +
         "Saldo da nota: " +
         formatMoney(expectedInvoiceRemaining) +
-        "\nSaldo do pagamento: " +
+        (isReceivable ? "\nSaldo do recebimento: " : "\nSaldo do pagamento: ") +
         formatMoney(expectedPaymentRemaining) +
-        "\n\nA baixa sera limitada ao menor saldo.\n" +
-        "Confirme somente apos revisar os lancamentos."
+        "\n\nA baixa será limitada ao menor saldo.\n" +
+        "Confirme somente após revisar os lançamentos."
       );
 
       if (!approved) return;
@@ -232,16 +207,31 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
             <span className="p-1.5 bg-blue-100 text-blue-700 rounded-lg">
               <GitMerge className="w-5 h-5" />
             </span>
-            <span>Conciliação Manual Assistida</span>
+            <span>Conciliação Manual</span>
           </h3>
           <p className="text-xs text-slate-500 mt-1">
             {isReceivable
-              ? "Selecione uma nota/faturamento a receber e um recebimento pendente para efetuar a baixa manual controlada."
-              : "Selecione uma nota de provisão em aberto e um pagamento pendente para efetuar a baixa manual controlada."}
+              ? "Seleção livre sem sugestões automáticas: escolha manualmente uma nota a receber à esquerda e um recebimento à direita."
+              : "Seleção livre sem sugestões automáticas: escolha manualmente uma nota em aberto à esquerda e um pagamento à direita."}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {(selectedInv || selectedPay) && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedInv(null);
+                setSelectedPay(null);
+              }}
+              className="px-3 py-2 rounded-lg text-xs font-semibold flex items-center space-x-1.5 border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 transition"
+              title="Limpar os itens selecionados"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Limpar seleção</span>
+            </button>
+          )}
+
           {/* Botão de Exibição de Histórico Completo */}
           <button
             type="button"
@@ -255,25 +245,6 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
           >
             <FileText className="w-4 h-4" />
             <span>{showFullHistory ? "Histórico Resumido" : "Ler Histórico Completo"}</span>
-          </button>
-
-          {/* Botão de Filtro Rápido: Notas e Pagamentos com Mesmo Valor */}
-          <button
-            type="button"
-            onClick={() => setFilterSameAmount(!filterSameAmount)}
-            className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center space-x-2 border transition ${
-              filterSameAmount
-                ? "bg-blue-600 text-white border-blue-600 shadow-sm"
-                : "bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-300"
-            }`}
-          >
-            <Equal className="w-4 h-4" />
-            <span>Filtrar Mesmo Valor</span>
-            {commonAmounts.size > 0 && (
-              <span className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${filterSameAmount ? "bg-white text-blue-700" : "bg-blue-100 text-blue-800"}`}>
-                {commonAmounts.size} compatíveis
-              </span>
-            )}
           </button>
         </div>
       </div>
@@ -319,12 +290,10 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
           <div className="max-h-96 overflow-y-auto space-y-2 pr-1 border border-slate-200 rounded-lg p-2 bg-slate-50">
             {filteredInvoices.length === 0 ? (
               <div className="p-8 text-center text-slate-400 text-xs">
-                {filterSameAmount ? "Nenhuma nota com mesmo valor de pagamentos pendentes." : "Nenhuma nota em aberto encontrada."}
+                Nenhuma nota em aberto encontrada.
               </div>
             ) : (
               filteredInvoices.map((inv) => {
-                const amt = parseFloat(String(inv.remaining_amount || inv.amount || "0")).toFixed(2);
-                const hasMatchingPay = paymentAmounts.has(amt);
                 const isSelected = selectedInv === inv.id;
                 const isHistExpanded = showFullHistory || expandedHistories.has(inv.id);
 
@@ -334,16 +303,17 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                     onClick={() => handleSelectInvoice(inv.id)}
                     className={`p-3 rounded-lg border text-xs cursor-pointer transition relative ${
                       isSelected
-                        ? "bg-amber-100/90 border-amber-500 shadow-sm ring-1 ring-amber-500"
+                        ? "bg-amber-100/90 border-amber-500 shadow-sm ring-2 ring-amber-500"
                         : "bg-white border-slate-200 hover:border-amber-300"
                     }`}
                   >
                     <div className="flex justify-between font-bold text-slate-900">
                       <div className="flex items-center space-x-1.5">
                         <span className="text-blue-700 font-bold">NF {displayNf(inv.extracted_nf, inv.history)}</span>
-                        {hasMatchingPay && (
-                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
-                            Valor Compatível
+                        {isSelected && (
+                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-600 text-white inline-flex items-center gap-0.5">
+                            <Check className="w-2.5 h-2.5" />
+                            Selecionada
                           </span>
                         )}
                       </div>
@@ -351,18 +321,21 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                     </div>
 
                     <p className="text-[11px] text-slate-700 font-semibold truncate mt-1" title={inv.extracted_supplier}>
-                      {inv.extracted_supplier || "Sem fornecedor claro"}
+                      {inv.extracted_supplier || (isReceivable ? "Sem cliente identificado" : "Sem fornecedor claro")}
                     </p>
 
                     {/* Exibição do Histórico */}
                     {isHistExpanded ? (
-                      <div className="mt-1.5 p-2 rounded bg-amber-50 border border-amber-200 text-[11px] font-mono text-slate-800 break-words whitespace-pre-wrap select-text leading-relaxed">
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="mt-1.5 p-2 rounded bg-amber-50 border border-amber-200 text-[11px] font-mono text-slate-800 break-words whitespace-pre-wrap select-text leading-relaxed cursor-text"
+                      >
                         <div className="flex justify-between items-center text-[10px] text-amber-900 font-semibold mb-1">
                           <span>Data: {inv.trans_date} • Histórico Completo:</span>
                           <button
                             type="button"
                             onClick={(e) => toggleItemHistory(inv.id, e)}
-                            className="text-amber-700 hover:text-amber-950 font-bold underline"
+                            className="text-amber-700 hover:text-amber-950 font-bold underline cursor-pointer"
                           >
                             recolher
                           </button>
@@ -417,13 +390,11 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
             {filteredPayments.length === 0 ? (
               <div className="p-8 text-center text-slate-400 text-xs">
                 {isReceivable
-                  ? (filterSameAmount ? "Nenhum recebimento com valor idêntico às notas em aberto." : "Nenhum recebimento sem nota pendente.")
-                  : (filterSameAmount ? "Nenhum pagamento com valor idêntico às notas em aberto." : "Nenhum pagamento sem provisão pendente.")}
+                  ? "Nenhum recebimento sem nota pendente."
+                  : "Nenhum pagamento sem provisão pendente."}
               </div>
             ) : (
               filteredPayments.map((pay) => {
-                const amt = parseFloat(String(pay.remaining_amount || pay.amount || "0")).toFixed(2);
-                const hasMatchingInv = invoiceAmounts.has(amt);
                 const isSelected = selectedPay === pay.id;
                 const isHistExpanded = showFullHistory || expandedHistories.has(pay.id);
 
@@ -433,16 +404,17 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                     onClick={() => handleSelectPayment(pay.id)}
                     className={`p-3 rounded-lg border text-xs cursor-pointer transition relative ${
                       isSelected
-                        ? "bg-blue-100/90 border-blue-500 shadow-sm ring-1 ring-blue-500"
+                        ? "bg-blue-100/90 border-blue-500 shadow-sm ring-2 ring-blue-500"
                         : "bg-white border-slate-200 hover:border-blue-300"
                     }`}
                   >
                     <div className="flex justify-between font-bold text-slate-900">
                       <div className="flex items-center space-x-1.5">
                         <span className="text-slate-800 font-bold">Lançamento #{pay.row_index}</span>
-                        {hasMatchingInv && (
-                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
-                            Valor Compatível
+                        {isSelected && (
+                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-blue-600 text-white inline-flex items-center gap-0.5">
+                            <Check className="w-2.5 h-2.5" />
+                            Selecionado
                           </span>
                         )}
                       </div>
@@ -450,18 +422,21 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                     </div>
 
                     <p className="text-[11px] text-slate-700 font-semibold truncate mt-1" title={pay.extracted_supplier}>
-                      {pay.extracted_supplier || "Sem fornecedor claro"}
+                      {pay.extracted_supplier || (isReceivable ? "Sem cliente identificado" : "Sem fornecedor claro")}
                     </p>
 
                     {/* Exibição do Histórico */}
                     {isHistExpanded ? (
-                      <div className="mt-1.5 p-2 rounded bg-blue-50 border border-blue-200 text-[11px] font-mono text-slate-800 break-words whitespace-pre-wrap select-text leading-relaxed">
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="mt-1.5 p-2 rounded bg-blue-50 border border-blue-200 text-[11px] font-mono text-slate-800 break-words whitespace-pre-wrap select-text leading-relaxed cursor-text"
+                      >
                         <div className="flex justify-between items-center text-[10px] text-blue-900 font-semibold mb-1">
                           <span>Data: {pay.trans_date} • Histórico Completo:</span>
                           <button
                             type="button"
                             onClick={(e) => toggleItemHistory(pay.id, e)}
-                            className="text-blue-700 hover:text-blue-950 font-bold underline"
+                            className="text-blue-700 hover:text-blue-950 font-bold underline cursor-pointer"
                           >
                             recolher
                           </button>
@@ -575,7 +550,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
               </span>
               <ArrowRight className="w-4 h-4 text-slate-400" />
               <span className="font-bold text-blue-900 bg-blue-100 px-2.5 py-1 rounded border border-blue-200">
-                Pagamento: {formatMoney(payObj.remaining_amount)}
+                {isReceivable ? "Recebimento" : "Pagamento"}: {formatMoney(payObj.remaining_amount)}
               </span>
               {parseFloat(invObj.remaining_amount) === parseFloat(payObj.remaining_amount) ? (
                 <span className="text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">
@@ -589,7 +564,9 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
             </div>
           ) : (
             <span className="text-slate-500 italic">
-              Selecione uma nota fiscal à esquerda e um pagamento à direita para associar.
+              {isReceivable
+                ? "Selecione uma nota fiscal à esquerda e um recebimento à direita para associar."
+                : "Selecione uma nota fiscal à esquerda e um pagamento à direita para associar."}
             </span>
           )}
         </div>

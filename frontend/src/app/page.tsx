@@ -549,10 +549,11 @@ export default function Home() {
         )}
         <details className="rounded-2xl border border-slate-200 bg-white p-5">
             <summary className="cursor-pointer font-bold text-slate-700">
-                Abrir conciliacao manual tradicional
+                Abrir conciliação manual (seleção livre sem sugestões)
             </summary>
             <div className="mt-5">
                 <ManualMatchModal
+                  key={activeJobId || "manual"}
                   openInvoices={openItems}
                   unmappedPayments={divergencesData?.unmapped_debits || []}
                   accountType={jobSummary?.job?.account_type || "PAYABLE"}
