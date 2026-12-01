@@ -13,9 +13,9 @@ import base64
 import sqlite3
 from typing import Optional, Dict, Any, List
 from fastapi import HTTPException, Header, Depends
-from app.config import DATA_DIR
+from app.config import DATA_DIR, SECRET_KEY
 
-JWT_SECRET = os.getenv("CONCILIA_SECRET_KEY", "concilia_ai_secure_secret_key_v1_2026_qmax")
+JWT_SECRET = os.getenv("SECRET_KEY") or os.getenv("CONCILIA_SECRET_KEY") or SECRET_KEY or "concilia_ai_secure_secret_key_v1_2026_qmax"
 
 def hash_password(password: str) -> str:
     """Generates a secure PBKDF2-HMAC-SHA256 hash with a unique random salt."""
@@ -76,7 +76,10 @@ def get_current_user(authorization: Optional[str] = Header(None)) -> Dict[str, A
         
     from app.database import get_connection
     conn = get_connection()
-    row = conn.execute("SELECT id, name, email, role, is_active FROM users WHERE id = ?", (payload["sub"],)).fetchone()
+    try:
+        row = conn.execute("SELECT id, name, email, role, is_active FROM users WHERE id = ?", (payload["sub"],)).fetchone()
+    finally:
+        conn.close()
     if not row or not row["is_active"]:
         raise HTTPException(status_code=401, detail="Usuário inativo ou inexistente.")
         

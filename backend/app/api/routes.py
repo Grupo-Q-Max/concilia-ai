@@ -3910,7 +3910,10 @@ async def login_endpoint(payload: Dict[str, Any]):
         raise HTTPException(400, "E-mail e senha são obrigatórios.")
 
     conn = get_connection()
-    user = conn.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
+    try:
+        user = conn.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
+    finally:
+        conn.close()
     if not user:
         raise HTTPException(401, "E-mail ou senha incorretos.")
 
@@ -3950,8 +3953,11 @@ async def list_users_endpoint(authorization: Optional[str] = Header(None)):
         raise HTTPException(403, "Acesso restrito ao Administrador.")
 
     conn = get_connection()
-    rows = conn.execute("SELECT id, name, email, role, is_active, created_at FROM users ORDER BY name ASC").fetchall()
-    return [dict(r) for r in rows]
+    try:
+        rows = conn.execute("SELECT id, name, email, role, is_active, created_at FROM users ORDER BY name ASC").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
 
 
 @router.post("/auth/users")
@@ -3975,19 +3981,22 @@ async def create_user_endpoint(payload: Dict[str, Any], authorization: Optional[
         raise HTTPException(400, "A senha deve ter no mínimo 6 caracteres.")
 
     conn = get_connection()
-    exists = conn.execute("SELECT id FROM users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
-    if exists:
-        raise HTTPException(400, f"O e-mail '{email}' já está em uso por outro usuário.")
+    try:
+        exists = conn.execute("SELECT id FROM users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
+        if exists:
+            raise HTTPException(400, f"O e-mail '{email}' já está em uso por outro usuário.")
 
-    uid = f"user_{uuid.uuid4().hex[:12]}"
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    pwd_hash = hash_password(password)
+        uid = f"user_{uuid.uuid4().hex[:12]}"
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        pwd_hash = hash_password(password)
 
-    with conn:
-        conn.execute(
-            "INSERT INTO users (id, name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
-            (uid, name, email, pwd_hash, role, now)
-        )
+        with conn:
+            conn.execute(
+                "INSERT INTO users (id, name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+                (uid, name, email, pwd_hash, role, now)
+            )
+    finally:
+        conn.close()
 
     return {
         "success": True,
@@ -4012,25 +4021,28 @@ async def update_user_endpoint(user_id: str, payload: Dict[str, Any], authorizat
         raise HTTPException(403, "Apenas o Administrador pode editar usuários.")
 
     conn = get_connection()
-    target = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-    if not target:
-        raise HTTPException(404, "Usuário não encontrado.")
+    try:
+        target = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not target:
+            raise HTTPException(404, "Usuário não encontrado.")
 
-    if current["id"] == user_id and payload.get("is_active") is False:
-        raise HTTPException(400, "Você não pode desativar o seu próprio acesso de administrador.")
+        if current["id"] == user_id and payload.get("is_active") is False:
+            raise HTTPException(400, "Você não pode desativar o seu próprio acesso de administrador.")
 
-    with conn:
-        if "name" in payload and payload["name"]:
-            conn.execute("UPDATE users SET name = ? WHERE id = ?", (str(payload["name"]).strip(), user_id))
-        if "role" in payload and str(payload["role"]).upper() in ("ADMIN", "ANALYST"):
-            conn.execute("UPDATE users SET role = ? WHERE id = ?", (str(payload["role"]).upper(), user_id))
-        if "is_active" in payload:
-            conn.execute("UPDATE users SET is_active = ? WHERE id = ?", (1 if payload["is_active"] else 0, user_id))
-        if "password" in payload and payload["password"]:
-            if len(str(payload["password"])) < 6:
-                raise HTTPException(400, "A nova senha deve ter no mínimo 6 caracteres.")
-            new_hash = hash_password(str(payload["password"]))
-            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user_id))
+        with conn:
+            if "name" in payload and payload["name"]:
+                conn.execute("UPDATE users SET name = ? WHERE id = ?", (str(payload["name"]).strip(), user_id))
+            if "role" in payload and str(payload["role"]).upper() in ("ADMIN", "ANALYST"):
+                conn.execute("UPDATE users SET role = ? WHERE id = ?", (str(payload["role"]).upper(), user_id))
+            if "is_active" in payload:
+                conn.execute("UPDATE users SET is_active = ? WHERE id = ?", (1 if payload["is_active"] else 0, user_id))
+            if "password" in payload and payload["password"]:
+                if len(str(payload["password"])) < 6:
+                    raise HTTPException(400, "A nova senha deve ter no mínimo 6 caracteres.")
+                new_hash = hash_password(str(payload["password"]))
+                conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user_id))
+    finally:
+        conn.close()
 
     return {"success": True, "message": "Usuário atualizado com sucesso."}
 
@@ -4049,12 +4061,15 @@ async def change_password_endpoint(payload: Dict[str, Any], authorization: Optio
         raise HTTPException(400, "A nova senha deve ter no mínimo 6 caracteres.")
 
     conn = get_connection()
-    row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (current["id"],)).fetchone()
-    if not verify_password(old_pwd, row["password_hash"]):
-        raise HTTPException(400, "A senha atual informada está incorreta.")
+    try:
+        row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (current["id"],)).fetchone()
+        if not verify_password(old_pwd, row["password_hash"]):
+            raise HTTPException(400, "A senha atual informada está incorreta.")
 
-    with conn:
-        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new_pwd), current["id"]))
+        with conn:
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new_pwd), current["id"]))
+    finally:
+        conn.close()
 
     return {"success": True, "message": "Sua senha foi alterada com sucesso!"}
 

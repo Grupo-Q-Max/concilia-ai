@@ -173,6 +173,18 @@ def ensure_schema(conn, force: bool = False):
         except Exception:
             pass
 
+    # Upgrade JSON/large text columns to LONGTEXT on MySQL to support large files (>64KB)
+    if conn.__class__.__name__ == "MySQLConnection":
+        for alter_sql in [
+            "ALTER TABLE jobs MODIFY COLUMN metadata_json LONGTEXT",
+            "ALTER TABLE opening_compositions MODIFY COLUMN payload LONGTEXT NOT NULL",
+            "ALTER TABLE bank_reconciliations MODIFY COLUMN result_json LONGTEXT NOT NULL"
+        ]:
+            try:
+                conn.execute(alter_sql)
+            except Exception:
+                pass
+
     # Performance Indexes
     for idx_sql in [
         "CREATE INDEX idx_jobs_user_created ON jobs(user_id, created_at)",

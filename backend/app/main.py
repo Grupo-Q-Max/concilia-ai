@@ -30,16 +30,53 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Accept"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Accept", "Authorization"],
 )
 
 app.add_middleware(LocalSecurityMiddlewareV5)
 
+_startup_db_error = None
 
 @app.on_event("startup")
 def startup_event():
-    init_db()
+    global _startup_db_error
+    try:
+        init_db()
+        _startup_db_error = None
+    except Exception as exc:
+        import traceback
+        _startup_db_error = f"{type(exc).__name__}: {exc}"
+        print(f"[CONCILIA AI] Startup DB initialization warning: {_startup_db_error}", flush=True)
+        traceback.print_exc()
+
+
+@app.get("/api/health")
+def health_check():
+    from app.database import get_connection
+    from app.config import DB_TYPE, DB_HOST, DB_NAME, DATABASE_URL
+    engine = "mysql" if (DB_TYPE == "mysql" or (DB_HOST and DB_NAME)) else (
+        "postgresql" if (DATABASE_URL and DATABASE_URL.startswith(("postgresql://", "postgres://"))) else "sqlite"
+    )
+    try:
+        conn = get_connection()
+        try:
+            conn.execute("SELECT 1").fetchone()
+        finally:
+            conn.close()
+        return {
+            "status": "ok",
+            "database": engine,
+            "db_connected": True
+        }
+    except Exception as exc:
+        return {
+            "status": "degraded",
+            "database": engine,
+            "db_connected": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "startup_error": _startup_db_error
+        }
 
 # Include REST API router
 app.include_router(router)

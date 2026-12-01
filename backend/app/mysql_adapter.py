@@ -156,6 +156,8 @@ class MySQLPool:
                 return self._connect_fn()
 
     def put(self, conn):
+        if not getattr(conn, "open", True):
+            return
         try:
             self._pool.put_nowait(conn)
         except queue.Full:
