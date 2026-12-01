@@ -125,6 +125,34 @@ def _detect_column_indices(header_row: List[Any]) -> Dict[str, int]:
     }
 
 
+def _read_xls_rows(file_path: str) -> List[List[Any]]:
+    """
+    Reads the first sheet of an .xls file. Some Q-MAX exports have wrong sheet
+    offsets in the BOUNDSHEET record ("Expected BOF record"); in that case we
+    locate the worksheet BOF records manually and retry.
+    """
+    try:
+        wb = xlrd.open_workbook(file_path, formatting_info=False)
+        ws = wb.sheet_by_index(0)
+        return [ws.row_values(r) for r in range(ws.nrows)]
+    except Exception:
+        wb = xlrd.open_workbook(file_path, on_demand=True, ignore_workbook_corruption=True)
+        mem = wb.mem
+        # BOF (0x0809) with substream type 0x0010 = worksheet
+        positions = []
+        i = mem.find(b"\x09\x08")
+        while i != -1:
+            if len(mem) >= i + 8 and mem[i + 6:i + 8] == b"\x10\x00":
+                positions.append(i)
+            i = mem.find(b"\x09\x08", i + 1)
+        # Skip the first BOF if it is the workbook globals (type 0x0005)
+        if not positions:
+            raise
+        wb._sh_abs_posn = positions[: wb.nsheets]
+        ws = wb.sheet_by_index(0)
+        return [ws.row_values(r) for r in range(ws.nrows)]
+
+
 def parse_qmax_balance_sheet(file_path: str) -> Dict[str, Any]:
     """
     Parses a Q-MAX balance sheet spreadsheet (.xls, .xlsx, or .csv).
@@ -140,10 +168,7 @@ def parse_qmax_balance_sheet(file_path: str) -> Dict[str, Any]:
         wb.close()
     elif ext == ".xls":
         if xlrd is not None:
-            wb = xlrd.open_workbook(file_path, formatting_info=False)
-            ws = wb.sheet_by_index(0)
-            for r in range(ws.nrows):
-                raw_rows.append(ws.row_values(r))
+            raw_rows = _read_xls_rows(file_path)
         else:
             df = pd.read_excel(file_path, header=None)
             raw_rows = df.values.tolist()
