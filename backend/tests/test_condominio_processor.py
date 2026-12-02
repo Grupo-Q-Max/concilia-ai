@@ -70,6 +70,8 @@ class TestCondominioProcessor(unittest.TestCase):
                     ("11/09/2026", "BOLETO PAGO ENEL DISTRIB", -4665.41),
                     ("09/09/2026", "Sispag CONDOMINIO AMERI", 26693.39),
                     ("11/09/2026", "Rend Pago Aplic Aut Mais", 0.72),
+                    ("09/09/2026", "Apl Aplic Aut Mais", -24718.91),
+                    ("11/09/2026", "Res Aplic Aut Mais", 4664.69),
                 ],
             )
             _make_extrato_xlsx(
@@ -92,16 +94,17 @@ class TestCondominioProcessor(unittest.TestCase):
             )
 
             self.assertEqual(res["summary"]["total_condominios"], 2)
-            self.assertEqual(res["summary"]["total_extrato_rows"], 8)
+            self.assertEqual(res["summary"]["total_extrato_rows"], 10)
             self.assertEqual(res["summary"]["total_encontrados"], 3)
             self.assertEqual(res["summary"]["total_propostas"], 2)  # Boleto 1063187 + 2-item -500.00 combo
-            self.assertEqual(res["summary"]["total_rendimentos"], 1)  # Rend Pago Aplic Aut Mais
+            self.assertEqual(res["summary"]["total_rendimentos"], 3)  # Rend Pago + Apl + Res Aplic Aut Mais
             self.assertEqual(res["summary"]["total_nao_encontrados"], 2)
 
             phil = res["condominios"][0]
             self.assertEqual(phil["name"], "Philadelphia")
-            self.assertEqual(len(phil["rendimentos"]), 1)
-            self.assertEqual(phil["rendimentos"][0]["extrato_history"], "Rend Pago Aplic Aut Mais")
+            self.assertEqual(len(phil["rendimentos"]), 3)
+            rend_hists = {r["extrato_history"] for r in phil["rendimentos"]}
+            self.assertEqual(rend_hists, {"Rend Pago Aplic Aut Mais", "Apl Aplic Aut Mais", "Res Aplic Aut Mais"})
             self.assertEqual(len(phil["nao_encontrados"]), 1)
             self.assertIn("1063188", phil["nao_encontrados"][0]["observation"])
 
@@ -121,6 +124,8 @@ class TestCondominioProcessor(unittest.TestCase):
             ws_lanc = wb["Lançamento"]
             lanc_hists = [ws_lanc.cell(r, 3).value for r in range(4, ws_lanc.max_row + 1)]
             self.assertIn("Rend Pago Aplic Aut Mais", lanc_hists)
+            self.assertIn("Apl Aplic Aut Mais", lanc_hists)
+            self.assertIn("Res Aplic Aut Mais", lanc_hists)
 
     def test_api_condominio_endpoints(self):
         from fastapi.testclient import TestClient

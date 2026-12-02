@@ -55,14 +55,25 @@ def _norm_text(s: str) -> str:
 
 
 def _is_rendimento_aplic(history: str) -> bool:
-    """Identifies automatic bank investment yields (e.g. 'Rend Pago Aplic Aut Mais')."""
+    """Identifies automatic bank investment yields and sweeps ('Rend Pago / Res / Apl Aplic Aut Mais')."""
     n = _norm_text(history)
     return (
         "rend pago aplic" in n
         or "rend. pago aplic" in n
         or "rendimentos rend pago" in n
         or "rendimento aplic aut" in n
+        or "res aplic aut" in n
+        or "apl aplic aut" in n
     )
+
+
+def _aplic_aut_label(history: str) -> str:
+    n = _norm_text(history)
+    if "res aplic aut" in n:
+        return "RESGATE APLIC AUT (EXTRATO)"
+    if "apl aplic aut" in n:
+        return "APLICAÇÃO APLIC AUT (EXTRATO)"
+    return "RENDIMENTO (EXTRATO)"
 
 
 def _parse_iso_date(d: str) -> Optional[datetime]:
@@ -93,15 +104,15 @@ def infer_condo_name_from_filename(filename: str) -> str:
 
 
 def _extract_statement_transactions(file_path: str, filename: str) -> List[Dict[str, Any]]:
-    """Extracts bank statement transactions from PDF, Excel, or CSV."""
+    """Extracts bank statement transactions from PDF, Excel, or CSV (including Res/Apl/Rend Aplic Aut Mais)."""
     ext = os.path.splitext(filename or file_path)[1].lower()
     if ext == ".pdf":
-        rows = _extract_extrato_from_pdf(file_path)
+        rows = _extract_extrato_from_pdf(file_path, include_aplic_aut=True)
     else:
         rows = []
         sheets = _read_all_sheets(file_path)
         for _sheet_name, sheet_rows in sheets.items():
-            rows.extend(_extract_extrato_rows(sheet_rows))
+            rows.extend(_extract_extrato_rows(sheet_rows, include_aplic_aut=True))
     out: List[Dict[str, Any]] = []
     for r in rows:
         amt = round(float(r.get("amount", 0.0)), 2)
@@ -259,7 +270,7 @@ def process_condominio_reconciliation(
             tx_cents = int(round(tx_amt * 100))
             tx_hist = tx["history"]
 
-            # --- Special Rule: "Rend Pago Aplic Aut Mais" (bank yield, not in report -> Lançamento) ---
+            # --- Special Rule: "Rend Pago / Res / Apl Aplic Aut Mais" (not in report -> Lançamento) ---
             if _is_rendimento_aplic(tx_hist):
                 rendimentos.append(
                     {
@@ -267,7 +278,7 @@ def process_condominio_reconciliation(
                         "date_br": tx["date_br"],
                         "extrato_history": tx_hist,
                         "amount": tx_amt,
-                        "status": "RENDIMENTO (EXTRATO)",
+                        "status": _aplic_aut_label(tx_hist),
                     }
                 )
                 continue
@@ -782,14 +793,15 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
             )
 
         for item in condo.get("rendimentos", []):
+            sit_label = item.get("status") or _aplic_aut_label(item.get("extrato_history", ""))
             entries.append(
                 (
                     item.get("date", ""),
                     item.get("date_br", ""),
                     item.get("extrato_history") or "Rend Pago Aplic Aut Mais",
                     float(item.get("amount", 0.0)),
-                    "RENDIMENTO (EXTRATO)",
-                    "Rendimento automático do PDF (não consta no relatório consolidado)",
+                    sit_label,
+                    "Movimentação automática Aplic Aut Mais do extrato (levada direto para Lançamento)",
                     blue_row_fill,
                     blue_font,
                 )

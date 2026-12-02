@@ -667,13 +667,13 @@ export default function CondominioReconciliationPanel() {
 
             <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-2xs">
               <p className="text-[10px] font-bold uppercase tracking-wider text-blue-700">
-                Rendimentos (PDF)
+                Aplic. Aut. / Rend. (Extrato)
               </p>
               <p className="mt-1 text-2xl font-black text-blue-900">
                 {result.summary.total_rendimentos || 0}
               </p>
               <p className="text-[11px] text-blue-700 font-semibold mt-0.5">
-                Levados p/ aba Lançamento
+                Rend / Res / Apl → Lançamento
               </p>
             </div>
 
@@ -1062,7 +1062,7 @@ export default function CondominioReconciliationPanel() {
                   <div className="rounded-xl border border-blue-200 overflow-hidden">
                     <div className="bg-blue-50 px-4 py-2.5 border-b border-blue-200 flex items-center justify-between">
                       <span className="text-xs font-extrabold text-blue-900">
-                        Rendimentos Automáticos do Extrato — Levados para a aba Lançamento (
+                        Aplic. Aut. Mais (Rend / Res / Apl) — Levados direto para a aba Lançamento (
                         {(selectedCondo.rendimentos || []).length})
                       </span>
                       <span className="text-xs font-mono font-extrabold text-blue-800">
@@ -1078,12 +1078,16 @@ export default function CondominioReconciliationPanel() {
                                 {row.date_br}
                               </td>
                               <td className="py-2 px-3 font-semibold text-slate-900">{row.extrato_history}</td>
-                              <td className="py-2 px-3 text-right font-mono font-extrabold text-emerald-700 whitespace-nowrap">
+                              <td
+                                className={`py-2 px-3 text-right font-mono font-extrabold whitespace-nowrap ${
+                                  row.amount < 0 ? "text-rose-700" : "text-emerald-700"
+                                }`}
+                              >
                                 {fmtMoney(row.amount)}
                               </td>
                               <td className="py-2 px-3 text-right whitespace-nowrap">
                                 <span className="inline-flex rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-extrabold text-blue-800">
-                                  Vai para aba Lançamento
+                                  {row.status || "Vai para aba Lançamento"}
                                 </span>
                               </td>
                             </tr>

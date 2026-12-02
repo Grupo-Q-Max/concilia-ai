@@ -438,7 +438,7 @@ def _is_extrato_stop_row(row: List[Any]) -> bool:
     return False
 
 
-def _is_extrato_non_tx_row(row: List[Any], hist_col: int = -1) -> bool:
+def _is_extrato_non_tx_row(row: List[Any], hist_col: int = -1, include_aplic_aut: bool = False) -> bool:
     """Returns True for balance summary / total / internal auto-application rows that must not be summed."""
     texts: List[str] = []
     if hist_col >= 0 and len(row) > hist_col and row[hist_col] is not None:
@@ -453,6 +453,8 @@ def _is_extrato_non_tx_row(row: List[Any], hist_col: int = -1) -> bool:
             continue
         if t == "saldo" or any(t.startswith(p) for p in _EXTRATO_SKIP_PREFIXES):
             return True
+        if include_aplic_aut and ("apl aplic aut" in t or "res aplic aut" in t):
+            continue
         if (
             "aplic aut" in t
             or "res/apl aplic" in t
@@ -503,7 +505,7 @@ def _parse_extrato_value(raw_val: Any, dc_flag: Any = None) -> Optional[Decimal]
     return num
 
 
-def _extract_extrato_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
+def _extract_extrato_rows(rows: List[List[Any]], include_aplic_aut: bool = False) -> List[Dict[str, Any]]:
     """
     Extracts bank statement rows robustly across Brazilian bank exports:
       1. Detects header row dynamically (Data + Valor, or Data + Crédito/Débito, ignoring Saldo columns)
@@ -524,7 +526,7 @@ def _extract_extrato_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
                 break
             if len(row) <= max(c_date, c_val):
                 continue
-            if _is_extrato_non_tx_row(row, c_hist):
+            if _is_extrato_non_tx_row(row, c_hist, include_aplic_aut=include_aplic_aut):
                 continue
             d_val = _parse_date(row[c_date])
             dc_flag = row[c_dc] if (c_dc >= 0 and len(row) > c_dc) else None
@@ -557,7 +559,7 @@ def _extract_extrato_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
                 break
             if len(row) <= c_date:
                 continue
-            if _is_extrato_non_tx_row(row, c_hist):
+            if _is_extrato_non_tx_row(row, c_hist, include_aplic_aut=include_aplic_aut):
                 continue
             d_val = _parse_date(row[c_date])
             if d_val is None:
@@ -831,7 +833,7 @@ def _extract_santander_consolidado_pdf(pdf_path: str) -> Optional[List[Dict[str,
     return out
 
 
-def _extract_itau_mensal_pdf(pdf_path: str) -> Optional[List[Dict[str, Any]]]:
+def _extract_itau_mensal_pdf(pdf_path: str, include_aplic_aut: bool = False) -> Optional[List[Dict[str, Any]]]:
     """
     Dedicated parser for Itaú 'extrato mensal' consolidated PDFs (supports single or multiple accounts in one PDF):
     - Reads each 'Conta Corrente | Movimentação' table and stops at 'Saldo em C/C' / 'Saldo final' / 'totalizador'.
@@ -936,10 +938,11 @@ def _extract_itau_mensal_pdf(pdf_path: str) -> Optional[List[Dict[str, Any]]]:
         if not desc_part:
             continue
 
-        # Ignore balance rows and automatic sweeps (Apl/Res Aplic Aut Mais), while keeping Rend Pago Aplic Aut Mais
-        if (
-            desc_part.startswith("saldo")
-            or desc_part.startswith("apl aplic aut")
+        # Ignore balance rows (and automatic sweeps Apl/Res Aplic Aut Mais unless include_aplic_aut=True)
+        if desc_part.startswith("saldo"):
+            continue
+        if not include_aplic_aut and (
+            desc_part.startswith("apl aplic aut")
             or desc_part.startswith("res aplic aut")
             or ("aplic aut mais" in desc_part and not any(k in desc_part for k in ("rend", "juros", "irrf", "iof")))
         ):
@@ -967,13 +970,13 @@ def _extract_itau_mensal_pdf(pdf_path: str) -> Optional[List[Dict[str, Any]]]:
     return out
 
 
-def _extract_extrato_from_pdf(pdf_path: str) -> List[Dict[str, Any]]:
+def _extract_extrato_from_pdf(pdf_path: str, include_aplic_aut: bool = False) -> List[Dict[str, Any]]:
     """Parses a bank statement PDF (Santander Consolidado, Itaú Mensal, or generic bank_extractor)."""
     santander_entries = _extract_santander_consolidado_pdf(pdf_path)
     if santander_entries is not None:
         return santander_entries
 
-    itau_entries = _extract_itau_mensal_pdf(pdf_path)
+    itau_entries = _extract_itau_mensal_pdf(pdf_path, include_aplic_aut=include_aplic_aut)
     if itau_entries is not None:
         return itau_entries
 
@@ -983,7 +986,9 @@ def _extract_extrato_from_pdf(pdf_path: str) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for tx in parsed.get("transactions", []):
         if tx.get("internal"):
-            continue
+            hist_l = _norm_key(tx.get("history") or tx.get("description") or "")
+            if not (include_aplic_aut and ("apl aplic aut" in hist_l or "res aplic aut" in hist_l)):
+                continue
         d_val = _parse_date(tx.get("trans_date") or tx.get("date"))
         n_val = _parse_number(tx.get("amount"))
         if d_val is None or n_val is None:
