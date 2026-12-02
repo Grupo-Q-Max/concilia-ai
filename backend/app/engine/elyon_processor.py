@@ -532,9 +532,16 @@ def _extract_extrato_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
             if d_val is None or n_val is None:
                 continue
             amt_q = n_val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            hist_txt = _clean_text(row[c_hist]) if (c_hist >= 0 and len(row) > c_hist) else ""
+            if not hist_txt:
+                hist_txt = " ".join(
+                    _clean_text(c) for i_c, c in enumerate(row)
+                    if i_c not in (c_date, c_val, c_dc) and isinstance(c, str) and _clean_text(c)
+                )[:120]
             out.append({
                 "date": d_val.isoformat(),
                 "date_br": d_val.strftime("%d/%m/%Y"),
+                "history": hist_txt or "Lançamento de Extrato",
                 "amount": float(amt_q),
                 "amount_dec": amt_q,
             })
@@ -571,9 +578,16 @@ def _extract_extrato_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
             else:
                 net = c_dec - abs(d_dec)
             amt_q = net.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            hist_txt = _clean_text(row[c_hist]) if (c_hist >= 0 and len(row) > c_hist) else ""
+            if not hist_txt:
+                hist_txt = " ".join(
+                    _clean_text(c) for i_c, c in enumerate(row)
+                    if i_c not in (c_date, c_cred, c_deb) and isinstance(c, str) and _clean_text(c)
+                )[:120]
             out.append({
                 "date": d_val.isoformat(),
                 "date_br": d_val.strftime("%d/%m/%Y"),
+                "history": hist_txt or "Lançamento de Extrato",
                 "amount": float(amt_q),
                 "amount_dec": amt_q,
             })
@@ -809,6 +823,7 @@ def _extract_santander_consolidado_pdf(pdf_path: str) -> Optional[List[Dict[str,
         out.append({
             "date": current_date.isoformat(),
             "date_br": current_date.strftime("%d/%m/%Y"),
+            "history": _clean_text(rest[: matches[0].start()]) or "Lançamento Santander",
             "amount": float(amt_q),
             "amount_dec": amt_q,
         })
@@ -944,6 +959,7 @@ def _extract_itau_mensal_pdf(pdf_path: str) -> Optional[List[Dict[str, Any]]]:
         out.append({
             "date": current_date.isoformat(),
             "date_br": current_date.strftime("%d/%m/%Y"),
+            "history": _clean_text(rest[: matches[0].start()]) or "Lançamento Itaú",
             "amount": float(amt_q),
             "amount_dec": amt_q,
         })
@@ -976,6 +992,7 @@ def _extract_extrato_from_pdf(pdf_path: str) -> List[Dict[str, Any]]:
         out.append({
             "date": d_val.isoformat(),
             "date_br": d_val.strftime("%d/%m/%Y"),
+            "history": _clean_text(tx.get("history") or tx.get("description") or "") or "Lançamento de Extrato",
             "amount": float(amt_q),
             "amount_dec": amt_q,
         })
@@ -1115,6 +1132,16 @@ def build_elyon_result(
         for r in relatorio
     ]
 
+    clean_extrato = [
+        {
+            "date": e["date"],
+            "date_br": e["date_br"],
+            "history": e.get("history") or "Lançamento de Extrato",
+            "amount": e["amount"],
+        }
+        for e in sorted(extrato_entries, key=lambda x: (x["date"], x["amount"]))
+    ]
+
     return {
         "company": "ELYON",
         "selected_bank": selected_bank,
@@ -1136,6 +1163,7 @@ def build_elyon_result(
         },
         "relatorio": clean_relatorio,
         "conferencia": conferencia,
+        "extrato_items": clean_extrato,
     }
 
 

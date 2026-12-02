@@ -232,6 +232,16 @@ def process_associacoes_files(
         total_extrato = sum(ext_by_date.values(), Decimal("0.00")).quantize(Decimal("0.01"))
         total_diferenca = (total_extrato - total_liquido).quantize(Decimal("0.01"))
 
+    clean_extrato = [
+        {
+            "date": e["date"],
+            "date_br": e["date_br"],
+            "history": e.get("history") or "Lançamento de Extrato",
+            "amount": e["amount"],
+        }
+        for e in sorted(extrato_entries, key=lambda x: (x["date"], x["amount"]))
+    ]
+
     return {
         "company": "ASSOCIACOES_CONDOMINIO",
         "has_extrato": bool(extrato_path),
@@ -252,6 +262,7 @@ def process_associacoes_files(
         },
         "files": files_summary,
         "conferencia": conferencia,
+        "extrato_items": clean_extrato,
         "transformado": transformado,
         "consolidado": consolidado,
     }

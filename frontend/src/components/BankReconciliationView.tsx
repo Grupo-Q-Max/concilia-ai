@@ -74,6 +74,140 @@ const fmtMoney = (val: string | number) => {
   return n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 };
 
+// Pareia 1-para-1 os lançamentos de um dia por valor (centavos) e destaca os sem par
+const renderDayDrilldown = (
+  dateBr: string,
+  extList: { history: string; amount: number }[],
+  relList: { history: string; amount: number }[],
+  rightTitle: string
+) => {
+  const relCentsPool = new Map<number, number[]>();
+  relList.forEach((r, idx) => {
+    const c = Math.round(r.amount * 100);
+    const arr = relCentsPool.get(c) || [];
+    arr.push(idx);
+    relCentsPool.set(c, arr);
+  });
+
+  const matchedRel = new Set<number>();
+  const extTagged = extList.map((e) => {
+    const c = Math.round(e.amount * 100);
+    const arr = relCentsPool.get(c);
+    if (arr && arr.length > 0) {
+      const idx = arr.shift()!;
+      matchedRel.add(idx);
+      return { ...e, matched: true };
+    }
+    return { ...e, matched: false };
+  });
+
+  const relTagged = relList.map((r, idx) => ({
+    ...r,
+    matched: matchedRel.has(idx),
+  }));
+
+  const extSorted = [...extTagged].sort((a, b) => Number(a.matched) - Number(b.matched));
+  const relSorted = [...relTagged].sort((a, b) => Number(a.matched) - Number(b.matched));
+  const extUnmatchedCount = extSorted.filter((x) => !x.matched).length;
+  const relUnmatchedCount = relSorted.filter((x) => !x.matched).length;
+
+  return (
+    <tr className="bg-slate-50/90 font-sans">
+      <td colSpan={5} className="p-4 border-t border-b border-slate-200">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Coluna Esquerda: Extrato Bancário */}
+          <div className="rounded-xl border border-blue-200 bg-white overflow-hidden">
+            <div className="px-3 py-2 bg-blue-50/80 border-b border-blue-200 flex items-center justify-between text-[11px] font-bold text-blue-900">
+              <span>Extrato Bancário em {dateBr} ({extSorted.length})</span>
+              {extUnmatchedCount > 0 && (
+                <span className="rounded-full bg-rose-100 text-rose-800 px-2 py-0.5 text-[10px]">
+                  {extUnmatchedCount} sem par
+                </span>
+              )}
+            </div>
+            {extSorted.length === 0 ? (
+              <p className="p-3 text-[11px] text-slate-400 italic">Nenhum lançamento no extrato nesta data.</p>
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto">
+                {extSorted.map((it, idx) => (
+                  <div
+                    key={idx}
+                    className={`px-3 py-2 flex items-center justify-between gap-2 text-[11px] ${
+                      it.matched ? "text-slate-600" : "bg-rose-50/80 text-slate-900 font-semibold"
+                    }`}
+                  >
+                    <div className="min-w-0 flex items-center gap-1.5">
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${
+                          it.matched ? "bg-emerald-100 text-emerald-800" : "bg-rose-600 text-white"
+                        }`}
+                      >
+                        {it.matched ? "OK" : "SEM PAR"}
+                      </span>
+                      <span className="truncate" title={it.history}>{it.history}</span>
+                    </div>
+                    <span
+                      className={`shrink-0 font-mono font-bold ${
+                        it.amount < 0 ? "text-rose-700" : "text-emerald-700"
+                      }`}
+                    >
+                      {fmtMoney(it.amount)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Coluna Direita: Relatório / Transformado */}
+          <div className="rounded-xl border border-indigo-200 bg-white overflow-hidden">
+            <div className="px-3 py-2 bg-indigo-50/80 border-b border-indigo-200 flex items-center justify-between text-[11px] font-bold text-indigo-900">
+              <span>{rightTitle} em {dateBr} ({relSorted.length})</span>
+              {relUnmatchedCount > 0 && (
+                <span className="rounded-full bg-amber-100 text-amber-800 px-2 py-0.5 text-[10px]">
+                  {relUnmatchedCount} sem par
+                </span>
+              )}
+            </div>
+            {relSorted.length === 0 ? (
+              <p className="p-3 text-[11px] text-slate-400 italic">Nenhum lançamento no {rightTitle.toLowerCase()} nesta data.</p>
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto">
+                {relSorted.map((it, idx) => (
+                  <div
+                    key={idx}
+                    className={`px-3 py-2 flex items-center justify-between gap-2 text-[11px] ${
+                      it.matched ? "text-slate-600" : "bg-amber-50/80 text-slate-900 font-semibold"
+                    }`}
+                  >
+                    <div className="min-w-0 flex items-center gap-1.5">
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${
+                          it.matched ? "bg-emerald-100 text-emerald-800" : "bg-amber-600 text-white"
+                        }`}
+                      >
+                        {it.matched ? "OK" : "SEM PAR"}
+                      </span>
+                      <span className="truncate" title={it.history}>{it.history}</span>
+                    </div>
+                    <span
+                      className={`shrink-0 font-mono font-bold ${
+                        it.amount < 0 ? "text-rose-700" : "text-emerald-700"
+                      }`}
+                    >
+                      {fmtMoney(it.amount)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </td>
+    </tr>
+  );
+};
+
 export default function BankReconciliationView({
   activeJobId,
   activeJobFilename,
@@ -120,6 +254,7 @@ export default function BankReconciliationView({
   const [elyonResult, setElyonResult] = useState<ElyonProcessResult | null>(null);
   const [elyonSubTab, setElyonSubTab] = useState<"conferencia" | "relatorio">("conferencia");
   const [elyonOnlyDiff, setElyonOnlyDiff] = useState(false);
+  const [elyonExpandedDate, setElyonExpandedDate] = useState<string | null>(null);
   const [elyonOriginFilter, setElyonOriginFilter] = useState<"ALL" | "PAGO" | "RECEBIDO">("ALL");
   const [elyonSearch, setElyonSearch] = useState("");
 
@@ -132,6 +267,7 @@ export default function BankReconciliationView({
   const [assocResult, setAssocResult] = useState<AssociacoesProcessResult | null>(null);
   const [assocSubTab, setAssocSubTab] = useState<"conferencia" | "transformado" | "consolidado">("transformado");
   const [assocOnlyDiff, setAssocOnlyDiff] = useState(false);
+  const [assocExpandedDate, setAssocExpandedDate] = useState<string | null>(null);
   const [assocOriginFilter, setAssocOriginFilter] = useState<"ALL" | "RECEBIMENTO" | "PAGAMENTO">("ALL");
   const [assocSearch, setAssocSearch] = useState("");
   const assocFileInputRef = useRef<HTMLInputElement>(null);
@@ -1809,39 +1945,55 @@ export default function BankReconciliationView({
                           .filter((row) => (!elyonOnlyDiff ? true : row.status === "DIVERGENTE"))
                           .map((row) => {
                             const isDiff = row.status === "DIVERGENTE";
+                            const isOpen = elyonExpandedDate === row.date;
                             return (
-                              <tr
-                                key={row.date}
-                                className={isDiff ? "bg-rose-50/60 hover:bg-rose-50" : "hover:bg-slate-50"}
-                              >
-                                <td className="py-2.5 px-4 text-center font-semibold text-slate-800">
-                                  {row.date_br}
-                                </td>
-                                <td className="py-2.5 px-4 text-right text-slate-700">
-                                  {fmtMoney(row.valor_extrato)}
-                                </td>
-                                <td className="py-2.5 px-4 text-right text-slate-700">
-                                  {fmtMoney(row.valor_relatorio)}
-                                </td>
-                                <td
-                                  className={`py-2.5 px-4 text-right font-bold ${
-                                    isDiff ? "text-rose-700" : "text-emerald-700"
+                              <React.Fragment key={row.date}>
+                                <tr
+                                  onClick={() => setElyonExpandedDate(isOpen ? null : row.date)}
+                                  title="Clique para comparar os lançamentos deste dia lado a lado"
+                                  className={`cursor-pointer transition ${
+                                    isDiff ? "bg-rose-50/60 hover:bg-rose-100/70" : "hover:bg-slate-50"
                                   }`}
                                 >
-                                  {fmtMoney(row.diferenca)}
-                                </td>
-                                <td className="py-2.5 px-4 text-center font-sans">
-                                  <span
-                                    className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
-                                      isDiff
-                                        ? "bg-rose-100 text-rose-800"
-                                        : "bg-emerald-100 text-emerald-800"
+                                  <td className="py-2.5 px-4 text-center font-semibold text-slate-800">
+                                    <span className="inline-flex items-center gap-1.5">
+                                      <span className="text-[10px] text-slate-400">{isOpen ? "▼" : "▶"}</span>
+                                      <span>{row.date_br}</span>
+                                    </span>
+                                  </td>
+                                  <td className="py-2.5 px-4 text-right text-slate-700">
+                                    {fmtMoney(row.valor_extrato)}
+                                  </td>
+                                  <td className="py-2.5 px-4 text-right text-slate-700">
+                                    {fmtMoney(row.valor_relatorio)}
+                                  </td>
+                                  <td
+                                    className={`py-2.5 px-4 text-right font-bold ${
+                                      isDiff ? "text-rose-700" : "text-emerald-700"
                                     }`}
                                   >
-                                    {isDiff ? "DIVERGENTE" : "BATIDO (OK)"}
-                                  </span>
-                                </td>
-                              </tr>
+                                    {fmtMoney(row.diferenca)}
+                                  </td>
+                                  <td className="py-2.5 px-4 text-center font-sans">
+                                    <span
+                                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                                        isDiff
+                                          ? "bg-rose-100 text-rose-800"
+                                          : "bg-emerald-100 text-emerald-800"
+                                      }`}
+                                    >
+                                      {isDiff ? "DIVERGENTE" : "BATIDO (OK)"}
+                                    </span>
+                                  </td>
+                                </tr>
+                                {isOpen &&
+                                  renderDayDrilldown(
+                                    row.date_br,
+                                    (elyonResult.extrato_items || []).filter((e) => e.date === row.date),
+                                    elyonResult.relatorio.filter((r) => r.date === row.date),
+                                    "Relatório ELYON"
+                                  )}
+                              </React.Fragment>
                             );
                           })}
                       </tbody>
@@ -2333,39 +2485,55 @@ export default function BankReconciliationView({
                           .filter((row) => (!assocOnlyDiff ? true : row.status !== "OK"))
                           .map((row) => {
                             const isOk = row.status === "OK";
+                            const isOpen = assocExpandedDate === row.date;
                             return (
-                              <tr
-                                key={row.date}
-                                className={isOk ? "hover:bg-slate-50" : "bg-rose-50/60 hover:bg-rose-50"}
-                              >
-                                <td className="py-2.5 px-4 text-center font-mono font-semibold text-slate-800">
-                                  {row.date_br}
-                                </td>
-                                <td className="py-2.5 px-4 text-right font-mono text-slate-800">
-                                  {fmtMoney(row.valor_extrato)}
-                                </td>
-                                <td className="py-2.5 px-4 text-right font-mono text-slate-800">
-                                  {fmtMoney(row.valor_transformado)}
-                                </td>
-                                <td
-                                  className={`py-2.5 px-4 text-right font-mono font-bold ${
-                                    isOk ? "text-emerald-700" : "text-rose-700"
+                              <React.Fragment key={row.date}>
+                                <tr
+                                  onClick={() => setAssocExpandedDate(isOpen ? null : row.date)}
+                                  title="Clique para comparar os lançamentos deste dia lado a lado"
+                                  className={`cursor-pointer transition ${
+                                    isOk ? "hover:bg-slate-50" : "bg-rose-50/60 hover:bg-rose-100/70"
                                   }`}
                                 >
-                                  {fmtMoney(row.diferenca)}
-                                </td>
-                                <td className="py-2.5 px-4 text-center">
-                                  <span
-                                    className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
-                                      isOk
-                                        ? "bg-emerald-100 text-emerald-800"
-                                        : "bg-rose-100 text-rose-800"
+                                  <td className="py-2.5 px-4 text-center font-mono font-semibold text-slate-800">
+                                    <span className="inline-flex items-center gap-1.5">
+                                      <span className="text-[10px] text-slate-400">{isOpen ? "▼" : "▶"}</span>
+                                      <span>{row.date_br}</span>
+                                    </span>
+                                  </td>
+                                  <td className="py-2.5 px-4 text-right font-mono text-slate-800">
+                                    {fmtMoney(row.valor_extrato)}
+                                  </td>
+                                  <td className="py-2.5 px-4 text-right font-mono text-slate-800">
+                                    {fmtMoney(row.valor_transformado)}
+                                  </td>
+                                  <td
+                                    className={`py-2.5 px-4 text-right font-mono font-bold ${
+                                      isOk ? "text-emerald-700" : "text-rose-700"
                                     }`}
                                   >
-                                    {isOk ? "✓ OK" : "DIVERGENTE"}
-                                  </span>
-                                </td>
-                              </tr>
+                                    {fmtMoney(row.diferenca)}
+                                  </td>
+                                  <td className="py-2.5 px-4 text-center">
+                                    <span
+                                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                                        isOk
+                                          ? "bg-emerald-100 text-emerald-800"
+                                          : "bg-rose-100 text-rose-800"
+                                      }`}
+                                    >
+                                      {isOk ? "✓ OK" : "DIVERGENTE"}
+                                    </span>
+                                  </td>
+                                </tr>
+                                {isOpen &&
+                                  renderDayDrilldown(
+                                    row.date_br,
+                                    (assocResult.extrato_items || []).filter((e) => e.date === row.date),
+                                    assocResult.transformado.filter((t) => t.date === row.date),
+                                    "Transformado"
+                                  )}
+                              </React.Fragment>
                             );
                           })}
                       </tbody>

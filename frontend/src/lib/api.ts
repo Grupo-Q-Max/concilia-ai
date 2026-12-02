@@ -1098,6 +1098,13 @@ export interface ElyonConferenciaRow {
   status: "OK" | "DIVERGENTE";
 }
 
+export interface ExtratoDayItem {
+  date: string;
+  date_br: string;
+  history: string;
+  amount: number;
+}
+
 export interface ElyonProcessResult {
   company: string;
   selected_bank?: string | null;
@@ -1119,6 +1126,7 @@ export interface ElyonProcessResult {
   };
   relatorio: ElyonRelatorioRow[];
   conferencia: ElyonConferenciaRow[];
+  extrato_items?: ExtratoDayItem[];
 }
 
 export async function processElyonBankFiles(params: {
@@ -1217,6 +1225,7 @@ export interface AssociacoesProcessResult {
   };
   files: { filename: string; sheets_read: number; rows_extracted: number }[];
   conferencia?: AssociacoesConferenciaRow[];
+  extrato_items?: ExtratoDayItem[];
   transformado: AssociacoesTransformadoRow[];
   consolidado: AssociacoesConsolidadoRow[];
 }
