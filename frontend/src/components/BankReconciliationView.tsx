@@ -43,9 +43,10 @@ import {
   exportAssociacoesExcel
 } from "@/lib/api";
 import CondominioReconciliationPanel from "./CondominioReconciliationPanel";
+import MariaDoBoloPanel from "./MariaDoBoloPanel";
 
 interface CompanyAutomationItem {
-  id: "ELYON" | "ASSOCIACOES_CONDOMINIO" | "CONDOMINIO";
+  id: "ELYON" | "ASSOCIACOES_CONDOMINIO" | "CONDOMINIO" | "MARIA_DO_BOLO";
   name: string;
   shortName: string;
   badge: string;
@@ -73,6 +74,13 @@ const COMPANY_AUTOMATIONS: CompanyAutomationItem[] = [
     shortName: "Condomínio",
     badge: "Consolidado × Extratos",
     description: "Cruza o Relatório Consolidado com os extratos de cada condomínio, separa por abas o que encontrou e aponta os ausentes.",
+  },
+  {
+    id: "MARIA_DO_BOLO",
+    name: "MARIA DO BOLO",
+    shortName: "Maria do Bolo",
+    badge: "PDF DTM → Excel + Conferência",
+    description: "Converte o PDF DTM (Extrato de Movimentação) em DATA | HISTÓRICO | VALOR | SALDO e confere com o Extrato.",
   },
 ];
 
@@ -2930,6 +2938,11 @@ export default function BankReconciliationView({
         <CondominioReconciliationPanel
           onSwitchToAssociacoes={() => setSelectedCompany("ASSOCIACOES_CONDOMINIO")}
         />
+      )}
+
+      {/* TAB 4D: EMPRESAS ESPECÍFICAS — MARIA DO BOLO */}
+      {tab === "company" && selectedCompany === "MARIA_DO_BOLO" && (
+        <MariaDoBoloPanel />
       )}
     </div>
   );

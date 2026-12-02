@@ -4389,6 +4389,91 @@ async def bank_company_condominio_export_excel_endpoint(
         raise HTTPException(500, f"Erro ao exportar planilha de Condomínio: {str(exc)}")
 
 
+@router.post("/bank/companies/maria-do-bolo/process")
+async def bank_company_maria_do_bolo_process_endpoint(
+    pdf_file: UploadFile = File(...),
+    extrato_file: Optional[UploadFile] = File(None),
+):
+    """
+    Executa a rotina MARIA DO BOLO:
+    - Recebe o PDF 'Extrato de Movimentação - Sintético' (DTM)
+    - Converte em DATA | HISTÓRICO (PAGAMENTO/RECEBIMENTO + Descrição + Observação) | VALOR | SALDO
+    - Opcionalmente confere os totais diários contra um extrato bancário (.pdf, .xlsx, .xls, .xlsm, .csv).
+    """
+    import tempfile
+    from app.engine.maria_do_bolo_processor import process_maria_do_bolo
+
+    allowed_ext_exts = (".pdf", ".xlsx", ".xls", ".xlsm", ".csv")
+    tmp_pdf: Optional[str] = None
+    tmp_ext: Optional[str] = None
+    try:
+        if not pdf_file or not pdf_file.filename:
+            raise HTTPException(400, "Envie o arquivo PDF do Extrato de Movimentação (Maria do Bolo).")
+        pdf_suf = Path(pdf_file.filename).suffix.lower()
+        if pdf_suf != ".pdf":
+            raise HTTPException(400, "O relatório da Maria do Bolo deve ser enviado em formato PDF (.pdf).")
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tf_pdf:
+            tf_pdf.write(await pdf_file.read())
+            tmp_pdf = tf_pdf.name
+
+        ext_filename: Optional[str] = None
+        if extrato_file and extrato_file.filename:
+            ext_suf = Path(extrato_file.filename).suffix.lower()
+            if ext_suf not in allowed_ext_exts:
+                raise HTTPException(
+                    400,
+                    f"Extrato '{extrato_file.filename}' com formato não suportado. Envie PDF, Excel (.xlsx, .xls, .xlsm) ou CSV."
+                )
+            with tempfile.NamedTemporaryFile(delete=False, suffix=ext_suf) as tf_ext:
+                tf_ext.write(await extrato_file.read())
+                tmp_ext = tf_ext.name
+                ext_filename = extrato_file.filename
+
+        return process_maria_do_bolo(
+            tmp_pdf,
+            pdf_file.filename,
+            extrato_path=tmp_ext,
+            extrato_filename=ext_filename,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(400, f"Erro ao processar PDF da Maria do Bolo: {str(exc)}")
+    finally:
+        if tmp_pdf:
+            try:
+                os.remove(tmp_pdf)
+            except OSError:
+                pass
+        if tmp_ext:
+            try:
+                os.remove(tmp_ext)
+            except OSError:
+                pass
+
+
+@router.post("/bank/companies/maria-do-bolo/export-excel")
+async def bank_company_maria_do_bolo_export_excel_endpoint(
+    payload: Dict[str, Any]
+):
+    """Exporta o resultado convertido (e conferência opcional) da Maria do Bolo para Excel (.xlsx)."""
+    from app.engine.maria_do_bolo_processor import export_maria_do_bolo_to_excel
+
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    out_filename = f"Maria_do_Bolo_Movimentacao_{uuid.uuid4().hex[:6]}.xlsx"
+    out_path = EXPORT_DIR / out_filename
+
+    try:
+        export_maria_do_bolo_to_excel(payload, str(out_path))
+        return FileResponse(
+            path=str(out_path),
+            filename=out_filename,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"Erro ao exportar planilha da Maria do Bolo: {str(exc)}")
+
+
 # ==============================================================================
 # MÓDULO MAPA DE CONCILIAÇÃO CONTÁBIL (BALANCETE Q-MAX)
 # ==============================================================================

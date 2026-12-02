@@ -1447,6 +1447,103 @@ export async function exportCondominioExcel(result: CondominioProcessResult): Pr
   return res.blob();
 }
 
+export interface MariaDoBoloRow {
+  date: string;
+  date_br: string;
+  history: string;
+  descricao: string;
+  observacao: string;
+  origin: "RECEBIMENTO" | "PAGAMENTO";
+  amount: number;
+  saldo: number | null;
+}
+
+export interface MariaDoBoloConferenciaRow {
+  date: string;
+  date_br: string;
+  valor_extrato: number;
+  valor_relatorio: number;
+  diferenca: number;
+  status: "OK" | "DIVERGENTE";
+}
+
+export interface MariaDoBoloProcessResult {
+  pdf_filename: string;
+  conta: string;
+  periodo: string;
+  loja: string;
+  saldo_inicial: number | null;
+  saldo_final: number | null;
+  rows: MariaDoBoloRow[];
+  summary: {
+    total_rows: number;
+    count_recebimentos: number;
+    count_pagamentos: number;
+    total_creditos: number;
+    total_debitos: number;
+    resultado_liquido: number;
+    saldo_inicial: number | null;
+    saldo_final: number | null;
+  };
+  has_extrato: boolean;
+  conferencia: MariaDoBoloConferenciaRow[];
+  extrato_items: ExtratoDayItem[];
+  conferencia_summary: {
+    has_extrato: boolean;
+    extrato_filename: string;
+    extrato_rows_count: number;
+    days_total: number;
+    days_ok: number;
+    days_divergent: number;
+    total_extrato: number;
+    total_relatorio: number;
+    total_diferenca: number;
+  } | null;
+}
+
+export async function processMariaDoBoloPdf(
+  pdfFile: File,
+  extratoFile?: File | null
+): Promise<MariaDoBoloProcessResult> {
+  const form = new FormData();
+  form.append("pdf_file", pdfFile);
+  if (extratoFile) {
+    form.append("extrato_file", extratoFile);
+  }
+  const res = await authFetch(`${API_BASE}/bank/companies/maria-do-bolo/process`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao processar PDF da Maria do Bolo (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function exportMariaDoBoloExcel(result: MariaDoBoloProcessResult): Promise<Blob> {
+  const res = await authFetch(`${API_BASE}/bank/companies/maria-do-bolo/export-excel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(result),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao exportar planilha da Maria do Bolo (HTTP ${res.status}).`);
+  }
+  return res.blob();
+}
+
 // =============================================================================
 // MAPA DE CONCILIAÇÃO CONTÁBIL (BALANCETE Q-MAX)
 // =============================================================================
