@@ -115,7 +115,8 @@ def _ocr_pdf_to_lines(pdf_path: str, dpi: int = 250) -> List[str]:
         import numpy as np
         import pypdfium2 as pdfium
         from rapidocr_onnxruntime import RapidOCR
-    except Exception:
+    except Exception as exc:
+        print(f"[CONCILIA AI] OCR import warning: {type(exc).__name__}: {exc}", flush=True)
         return []
 
     if _RAPID_OCR_ENGINE is None:

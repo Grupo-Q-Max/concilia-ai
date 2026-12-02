@@ -2120,6 +2120,65 @@ export async function deleteMappingRule(ruleId: string): Promise<{ success: bool
   return res.json();
 }
 
+export interface OnlineUser {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  current_module: string;
+  last_seen_iso: string;
+  seconds_ago: number;
+}
+
+export interface UserActivityLog {
+  id: string;
+  user_id: string;
+  user_name: string;
+  user_email: string;
+  action: string;
+  module: string;
+  details: string;
+  created_at: string;
+}
+
+export interface ActivityLogsResponse {
+  online_users: OnlineUser[];
+  today_summary: {
+    user_id: string;
+    user_name: string;
+    user_email: string;
+    actions_today: number;
+    last_action_at: string;
+  }[];
+  users: { id: string; name: string; email: string; role: string; is_active: number }[];
+  logs: UserActivityLog[];
+}
+
+export async function sendActivityHeartbeat(moduleName: string): Promise<{ online_count: number; online_users: OnlineUser[] }> {
+  const res = await authFetch(`${API_BASE}/activity/heartbeat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ module: moduleName }),
+  });
+  if (!res.ok) return { online_count: 1, online_users: [] };
+  return res.json();
+}
+
+export async function getActivityLogs(params?: {
+  userId?: string;
+  module?: string;
+  limit?: number;
+}): Promise<ActivityLogsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.userId && params.userId !== "ALL") qs.set("user_id", params.userId);
+  if (params?.module && params.module !== "ALL") qs.set("module", params.module);
+  if (params?.limit) qs.set("limit", String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await authFetch(`${API_BASE}/activity/logs${suffix}`);
+  if (!res.ok) throw new Error("Erro ao carregar log de atividades.");
+  return res.json();
+}
+
 
 
 

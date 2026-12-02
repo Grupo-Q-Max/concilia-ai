@@ -14,6 +14,12 @@ from fastapi.responses import FileResponse
 from app.database import init_db
 from app.api.routes import router
 from app.api.companies_extras_routes import router as companies_extras_router
+from app.api.activity_routes import (
+    router as activity_router,
+    describe_api_action,
+    record_user_activity_async,
+    touch_online_user,
+)
 
 # CONCILIA_V5_LOCAL_SECURITY_30A5A
 from app.local_security_v5 import (
@@ -38,6 +44,27 @@ app.add_middleware(
 
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(LocalSecurityMiddlewareV5)
+
+
+@app.middleware("http")
+async def activity_audit_middleware(request, call_next):
+    response = await call_next(request)
+    try:
+        path = request.url.path or ""
+        if path.startswith("/api/") and response.status_code < 400:
+            auth_hdr = request.headers.get("authorization")
+            if auth_hdr and auth_hdr.lower().startswith("bearer "):
+                from app.auth import decode_access_token
+                user_payload = decode_access_token(auth_hdr.split(" ", 1)[1].strip())
+                if user_payload:
+                    touch_online_user(user_payload)
+                    action_info = describe_api_action(request.method, path)
+                    if action_info:
+                        act_code, mod, label = action_info
+                        record_user_activity_async(user_payload, act_code, mod, label)
+    except Exception:
+        pass
+    return response
 
 _startup_db_error = None
 
@@ -72,10 +99,20 @@ def health_check():
             conn.execute("SELECT 1").fetchone()
         finally:
             conn.close()
+        ocr_ok = False
+        ocr_err = None
+        try:
+            import pypdfium2  # noqa: F401
+            from rapidocr_onnxruntime import RapidOCR  # noqa: F401
+            ocr_ok = True
+        except Exception as oexc:
+            ocr_err = f"{type(oexc).__name__}: {oexc}"
         return {
             "status": "ok",
             "database": engine,
-            "db_connected": True
+            "db_connected": True,
+            "ocr_available": ocr_ok,
+            **({"ocr_error": ocr_err} if ocr_err else {}),
         }
     except Exception as exc:
         return {
@@ -89,6 +126,7 @@ def health_check():
 # Include REST API routers
 app.include_router(router)
 app.include_router(companies_extras_router)
+app.include_router(activity_router)
 
 # Locate frontend static build directory
 # Check in bundled PyInstaller sys._MEIPASS or standard relative paths

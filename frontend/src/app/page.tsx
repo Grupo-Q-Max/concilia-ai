@@ -26,7 +26,8 @@ import { UploadModal } from "@/components/UploadModal";
 import { SettingsModal } from "@/components/SettingsModal";
 import LoginView from "@/components/LoginView";
 import { UserManagementModal } from "@/components/UserManagementModal";
-import { api, deleteHistory, extendJobRetention, getStoredAuthUser, getStoredAuthToken, clearStoredAuth, getMe, AuthUser } from "@/lib/api";
+import ActivityMonitorModal from "@/components/ActivityMonitorModal";
+import { api, deleteHistory, extendJobRetention, getStoredAuthUser, getStoredAuthToken, clearStoredAuth, getMe, sendActivityHeartbeat, AuthUser, OnlineUser } from "@/lib/api";
 import { Loader2, AlertCircle, FileSpreadsheet, History as HistoryIcon, Clock, CalendarPlus } from "lucide-react";
 
 function formatExpiryFull(iso?: string): string {
@@ -54,6 +55,8 @@ export default function Home() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [isUsersOpen, setIsUsersOpen] = useState(false);
+  const [isActivityOpen, setIsActivityOpen] = useState(false);
+  const [onlineUsers, setOnlineUsers] = useState<OnlineUser[]>([]);
 
   const [currentTab, setCurrentTab] = useState<NavTab>("dashboard");
   const [jobs, setJobs] = useState<any[]>([]);
@@ -90,6 +93,41 @@ export default function Home() {
     setSupplierSummary([]);
     setError(null);
   };
+
+  useEffect(() => {
+    if (!currentUser) {
+      setOnlineUsers([]);
+      return;
+    }
+    const tabLabels: Record<string, string> = {
+      dashboard: "Razão • Dashboard",
+      reconciled: "Razão • Conciliados",
+      open: "Razão • Em Aberto",
+      divergences: "Razão • Divergências",
+      suppliers: "Razão • Fornecedores",
+      composition: "Razão • Composição",
+      bank: "Conciliação Bancária",
+      balancete: "Mapa de Conciliação",
+    };
+    const label = tabLabels[currentTab] || "Painel";
+    let stopped = false;
+    const ping = async () => {
+      try {
+        const res = await sendActivityHeartbeat(label);
+        if (!stopped && Array.isArray(res.online_users)) {
+          setOnlineUsers(res.online_users);
+        }
+      } catch {
+        // non-blocking
+      }
+    };
+    void ping();
+    const timer = setInterval(() => void ping(), 45000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [currentUser, currentTab]);
 
   // Load jobs list
   const loadJobs = async () => {
@@ -389,12 +427,14 @@ export default function Home() {
         job={jobSummary?.job?.id === activeJobId ? jobSummary.job : undefined}
         activeTab={currentTab}
         currentUser={currentUser}
+        onlineUsers={onlineUsers}
         mobileMenuOpen={mobileMenuOpen}
         onToggleMobileMenu={() => setMobileMenuOpen((v) => !v)}
         onOpenUpload={() => setIsUploadOpen(true)}
         onOpenAudit={() => setIsAuditOpen(true)}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onOpenUsers={() => setIsUsersOpen(true)}
+        onOpenActivity={() => setIsActivityOpen(true)}
         onLogout={handleLogout}
       />
 
@@ -781,6 +821,13 @@ export default function Home() {
         isOpen={isUsersOpen}
         onClose={() => setIsUsersOpen(false)}
         currentUser={currentUser}
+      />
+
+      <ActivityMonitorModal
+        isOpen={isActivityOpen}
+        onClose={() => setIsActivityOpen(false)}
+        currentUser={currentUser}
+        onlineUsers={onlineUsers}
       />
     </div>
   );

@@ -221,7 +221,21 @@ def _ensure_schema_unlocked(conn):
         )
     """)
 
-    # 11. Opening matches v5
+    # 11. User activity logs (Admin audit trail)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS user_activity_logs (
+            id VARCHAR(255) PRIMARY KEY,
+            user_id VARCHAR(255) NOT NULL,
+            user_name VARCHAR(255),
+            user_email VARCHAR(255),
+            action VARCHAR(100) NOT NULL,
+            module VARCHAR(64) NOT NULL,
+            details TEXT,
+            created_at VARCHAR(100) NOT NULL
+        )
+    """)
+
+    # 12. Opening matches v5
     try:
         from app.engine.opening_storage_v5 import ensure_opening_storage
         ensure_opening_storage(conn)

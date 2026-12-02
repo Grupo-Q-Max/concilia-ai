@@ -5047,6 +5047,12 @@ async def login_endpoint(payload: Dict[str, Any]):
         "role": user["role"]
     }
     token = create_access_token(u_data)
+    try:
+        from app.api.activity_routes import touch_online_user, record_user_activity_async
+        touch_online_user(u_data, current_module="Login")
+        record_user_activity_async(u_data, "LOGIN", "SISTEMA", "Entrou no sistema")
+    except Exception:
+        pass
     return {
         "access_token": token,
         "token_type": "bearer",
