@@ -3584,6 +3584,64 @@ def import_validate_v5(
 # CONCILIA_AI - CONCILIAÇÃO BANCÁRIA & CONVERSÃO DE EXTRATO BANCÁRIO
 # ==============================================================================
 
+@router.post("/bank/convert-pdf-to-excel-batch")
+async def convert_bank_pdfs_batch_to_excel_endpoint(
+    files: List[UploadFile] = File(...)
+):
+    """
+    Converte múltiplos extratos bancários (PDF, Excel ou CSV) de uma vez em um único Excel
+    com aba 'Resumo' + 1 aba estruturada por arquivo.
+    """
+    from app.engine.bank_extractor import (
+        parse_bank_statement_file,
+        convert_multiple_bank_statements_to_excel,
+    )
+    import tempfile
+
+    allowed = (".pdf", ".xls", ".xlsx", ".csv")
+    tmp_paths: List[str] = []
+    parsed_items: List[Tuple[str, Dict[str, Any]]] = []
+    try:
+        for uf in files:
+            if not uf or not uf.filename:
+                continue
+            suffix = Path(uf.filename).suffix.lower()
+            if suffix not in allowed:
+                raise HTTPException(
+                    400,
+                    f"Arquivo '{uf.filename}' não suportado. Envie PDF, Excel (.xlsx, .xls) ou CSV."
+                )
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_in:
+                tmp_in.write(await uf.read())
+                tmp_paths.append(tmp_in.name)
+                parsed = parse_bank_statement_file(tmp_in.name)
+                parsed_items.append((uf.filename, parsed))
+
+        if not parsed_items:
+            raise HTTPException(400, "Envie ao menos um extrato para converter.")
+
+        out_filename = f"Extratos_Convertidos_Lote_{len(parsed_items)}_arquivos.xlsx"
+        EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        out_path = EXPORT_DIR / f"{uuid.uuid4()}_{out_filename}"
+        convert_multiple_bank_statements_to_excel(parsed_items, str(out_path))
+
+        return FileResponse(
+            path=str(out_path),
+            filename=out_filename,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(400, f"Erro ao converter extratos em lote: {str(exc)}")
+    finally:
+        for tp in tmp_paths:
+            try:
+                os.remove(tp)
+            except OSError:
+                pass
+
+
 @router.post("/bank/convert-pdf-to-excel")
 async def convert_bank_pdf_to_excel_endpoint(
     file: UploadFile = File(...)

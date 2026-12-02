@@ -28,6 +28,7 @@ import {
   ElyonProcessResult,
   AssociacoesProcessResult,
   convertBankPdfToExcel,
+  convertBankPdfsBatchToExcel,
   runBankReconciliation,
   downloadBankReconciliationExcel,
   listBankReconciliations,
@@ -293,7 +294,7 @@ export default function BankReconciliationView({
   const [report, setReport] = useState<BankReconciliationReport | null>(null);
 
   // Convert state
-  const [convertFile, setConvertFile] = useState<File | null>(null);
+  const [convertFiles, setConvertFiles] = useState<File[]>([]);
   const [convertBusy, setConvertBusy] = useState(false);
 
   // History state
@@ -354,25 +355,47 @@ export default function BankReconciliationView({
     }
   };
 
+  const handleAddConvertFiles = (incoming: FileList | File[]) => {
+    const arr = Array.from(incoming || []);
+    if (arr.length === 0) return;
+    setConvertFiles((prev) => {
+      const keys = new Set(prev.map((f) => `${f.name}_${f.size}_${f.lastModified}`));
+      const fresh = arr.filter((f) => !keys.has(`${f.name}_${f.size}_${f.lastModified}`));
+      return [...prev, ...fresh];
+    });
+  };
+
   const handleConvertPdf = async () => {
-    if (!convertFile) {
-      setError("Selecione um arquivo de extrato bancário em PDF.");
+    if (convertFiles.length === 0) {
+      setError("Selecione ou arraste um ou mais extratos bancários em PDF.");
       return;
     }
     setConvertBusy(true);
     setError("");
+    setSuccessMsg("");
     try {
-      const blob = await convertBankPdfToExcel(convertFile);
+      const isBatch = convertFiles.length > 1;
+      const blob = isBatch
+        ? await convertBankPdfsBatchToExcel(convertFiles)
+        : await convertBankPdfToExcel(convertFiles[0]);
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      const base = convertFile.name.replace(/\.[^/.]+$/, "");
-      a.download = `Extrato_${base}_Estruturado.xlsx`;
+      if (isBatch) {
+        a.download = `Extratos_Convertidos_Lote_${convertFiles.length}_arquivos.xlsx`;
+      } else {
+        const base = convertFiles[0].name.replace(/\.[^/.]+$/, "");
+        a.download = `Extrato_${base}_Estruturado.xlsx`;
+      }
       document.body.appendChild(a);
       a.click();
       a.remove();
       window.URL.revokeObjectURL(url);
-      setSuccessMsg("Extrato bancário convertido para Excel com sucesso!");
+      setSuccessMsg(
+        isBatch
+          ? `${convertFiles.length} extratos convertidos em lote para Excel (aba Resumo + 1 aba por arquivo)!`
+          : "Extrato bancário convertido para Excel com sucesso!"
+      );
     } catch (err: any) {
       setError(err.message || "Erro ao converter extrato.");
     } finally {
@@ -1286,7 +1309,22 @@ export default function BankReconciliationView({
           </div>
 
           <div
-            {...makeDropProps("convert_pdf", (f) => setConvertFile(f))}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (dragZone !== "convert_pdf") setDragZone("convert_pdf");
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (dragZone === "convert_pdf") setDragZone(null);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setDragZone(null);
+              if (e.dataTransfer.files) handleAddConvertFiles(e.dataTransfer.files);
+            }}
             className={`border-2 border-dashed rounded-2xl p-8 text-center space-y-4 transition ${
               dragZone === "convert_pdf"
                 ? "border-blue-500 bg-blue-100/50"
@@ -1298,44 +1336,85 @@ export default function BankReconciliationView({
             </div>
             <div>
               <p className="text-sm font-bold text-slate-800">
-                Arraste o Extrato Bancário em PDF aqui ou clique para selecionar
+                Arraste um ou vários Extratos em PDF aqui ou clique para selecionar
               </p>
               <p className="text-xs text-slate-500 mt-0.5">
-                Valores negativos para pagamentos, positivos para recebimentos e saldos diários preservados.
+                Com 1 arquivo, baixa o Excel estruturado; com vários arquivos, gera um Excel consolidado em lote (aba Resumo + 1 aba por extrato).
               </p>
             </div>
 
             <div className="max-w-md mx-auto">
               <input
                 type="file"
+                multiple
                 accept=".pdf,.xlsx,.xls,.csv"
-                onChange={(e) => setConvertFile(e.target.files?.[0] || null)}
+                onChange={(e) => {
+                  if (e.target.files) handleAddConvertFiles(e.target.files);
+                  e.target.value = "";
+                }}
                 className="block w-full text-xs text-slate-500 file:mr-3 file:rounded-xl file:border-0 file:bg-blue-600 file:px-4 file:py-2.5 file:text-xs file:font-bold file:text-white hover:file:bg-blue-700 cursor-pointer"
               />
             </div>
 
-            {convertFile && (
-              <p className="text-xs font-semibold text-blue-700">
-                Arquivo selecionado: {convertFile.name} ({(convertFile.size / 1024).toFixed(1)} KB)
-              </p>
+            {convertFiles.length > 0 && (
+              <div className="max-w-2xl mx-auto rounded-xl border border-blue-200 bg-white/90 p-3 text-left space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-slate-700">
+                    {convertFiles.length} arquivo(s) selecionado(s):
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setConvertFiles([])}
+                    className="text-xs font-semibold text-rose-600 hover:underline"
+                  >
+                    Limpar fila
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {convertFiles.map((f, idx) => (
+                    <span
+                      key={`${f.name}_${idx}`}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50/70 px-2.5 py-1 text-xs font-semibold text-blue-900"
+                    >
+                      <span className="max-w-[220px] truncate">{f.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => setConvertFiles((prev) => prev.filter((_, i) => i !== idx))}
+                        className="text-blue-500 hover:text-rose-600"
+                        title="Remover"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
             )}
 
             <div className="pt-2">
               <button
                 type="button"
-                disabled={!convertFile || convertBusy}
+                disabled={convertFiles.length === 0 || convertBusy}
                 onClick={handleConvertPdf}
                 className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-6 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-blue-700 disabled:opacity-50 transition cursor-pointer"
               >
                 {convertBusy ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    <span>Lendo PDF e estruturando colunas...</span>
+                    <span>
+                      {convertFiles.length > 1
+                        ? `Convertendo ${convertFiles.length} extratos em lote...`
+                        : "Lendo PDF e estruturando colunas..."}
+                    </span>
                   </>
                 ) : (
                   <>
                     <Download className="h-4 w-4" />
-                    <span>Converter e Baixar Planilha Excel</span>
+                    <span>
+                      {convertFiles.length > 1
+                        ? `Converter ${convertFiles.length} Extratos em Lote (Excel)`
+                        : "Converter e Baixar Planilha Excel"}
+                    </span>
                   </>
                 )}
               </button>

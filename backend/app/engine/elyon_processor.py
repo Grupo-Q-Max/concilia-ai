@@ -1234,6 +1234,141 @@ def process_elyon_separate_files(
     return build_elyon_result(pagos_entries, recebidos_entries, extrato_entries, bank_filter=bank_filter)
 
 
+def compute_divergent_items(
+    extrato_items: List[Dict[str, Any]],
+    relatorio_items: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Pairs daily statement items vs report/transformed items 1-to-1 by exact amount (in cents)
+    and returns all unmatched ('SEM PAR') items sorted by date for direct follow-up.
+    """
+    ext_by_date: Dict[str, List[Dict[str, Any]]] = {}
+    for e in extrato_items or []:
+        ext_by_date.setdefault(e["date"], []).append(e)
+
+    rel_by_date: Dict[str, List[Dict[str, Any]]] = {}
+    for r in relatorio_items or []:
+        rel_by_date.setdefault(r["date"], []).append(r)
+
+    unmatched: List[Dict[str, Any]] = []
+    for d_iso in sorted(set(ext_by_date.keys()) | set(rel_by_date.keys())):
+        e_list = ext_by_date.get(d_iso, [])
+        r_list = rel_by_date.get(d_iso, [])
+
+        pool: Dict[int, List[int]] = {}
+        for idx, r in enumerate(r_list):
+            cents = int(round(float(r.get("amount", 0)) * 100))
+            pool.setdefault(cents, []).append(idx)
+
+        matched_r = set()
+        for e in e_list:
+            cents = int(round(float(e.get("amount", 0)) * 100))
+            bucket = pool.get(cents)
+            if bucket:
+                matched_r.add(bucket.pop(0))
+            else:
+                unmatched.append({
+                    "date": d_iso,
+                    "date_br": e.get("date_br") or d_iso,
+                    "side": "SO NO EXTRATO",
+                    "history": e.get("history") or "Lançamento de Extrato",
+                    "amount": float(e.get("amount", 0)),
+                })
+
+        for idx, r in enumerate(r_list):
+            if idx not in matched_r:
+                unmatched.append({
+                    "date": d_iso,
+                    "date_br": r.get("date_br") or d_iso,
+                    "side": "SO NO RELATORIO",
+                    "history": r.get("history") or "",
+                    "amount": float(r.get("amount", 0)),
+                })
+
+    return unmatched
+
+
+def append_divergent_items_sheet(
+    wb: openpyxl.Workbook,
+    extrato_items: List[Dict[str, Any]],
+    relatorio_items: List[Dict[str, Any]],
+    right_label: str = "Relatório",
+) -> None:
+    """Appends an 'Itens Divergentes' worksheet listing all unmatched items side-by-side when any exist."""
+    divergent = compute_divergent_items(extrato_items, relatorio_items)
+    if not divergent:
+        return
+
+    ws = wb.create_sheet(title="Itens Divergentes")
+    font_header = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    font_regular = Font(name="Calibri", size=10, color="1E293B")
+    font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    font_ext = Font(name="Calibri", size=10, bold=True, color="991B1B")
+    font_rel = Font(name="Calibri", size=10, bold=True, color="92400E")
+
+    fill_navy = PatternFill(start_color="991B1B", end_color="991B1B", fill_type="solid")
+    fill_ext = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+    fill_rel = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+    fill_total = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    thin = Side(style="thin", color="CBD5E1")
+    border_thin = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    headers = ["Data", "Origem da Divergência", "Histórico / Lançamento", "Valor (R$)"]
+    for col_i, h in enumerate(headers, start=1):
+        c = ws.cell(row=1, column=col_i, value=h)
+        c.font = font_header
+        c.fill = fill_navy
+        c.border = border_thin
+        c.alignment = Alignment(horizontal="center" if col_i in (1, 2) else ("right" if col_i == 4 else "left"), vertical="center")
+    ws.row_dimensions[1].height = 24
+
+    for idx, item in enumerate(divergent, start=2):
+        d_obj = dt.date.fromisoformat(item["date"])
+        c_d = ws.cell(row=idx, column=1, value=d_obj)
+        c_d.number_format = "dd/mm/yyyy"
+        c_d.alignment = Alignment(horizontal="center")
+        c_d.font = font_regular
+        c_d.border = border_thin
+
+        is_ext = item["side"] == "SO NO EXTRATO"
+        lbl = "Só no Extrato Bancário" if is_ext else f"Só no {right_label}"
+        c_s = ws.cell(row=idx, column=2, value=lbl)
+        c_s.alignment = Alignment(horizontal="center")
+        c_s.font = font_ext if is_ext else font_rel
+        c_s.fill = fill_ext if is_ext else fill_rel
+        c_s.border = border_thin
+
+        c_h = ws.cell(row=idx, column=3, value=item["history"])
+        c_h.font = font_regular
+        c_h.border = border_thin
+
+        c_v = ws.cell(row=idx, column=4, value=float(item["amount"]))
+        c_v.number_format = "#,##0.00"
+        c_v.alignment = Alignment(horizontal="right")
+        c_v.font = font_ext if is_ext else font_rel
+        c_v.border = border_thin
+
+    last_r = len(divergent) + 1
+    tot_r = last_r + 1
+    ws.cell(row=tot_r, column=1, value="TOTAL").alignment = Alignment(horizontal="center")
+    ws.cell(row=tot_r, column=2, value=f"{len(divergent)} item(ns)").alignment = Alignment(horizontal="center")
+    ws.cell(row=tot_r, column=3, value="Lançamentos sem par no mesmo dia")
+    c_sum = ws.cell(row=tot_r, column=4, value=f"=SUM(D2:D{last_r})")
+    c_sum.number_format = "#,##0.00"
+    c_sum.alignment = Alignment(horizontal="right")
+    for col_i in range(1, 5):
+        cell = ws.cell(row=tot_r, column=col_i)
+        cell.font = font_bold
+        cell.fill = fill_total
+        cell.border = border_thin
+
+    ws.freeze_panes = "A2"
+    ws.column_dimensions["A"].width = 14
+    ws.column_dimensions["B"].width = 24
+    ws.column_dimensions["C"].width = 56
+    ws.column_dimensions["D"].width = 18
+
+
 def export_elyon_to_excel(result: Dict[str, Any], out_path: str) -> str:
     """
     Exports ELYON's processed `Conferencia` and `Relatório` sheets to a formatted .xlsx workbook
@@ -1361,6 +1496,14 @@ def export_elyon_to_excel(result: Dict[str, Any], out_path: str) -> str:
     ws_rel.column_dimensions["A"].width = 14
     ws_rel.column_dimensions["B"].width = 78
     ws_rel.column_dimensions["C"].width = 18
+
+    if result.get("extrato_items"):
+        append_divergent_items_sheet(
+            wb,
+            result.get("extrato_items", []),
+            result.get("relatorio", []),
+            right_label="Relatório ELYON",
+        )
 
     wb.save(out_path)
     return out_path

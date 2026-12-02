@@ -34,8 +34,8 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
   onConfirmMatch
 }) => {
   const isReceivable = accountType === "RECEIVABLE";
-  const [selectedInv, setSelectedInv] = useState<string | null>(null);
-  const [selectedPay, setSelectedPay] = useState<string | null>(null);
+  const [selectedInvs, setSelectedInvs] = useState<string[]>([]);
+  const [selectedPays, setSelectedPays] = useState<string[]>([]);
   
   // Filtros de busca manual
   const [searchInv, setSearchInv] = useState("");
@@ -127,69 +127,97 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
     });
   }, [unmappedPayments, searchPay]);
 
-  const invObj = openInvoices.find((i) => i.id === selectedInv);
-  const payObj = unmappedPayments.find((p) => p.id === selectedPay);
+  const selectedInvObjs = useMemo(
+    () => selectedInvs.map((id) => openInvoices.find((i) => i.id === id)).filter(Boolean) as Transaction[],
+    [selectedInvs, openInvoices]
+  );
+  const selectedPayObjs = useMemo(
+    () => selectedPays.map((id) => unmappedPayments.find((p) => p.id === id)).filter(Boolean) as Transaction[],
+    [selectedPays, unmappedPayments]
+  );
+  const invObj = selectedInvObjs[0];
+  const payObj = selectedPayObjs[0];
+  const totalInvSelected = useMemo(
+    () => Math.round(selectedInvObjs.reduce((acc, i) => acc + parseFloat(String(i.remaining_amount || "0")), 0) * 100) / 100,
+    [selectedInvObjs]
+  );
+  const totalPaySelected = useMemo(
+    () => Math.round(selectedPayObjs.reduce((acc, p) => acc + parseFloat(String(p.remaining_amount || "0")), 0) * 100) / 100,
+    [selectedPayObjs]
+  );
+  const isInvalidManyToMany = selectedInvObjs.length > 1 && selectedPayObjs.length > 1;
 
-  // Seleção manual livre e independente: clicar em um lado NUNCA sobrescreve o que o usuário já escolheu do outro lado.
+  // Seleção manual livre 1×1, N×1 ou 1×N: clicar em um lado NUNCA sobrescreve o outro lado.
   const handleSelectInvoice = (invId: string) => {
-    setSelectedInv((prev) => (prev === invId ? null : invId));
+    setSelectedInvs((prev) =>
+      prev.includes(invId) ? prev.filter((id) => id !== invId) : [...prev, invId]
+    );
   };
 
   const handleSelectPayment = (payId: string) => {
-    setSelectedPay((prev) => (prev === payId ? null : payId));
+    setSelectedPays((prev) =>
+      prev.includes(payId) ? prev.filter((id) => id !== payId) : [...prev, payId]
+    );
   };
 
   const handleMatch = async () => {
-    if (!selectedInv || !selectedPay || manualBusyV5.current) return;
+    if (selectedInvObjs.length === 0 || selectedPayObjs.length === 0 || isInvalidManyToMany || manualBusyV5.current) return;
 
     manualBusyV5.current = true;
     setLoading(true);
     setMsg(null);
 
     try {
-      const invoice = openInvoices.find(
-        item => item.id === selectedInv
-      );
-
-      const payment = unmappedPayments.find(
-        item => item.id === selectedPay
-      );
-
-      if (!invoice || !payment) {
-        throw new Error(
-          "Lancamentos nao encontrados. Atualize os dados."
-        );
-      }
-
-      const expectedInvoiceRemaining = strictResidualV5(
-        invoice.remaining_amount
-      );
-
-      const expectedPaymentRemaining = strictResidualV5(
-        payment.remaining_amount
-      );
-
+      const labelRight = isReceivable ? "recebimento(s)" : "pagamento(s)";
       const approved = window.confirm(
-        "Confirmar conciliação manual?\n\n" +
-        "Saldo da nota: " +
-        formatMoney(expectedInvoiceRemaining) +
-        (isReceivable ? "\nSaldo do recebimento: " : "\nSaldo do pagamento: ") +
-        formatMoney(expectedPaymentRemaining) +
-        "\n\nA baixa será limitada ao menor saldo.\n" +
-        "Confirme somente após revisar os lançamentos."
+        `Confirmar conciliação manual (${selectedInvObjs.length} nota(s) × ${selectedPayObjs.length} ${labelRight})?\n\n` +
+        `Total selecionado em notas: ${formatMoney(totalInvSelected)}\n` +
+        `Total selecionado em ${labelRight}: ${formatMoney(totalPaySelected)}\n\n` +
+        `A baixa será limitada ao menor saldo disponível.\n` +
+        `Confirme somente após revisar os lançamentos.`
       );
 
       if (!approved) return;
 
-      await onConfirmMatch(
-        selectedInv,
-        selectedPay,
-        expectedInvoiceRemaining,
-        expectedPaymentRemaining
-      );
-      setMsg({ text: "Conciliação manual aplicada e auditada com sucesso!", type: "success" });
-      setSelectedInv(null);
-      setSelectedPay(null);
+      let appliedPairs = 0;
+
+      if (selectedInvObjs.length >= 1 && selectedPayObjs.length === 1) {
+        // 1×1 ou N notas × 1 pagamento
+        const pay = selectedPayObjs[0];
+        let payRemCents = Math.round(parseFloat(strictResidualV5(pay.remaining_amount)) * 100);
+        for (const inv of selectedInvObjs) {
+          if (payRemCents <= 0) break;
+          const invRemStr = strictResidualV5(inv.remaining_amount);
+          const invRemCents = Math.round(parseFloat(invRemStr) * 100);
+          const payRemStr = (payRemCents / 100).toFixed(2);
+          await onConfirmMatch(inv.id, pay.id, invRemStr, payRemStr);
+          payRemCents -= Math.min(invRemCents, payRemCents);
+          appliedPairs += 1;
+        }
+      } else {
+        // 1 nota × N pagamentos
+        const inv = selectedInvObjs[0];
+        let invRemCents = Math.round(parseFloat(strictResidualV5(inv.remaining_amount)) * 100);
+        for (const pay of selectedPayObjs) {
+          if (invRemCents <= 0) break;
+          const payRemStr = strictResidualV5(pay.remaining_amount);
+          const payRemCents = Math.round(parseFloat(payRemStr) * 100);
+          const invRemStr = (invRemCents / 100).toFixed(2);
+          await onConfirmMatch(inv.id, pay.id, invRemStr, payRemStr);
+          invRemCents -= Math.min(invRemCents, payRemCents);
+          appliedPairs += 1;
+        }
+      }
+
+      setMsg({
+        text:
+          appliedPairs > 1
+            ? `Conciliação manual 1-para-N aplicada com sucesso (${appliedPairs} baixas auditadas)!`
+            : "Conciliação manual aplicada e auditada com sucesso!",
+        type: "success",
+      });
+      setSelectedInvs([]);
+      setSelectedPays([]);
     } catch (err: any) {
       setMsg({ text: `Erro ao conciliar: ${err.message}`, type: "error" });
     } finally {
@@ -217,12 +245,12 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {(selectedInv || selectedPay) && (
+          {(selectedInvs.length > 0 || selectedPays.length > 0) && (
             <button
               type="button"
               onClick={() => {
-                setSelectedInv(null);
-                setSelectedPay(null);
+                setSelectedInvs([]);
+                setSelectedPays([]);
               }}
               className="px-3 py-2 rounded-lg text-xs font-semibold flex items-center space-x-1.5 border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 transition"
               title="Limpar os itens selecionados"
@@ -294,7 +322,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
               </div>
             ) : (
               filteredInvoices.map((inv) => {
-                const isSelected = selectedInv === inv.id;
+                const isSelected = selectedInvs.includes(inv.id);
                 const isHistExpanded = showFullHistory || expandedHistories.has(inv.id);
 
                 return (
@@ -395,7 +423,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
               </div>
             ) : (
               filteredPayments.map((pay) => {
-                const isSelected = selectedPay === pay.id;
+                const isSelected = selectedPays.includes(pay.id);
                 const isHistExpanded = showFullHistory || expandedHistories.has(pay.id);
 
                 return (
@@ -466,75 +494,133 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
       </div>
 
       {/* PAINEL DE AUDITORIA E COMPARAÇÃO DOS SELECIONADOS */}
-      {(invObj || payObj) && (
+      {(selectedInvObjs.length > 0 || selectedPayObjs.length > 0) && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-4 bg-slate-50 rounded-xl border border-slate-200">
-          {/* Detalhes Nota Selecionada */}
-          {invObj ? (
+          {/* Detalhes Notas Selecionadas */}
+          {selectedInvObjs.length > 0 ? (
             <div className="p-3.5 bg-amber-50/90 rounded-lg border border-amber-300 text-xs space-y-2">
               <div className="flex justify-between items-center font-bold text-amber-950 border-b border-amber-200 pb-1.5">
-                <span className="text-sm">Nota Fiscal: NF {displayNf(invObj.extracted_nf, invObj.history)}</span>
+                <span className="text-sm">
+                  {selectedInvObjs.length === 1
+                    ? `Nota Fiscal: NF ${displayNf(invObj.extracted_nf, invObj.history)}`
+                    : `${selectedInvObjs.length} Notas Fiscais Selecionadas`}
+                </span>
                 <div className="flex items-center space-x-2">
-                  <span className="font-mono text-sm text-amber-900">{formatMoney(invObj.remaining_amount)}</span>
+                  <span className="font-mono text-sm text-amber-900">{formatMoney(totalInvSelected)}</span>
                   <button
                     type="button"
-                    onClick={() => setSelectedInv(null)}
+                    onClick={() => setSelectedInvs([])}
                     className="text-[10px] font-semibold text-amber-700 hover:text-amber-950 underline"
-                    title="Desmarcar esta nota"
+                    title="Desmarcar todas as notas"
                   >
                     desmarcar
                   </button>
                 </div>
               </div>
-              <p className="font-semibold text-slate-800">{invObj.extracted_supplier || (isReceivable ? "Cliente não identificado" : "Fornecedor não identificado")}</p>
-              <p className="text-[11px] text-slate-600">Data de Emissão: <strong className="font-mono">{invObj.trans_date}</strong></p>
-              <div className="mt-1">
-                <span className="text-[10px] font-bold text-amber-900 uppercase tracking-wider">
-                  {isReceivable ? "Histórico Integral da Nota:" : "Histórico Integral da Provisão:"}
-                </span>
-                <div className="mt-1 p-2 bg-white rounded border border-amber-200 font-mono text-[11px] text-slate-900 break-words whitespace-pre-wrap select-text leading-relaxed">
-                  {invObj.history}
+              {selectedInvObjs.length === 1 ? (
+                <>
+                  <p className="font-semibold text-slate-800">{invObj.extracted_supplier || (isReceivable ? "Cliente não identificado" : "Fornecedor não identificado")}</p>
+                  <p className="text-[11px] text-slate-600">Data de Emissão: <strong className="font-mono">{invObj.trans_date}</strong></p>
+                  <div className="mt-1">
+                    <span className="text-[10px] font-bold text-amber-900 uppercase tracking-wider">
+                      {isReceivable ? "Histórico Integral da Nota:" : "Histórico Integral da Provisão:"}
+                    </span>
+                    <div className="mt-1 p-2 bg-white rounded border border-amber-200 font-mono text-[11px] text-slate-900 break-words whitespace-pre-wrap select-text leading-relaxed">
+                      {invObj.history}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                  {selectedInvObjs.map((inv) => (
+                    <div key={inv.id} className="flex items-center justify-between gap-2 bg-white rounded border border-amber-200 px-2.5 py-1.5">
+                      <span className="truncate font-semibold text-slate-800">
+                        NF {displayNf(inv.extracted_nf, inv.history)} • {inv.trans_date}
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-mono font-bold text-amber-900">{formatMoney(inv.remaining_amount)}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectInvoice(inv.id)}
+                          className="text-amber-600 hover:text-rose-600"
+                          title="Remover nota"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              </div>
+              )}
             </div>
           ) : (
             <div className="p-6 rounded-lg border-2 border-dashed border-amber-200 text-center text-amber-700 text-xs italic flex items-center justify-center">
-              Selecione uma nota fiscal na coluna 1 para revisar os detalhes.
+              Selecione uma ou mais notas fiscais na coluna 1.
             </div>
           )}
 
-          {/* Detalhes Pagamento / Recebimento Selecionado */}
-          {payObj ? (
+          {/* Detalhes Pagamentos / Recebimentos Selecionados */}
+          {selectedPayObjs.length > 0 ? (
             <div className="p-3.5 bg-blue-50/90 rounded-lg border border-blue-300 text-xs space-y-2">
               <div className="flex justify-between items-center font-bold text-blue-950 border-b border-blue-200 pb-1.5">
-                <span className="text-sm">{isReceivable ? "Recebimento" : "Pagamento"}: Lançamento #{payObj.row_index}</span>
+                <span className="text-sm">
+                  {selectedPayObjs.length === 1
+                    ? `${isReceivable ? "Recebimento" : "Pagamento"}: Lançamento #${payObj.row_index}`
+                    : `${selectedPayObjs.length} ${isReceivable ? "Recebimentos" : "Pagamentos"} Selecionados`}
+                </span>
                 <div className="flex items-center space-x-2">
-                  <span className="font-mono text-sm text-blue-900">{formatMoney(payObj.remaining_amount)}</span>
+                  <span className="font-mono text-sm text-blue-900">{formatMoney(totalPaySelected)}</span>
                   <button
                     type="button"
-                    onClick={() => setSelectedPay(null)}
+                    onClick={() => setSelectedPays([])}
                     className="text-[10px] font-semibold text-blue-700 hover:text-blue-950 underline"
-                    title="Desmarcar este lançamento"
+                    title="Desmarcar todos"
                   >
                     desmarcar
                   </button>
                 </div>
               </div>
-              <p className="font-semibold text-slate-800">{payObj.extracted_supplier || "Sem nome identificado"}</p>
-              <p className="text-[11px] text-slate-600">{isReceivable ? "Data do Recebimento:" : "Data do Pagamento:"} <strong className="font-mono">{payObj.trans_date}</strong></p>
-              <div className="mt-1">
-                <span className="text-[10px] font-bold text-blue-900 uppercase tracking-wider">
-                  {isReceivable ? "Histórico Integral do Recebimento:" : "Histórico Integral do Pagamento:"}
-                </span>
-                <div className="mt-1 p-2 bg-white rounded border border-blue-200 font-mono text-[11px] text-slate-900 break-words whitespace-pre-wrap select-text leading-relaxed">
-                  {payObj.history}
+              {selectedPayObjs.length === 1 ? (
+                <>
+                  <p className="font-semibold text-slate-800">{payObj.extracted_supplier || "Sem nome identificado"}</p>
+                  <p className="text-[11px] text-slate-600">{isReceivable ? "Data do Recebimento:" : "Data do Pagamento:"} <strong className="font-mono">{payObj.trans_date}</strong></p>
+                  <div className="mt-1">
+                    <span className="text-[10px] font-bold text-blue-900 uppercase tracking-wider">
+                      {isReceivable ? "Histórico Integral do Recebimento:" : "Histórico Integral do Pagamento:"}
+                    </span>
+                    <div className="mt-1 p-2 bg-white rounded border border-blue-200 font-mono text-[11px] text-slate-900 break-words whitespace-pre-wrap select-text leading-relaxed">
+                      {payObj.history}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                  {selectedPayObjs.map((pay) => (
+                    <div key={pay.id} className="flex items-center justify-between gap-2 bg-white rounded border border-blue-200 px-2.5 py-1.5">
+                      <span className="truncate font-semibold text-slate-800">
+                        Lanç. #{pay.row_index} • {pay.trans_date}
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-mono font-bold text-blue-900">{formatMoney(pay.remaining_amount)}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectPayment(pay.id)}
+                          className="text-blue-600 hover:text-rose-600"
+                          title="Remover lançamento"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              </div>
+              )}
             </div>
           ) : (
             <div className="p-6 rounded-lg border-2 border-dashed border-blue-200 text-center text-blue-700 text-xs italic flex items-center justify-center">
               {isReceivable
-                ? "Selecione um recebimento na coluna 2 para revisar os detalhes."
-                : "Selecione um pagamento na coluna 2 para revisar os detalhes."}
+                ? "Selecione um ou mais recebimentos na coluna 2."
+                : "Selecione um ou mais pagamentos na coluna 2."}
             </div>
           )}
         </div>
@@ -543,36 +629,44 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
       {/* Barra de Ação e Associação */}
       <div className="p-4 bg-slate-100/90 rounded-xl border border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-4">
         <div className="text-xs text-slate-700">
-          {invObj && payObj ? (
+          {isInvalidManyToMany ? (
+            <span className="text-rose-700 font-semibold">
+              Para manter rastreabilidade exata, selecione 1×1, várias notas × 1 {isReceivable ? "recebimento" : "pagamento"} ou 1 nota × vários {isReceivable ? "recebimentos" : "pagamentos"}.
+            </span>
+          ) : selectedInvObjs.length > 0 && selectedPayObjs.length > 0 ? (
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-bold text-amber-900 bg-amber-100 px-2.5 py-1 rounded border border-amber-200">
-                NF {displayNf(invObj.extracted_nf, invObj.history)}: {formatMoney(invObj.remaining_amount)}
+                {selectedInvObjs.length === 1
+                  ? `NF ${displayNf(invObj.extracted_nf, invObj.history)}`
+                  : `${selectedInvObjs.length} Notas`}: {formatMoney(totalInvSelected)}
               </span>
               <ArrowRight className="w-4 h-4 text-slate-400" />
               <span className="font-bold text-blue-900 bg-blue-100 px-2.5 py-1 rounded border border-blue-200">
-                {isReceivable ? "Recebimento" : "Pagamento"}: {formatMoney(payObj.remaining_amount)}
+                {selectedPayObjs.length === 1
+                  ? (isReceivable ? "Recebimento" : "Pagamento")
+                  : `${selectedPayObjs.length} ${isReceivable ? "Recebimentos" : "Pagamentos"}`}: {formatMoney(totalPaySelected)}
               </span>
-              {parseFloat(invObj.remaining_amount) === parseFloat(payObj.remaining_amount) ? (
+              {Math.abs(totalInvSelected - totalPaySelected) < 0.005 ? (
                 <span className="text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">
-                  ✓ Valores 100% Iguais
+                  ✓ Soma 100% Igual
                 </span>
               ) : (
                 <span className="text-[11px] font-bold text-amber-700 bg-amber-100 px-2 py-0.5 rounded">
-                  Diferença: {formatMoney(Math.abs(parseFloat(invObj.remaining_amount) - parseFloat(payObj.remaining_amount)))}
+                  Diferença: {formatMoney(Math.abs(totalInvSelected - totalPaySelected))}
                 </span>
               )}
             </div>
           ) : (
             <span className="text-slate-500 italic">
               {isReceivable
-                ? "Selecione uma nota fiscal à esquerda e um recebimento à direita para associar."
-                : "Selecione uma nota fiscal à esquerda e um pagamento à direita para associar."}
+                ? "Selecione uma ou mais notas à esquerda e recebimentos à direita (1×1, N×1 ou 1×N)."
+                : "Selecione uma ou mais notas à esquerda e pagamentos à direita (1×1, N×1 ou 1×N)."}
             </span>
           )}
         </div>
 
         <button
-          disabled={!selectedInv || !selectedPay || loading}
+          disabled={selectedInvObjs.length === 0 || selectedPayObjs.length === 0 || isInvalidManyToMany || loading}
           onClick={handleMatch}
           className="px-6 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-300 text-white rounded-lg text-xs font-bold shadow-md transition disabled:cursor-not-allowed whitespace-nowrap flex items-center gap-2"
         >

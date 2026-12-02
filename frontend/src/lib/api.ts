@@ -1011,6 +1011,25 @@ export async function convertBankPdfToExcel(file: File): Promise<Blob> {
   return res.blob();
 }
 
+export async function convertBankPdfsBatchToExcel(files: File[]): Promise<Blob> {
+  const form = new FormData();
+  files.forEach((f) => form.append("files", f));
+  const res = await authFetch(`${API_BASE}/bank/convert-pdf-to-excel-batch`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao converter extratos em lote (HTTP ${res.status}).`);
+  }
+  return res.blob();
+}
+
 export async function runBankReconciliation(params: {
   statementFile: File;
   ledgerFile?: File | null;
@@ -1330,6 +1349,10 @@ export interface BalanceSheetFicha {
   dispense_reason?: string;
   observations?: string;
   support_doc_note?: string;
+  balance_changed?: boolean;
+  previous_balance?: number;
+  reviewed?: boolean;
+  reviewed_at?: string;
   items: FichaItem[];
   documents: FichaDocument[];
 }

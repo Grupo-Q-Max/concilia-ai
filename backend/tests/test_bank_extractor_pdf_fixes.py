@@ -61,6 +61,63 @@ class BankExtractorPdfFixesTests(unittest.TestCase):
         # Saldo final calculado bate exatamente com o SALDO TOTAL DISPONÍVEL DIA (28.286,71)
         self.assertEqual(res["final_balance"], Decimal("28286.71"))
 
+    def test_scanned_pdf_raises_clear_message(self):
+        fake_page = MagicMock()
+        fake_page.extract_text.return_value = "   "
+        fake_pdf = MagicMock()
+        fake_pdf.__enter__.return_value = fake_pdf
+        fake_pdf.__exit__.return_value = None
+        fake_pdf.pages = [fake_page]
+
+        with patch("pdfplumber.open", return_value=fake_pdf):
+            with self.assertRaises(ValueError) as ctx:
+                extract_transactions_from_pdf("scanned.pdf")
+        self.assertIn("imagem escaneada", str(ctx.exception).lower())
+
+    def test_batch_excel_export_and_divergent_items_sheet(self):
+        import os, tempfile, openpyxl
+        from app.engine.bank_extractor import convert_multiple_bank_statements_to_excel
+        from app.engine.elyon_processor import export_elyon_to_excel
+
+        tmp = tempfile.mkdtemp()
+        batch_out = os.path.join(tmp, "batch.xlsx")
+        sample_parsed = {
+            "bank_name": "Banco Itaú",
+            "company_name": "EMPRESA TESTE",
+            "period": "01/10/2026 a 31/10/2026",
+            "final_balance": Decimal("100.00"),
+            "transactions": [
+                {"trans_date": "2026-10-05", "trans_date_br": "05/10/2026", "history": "PIX", "counterparty": "A", "cnpj_cpf": "", "amount": Decimal("100.00"), "balance": Decimal("100.00"), "internal": False}
+            ],
+        }
+        convert_multiple_bank_statements_to_excel(
+            [("Extrato_Outubro.pdf", sample_parsed), ("Extrato_Novembro.pdf", sample_parsed)],
+            batch_out,
+        )
+        wb_b = openpyxl.load_workbook(batch_out)
+        self.assertEqual(wb_b.sheetnames, ["Resumo", "Extrato_Outubro", "Extrato_Novembro"])
+        wb_b.close()
+
+        # Testa aba Itens Divergentes no Excel do ELYON
+        elyon_out = os.path.join(tmp, "elyon_div.xlsx")
+        export_elyon_to_excel(
+            {
+                "conferencia": [{"date": "2026-10-05", "date_br": "05/10/2026", "valor_extrato": -500.0, "valor_relatorio": -300.0, "diferenca": -200.0, "status": "DIVERGENTE"}],
+                "relatorio": [{"date": "2026-10-05", "date_br": "05/10/2026", "history": "PGTO FORN A", "amount": -300.0}],
+                "extrato_items": [
+                    {"date": "2026-10-05", "date_br": "05/10/2026", "history": "BOLETO FORN A", "amount": -300.0},
+                    {"date": "2026-10-05", "date_br": "05/10/2026", "history": "TARIFA NAO LANCADA", "amount": -200.0},
+                ],
+            },
+            elyon_out,
+        )
+        wb_e = openpyxl.load_workbook(elyon_out)
+        self.assertEqual(wb_e.sheetnames, ["Conferencia", "Relatório", "Itens Divergentes"])
+        ws_div = wb_e["Itens Divergentes"]
+        self.assertEqual(ws_div["C2"].value, "TARIFA NAO LANCADA")
+        self.assertEqual(ws_div["D2"].value, -200.0)
+        wb_e.close()
+
 
 if __name__ == "__main__":
     unittest.main()

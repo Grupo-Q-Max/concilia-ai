@@ -200,7 +200,7 @@ export default function BalanceSheetReconciliationView() {
   // Search & filters
   const [searchTerm, setSearchTerm] = useState("");
   const [groupFilter, setGroupFilter] = useState<"ALL" | "1" | "2">("ALL");
-  const [statusFilter, setStatusFilter] = useState<"ALL" | "PENDING" | "RECONCILED" | "NO_DOC">("ALL");
+  const [statusFilter, setStatusFilter] = useState<"ALL" | "PENDING" | "RECONCILED" | "NO_DOC" | "CHANGED" | "UNREVIEWED">("ALL");
   const [balanceteSearch, setBalanceteSearch] = useState("");
   const [balanceteTypeFilter, setBalanceteTypeFilter] = useState<"ALL" | "ANALYTICAL" | "SYNTHETIC">("ALL");
   const [fichaSidebarSearch, setFichaSidebarSearch] = useState("");
@@ -229,7 +229,9 @@ export default function BalanceSheetReconciliationView() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const updateBalancesInputRef = useRef<HTMLInputElement>(null);
+  const rolloverInputRef = useRef<HTMLInputElement>(null);
   const updateBalancesRef = useRef<boolean>(false);
+  const rolloverModeRef = useRef<boolean>(false);
   const [updatingBalances, setUpdatingBalances] = useState(false);
   const quickAttachInputRef = useRef<HTMLInputElement>(null);
   const dywidagCompletoInputRef = useRef<HTMLInputElement>(null);
@@ -653,6 +655,15 @@ export default function BalanceSheetReconciliationView() {
         Math.round((Number(a.final_balance) || 0) * 100) !== 0
     );
 
+    // Modo "Virar Mês": cria um NOVO mapa aproveitando Analíticas/Sintéticas, capa e observações recorrentes
+    if (rolloverModeRef.current && accounts.length > 0) {
+      if (rawAccounts.length === 0) {
+        throw new Error("Nenhuma conta foi encontrada no balancete do novo mês.");
+      }
+      await applyRolloverMonth(rawAccounts, parsedMeta, displayFilename, mode);
+      return;
+    }
+
     // Modo "Atualizar Saldos do Balancete": mantém fichas, itens, documentos e observações já preenchidos
     if (updateBalancesRef.current && accounts.length > 0) {
       if (rawAccounts.length === 0) {
@@ -789,17 +800,25 @@ export default function BalanceSheetReconciliationView() {
 
     let preservedFichas = 0;
     let createdFichas = 0;
+    let changedBalancesCount = 0;
     const nextFichas: Record<string, BalanceSheetFicha> = { ...fichas };
     nextAna.forEach((acc) => {
       const existing = fichas[acc.code];
       if (existing) {
         preservedFichas += 1;
+        const oldCents = Math.round((Number(existing.balance_sheet_balance) || 0) * 100);
+        const newCents = Math.round((Number(acc.final_balance) || 0) * 100);
+        const didChange = oldCents !== newCents;
+        if (didChange) changedBalancesCount += 1;
         nextFichas[acc.code] = {
           ...existing,
           classification: acc.classification,
           description: acc.description,
           balance_sheet_balance: acc.final_balance,
           indicator: acc.indicator,
+          balance_changed: didChange ? true : existing.balance_changed,
+          previous_balance: didChange ? existing.balance_sheet_balance : existing.previous_balance,
+          reviewed: didChange ? false : existing.reviewed,
         };
       } else {
         createdFichas += 1;
@@ -809,6 +828,7 @@ export default function BalanceSheetReconciliationView() {
           description: acc.description,
           balance_sheet_balance: acc.final_balance,
           indicator: acc.indicator,
+          balance_changed: true,
           items: [
             {
               id: "fixed_1",
@@ -847,12 +867,148 @@ export default function BalanceSheetReconciliationView() {
 
     setSuccessMsg(
       `Saldos do balancete atualizados! ${updatedCount} conta(s) atualizada(s)` +
-        (newCount ? `, ${newCount} nova(s) no balancete` : "") +
+        (changedBalancesCount ? `, ${changedBalancesCount} com saldo alterado (destacadas em laranja)` : " (nenhum saldo mudou)") +
+        (newCount ? `, ${newCount} nova(s)` : "") +
         `. ${preservedFichas} ficha(s) mantiveram o que já estava preenchido` +
         (createdFichas ? `, ${createdFichas} ficha(s) nova(s) criada(s)` : "") +
-        (removedFichas ? ` e ${removedFichas} conta(s) saíram das fichas por estarem com saldo zerado (o preenchimento fica guardado caso o saldo volte)` : "") +
+        (removedFichas ? ` e ${removedFichas} conta(s) saíram das fichas por saldo zerado` : "") +
         "."
     );
+  };
+
+  // "Virar Mês": cria um NOVO mapa salvo aproveitando Analíticas/Sintéticas, capa e observações recorrentes
+  const applyRolloverMonth = async (
+    rawAccounts: BalanceSheetAccount[],
+    parsedMeta: any,
+    displayFilename: string,
+    mode: "STANDARD" | "DYWIDAG"
+  ) => {
+    const keyOf = (a: { code: string; classification: string }) => `${a.code}::${a.classification}`;
+    const oldByKey = new Map(accounts.map((a) => [keyOf(a), a]));
+    const oldByCode = new Map(accounts.map((a) => [a.code, a]));
+
+    const mergedAccounts: BalanceSheetAccount[] = rawAccounts.map((nAcc) => {
+      const old = oldByKey.get(keyOf(nAcc)) || oldByCode.get(nAcc.code);
+      return old ? { ...nAcc, is_analytical: old.is_analytical } : nAcc;
+    });
+
+    const nextAna = mergedAccounts.filter(
+      (a) =>
+        a.is_analytical &&
+        (a.group === 1 || a.group === 2) &&
+        Math.round((Number(a.final_balance) || 0) * 100) !== 0
+    );
+
+    const todayIso = getTodayIso();
+    const nextPeriod = parsedMeta?.period || "";
+    const refDate =
+      nextPeriod && nextPeriod.includes("-")
+        ? nextPeriod.split("-").pop()?.trim() || formatBrDate(todayIso)
+        : formatBrDate(todayIso);
+
+    const nextMeta: BalanceSheetMetadata = {
+      company_name: parsedMeta?.company_name || metadata.company_name || "",
+      cnpj: parsedMeta?.cnpj || metadata.cnpj || "",
+      period: nextPeriod,
+      reconciliation_date: todayIso,
+      preparer: metadata.preparer || getStoredAuthUser()?.name || "",
+      reviewer: metadata.reviewer || "",
+      review_date: "",
+      source_mode: metadata.source_mode || mode,
+    };
+
+    const nextFichas: Record<string, BalanceSheetFicha> = {};
+    let carriedObs = 0;
+    nextAna.forEach((acc) => {
+      const prevF = fichas[acc.code];
+      if (prevF?.observations?.trim()) carriedObs += 1;
+      nextFichas[acc.code] = {
+        code: acc.code,
+        classification: acc.classification,
+        description: acc.description,
+        balance_sheet_balance: acc.final_balance,
+        indicator: acc.indicator,
+        items: [
+          {
+            id: "fixed_1",
+            date: refDate,
+            description: "SALDO CONFORME DOC. SUPORTE",
+            debit: 0,
+            credit: 0,
+          },
+        ],
+        documents: [],
+        observations: prevF?.observations || "",
+        support_doc_note: "",
+        reviewed: false,
+        balance_changed: false,
+      };
+    });
+
+    skipAutoSaveRef.current = true;
+    setMetadata(nextMeta);
+    setAccounts(mergedAccounts);
+    setFichas(nextFichas);
+    setUploadedFilename(displayFilename);
+    setSelectedAccountCode(nextAna[0]?.code || "");
+    setSubTab("painel");
+    setShowDywidagPanel(false);
+    setLastRemovedAccount(null);
+    rolloverModeRef.current = false;
+
+    let savedSuffix = "";
+    try {
+      const created = await saveBalanceSheetMap({
+        metadata: nextMeta,
+        accounts: mergedAccounts,
+        fichas: nextFichas,
+        selectedAccountCode: nextAna[0]?.code || "",
+        filename: displayFilename,
+      });
+      setActiveMapId(created.id);
+      setSavedMaps((prev) => [created, ...prev.filter((m) => m.id !== created.id)]);
+      savedSuffix = ` Novo mapa salvo por 3 dias (até ${formatExpiryFull(created.expires_at)}), preservando o mês anterior intacto.`;
+    } catch {
+      setActiveMapId("");
+    }
+
+    setSuccessMsg(
+      `Mês virado com sucesso! ${nextAna.length} ficha(s) criada(s) herdando suas escolhas Analítica/Sintética` +
+        (carriedObs ? ` e ${carriedObs} observação(ões) recorrente(s)` : "") +
+        `.${savedSuffix}`
+    );
+  };
+
+  const handleToggleReviewed = (code: string) => {
+    setFichas((prev) => {
+      const cur = prev[code];
+      if (!cur) return prev;
+      const nextRev = !cur.reviewed;
+      return {
+        ...prev,
+        [code]: {
+          ...cur,
+          reviewed: nextRev,
+          reviewed_at: nextRev ? new Date().toISOString() : undefined,
+          balance_changed: nextRev ? false : cur.balance_changed,
+        },
+      };
+    });
+  };
+
+  const handleRolloverFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) {
+      rolloverModeRef.current = false;
+      return;
+    }
+    rolloverModeRef.current = true;
+    try {
+      await processBalanceteFile(file, false);
+    } finally {
+      rolloverModeRef.current = false;
+    }
   };
 
   // Handle Standard Single-File Balancete Upload (shared by file input & drag-and-drop)
@@ -1364,6 +1520,8 @@ export default function BalanceSheetReconciliationView() {
         if (statusFilter === "RECONCILED" && !m?.isReconciled) return false;
         if (statusFilter === "PENDING" && m?.isReconciled) return false;
         if (statusFilter === "NO_DOC" && (docsLen > 0 || noteLen > 0)) return false;
+        if (statusFilter === "CHANGED" && !fichas[acc.code]?.balance_changed) return false;
+        if (statusFilter === "UNREVIEWED" && fichas[acc.code]?.reviewed) return false;
       }
       if (!term) return true;
       return (
@@ -1645,6 +1803,13 @@ export default function BalanceSheetReconciliationView() {
       />
       <input
         type="file"
+        ref={rolloverInputRef}
+        onChange={handleRolloverFile}
+        accept=".xlsx,.xls,.xlsm,.csv,.xml"
+        className="hidden"
+      />
+      <input
+        type="file"
         ref={dywidagCompletoInputRef}
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -1854,6 +2019,19 @@ export default function BalanceSheetReconciliationView() {
                   <RefreshCw className="w-4 h-4 shrink-0" />
                 )}
                 <span>Atualizar Saldos do Balancete</span>
+              </button>
+            )}
+
+            {accounts.length > 0 && (
+              <button
+                type="button"
+                onClick={() => rolloverInputRef.current?.click()}
+                disabled={loading || exporting || exportingZip}
+                title="Criar um novo mapa para o próximo mês aproveitando suas marcações Analítica/Sintética, dados da capa e observações recorrentes"
+                className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 transition shadow-sm disabled:opacity-50 whitespace-nowrap"
+              >
+                <CalendarPlus className="w-4 h-4 shrink-0" />
+                <span>Virar Mês</span>
               </button>
             )}
 
@@ -2191,13 +2369,27 @@ export default function BalanceSheetReconciliationView() {
                         { id: "PENDING", label: "Pendentes" },
                         { id: "RECONCILED", label: "Conciliadas" },
                         { id: "NO_DOC", label: "Sem Doc." },
+                        {
+                          id: "CHANGED",
+                          label: `Saldo alterado (${analyticalAccounts.filter((a) => fichas[a.code]?.balance_changed).length})`,
+                        },
+                        {
+                          id: "UNREVIEWED",
+                          label: `Falta revisar (${analyticalAccounts.filter((a) => !fichas[a.code]?.reviewed).length})`,
+                        },
                       ].map((st) => (
                         <button
                           key={st.id}
-                          onClick={() => setStatusFilter(st.id as "ALL" | "PENDING" | "RECONCILED" | "NO_DOC")}
+                          onClick={() =>
+                            setStatusFilter(st.id as "ALL" | "PENDING" | "RECONCILED" | "NO_DOC" | "CHANGED" | "UNREVIEWED")
+                          }
                           className={`px-2.5 py-1.5 rounded-lg font-semibold transition whitespace-nowrap ${
                             statusFilter === st.id
-                              ? "bg-emerald-600 text-white shadow-sm"
+                              ? st.id === "CHANGED"
+                                ? "bg-amber-600 text-white shadow-sm"
+                                : st.id === "UNREVIEWED"
+                                ? "bg-indigo-600 text-white shadow-sm"
+                                : "bg-emerald-600 text-white shadow-sm"
                               : "bg-slate-100 text-slate-600 hover:bg-slate-200"
                           }`}
                         >
@@ -2723,6 +2915,22 @@ export default function BalanceSheetReconciliationView() {
                             <span className="font-mono text-[10px] text-slate-400 truncate">
                               {acc.classification}
                             </span>
+                            {fichas[acc.code]?.balance_changed && (
+                              <span
+                                className="px-1 py-0.5 rounded bg-amber-100 text-amber-800 text-[9px] font-bold shrink-0"
+                                title="Saldo alterado na última atualização do balancete"
+                              >
+                                Alt.
+                              </span>
+                            )}
+                            {fichas[acc.code]?.reviewed && (
+                              <span
+                                className="px-1 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[9px] font-bold shrink-0"
+                                title="Ficha marcada como Revisada"
+                              >
+                                Rev.
+                              </span>
+                            )}
                           </div>
                           <p className="text-[11px] font-medium text-slate-800 truncate mt-0.5" title={acc.description}>
                             {acc.description}
@@ -2777,6 +2985,19 @@ export default function BalanceSheetReconciliationView() {
                       className="inline-flex items-center space-x-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition"
                     >
                       <span>Painel</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleReviewed(currentAccount.code)}
+                      title="Marcar ou desmarcar esta ficha como Revisada (limpa também o alerta de saldo alterado)"
+                      className={`inline-flex items-center space-x-1 px-3 py-1.5 rounded-lg text-xs font-bold border transition ${
+                        fichas[currentAccount.code]?.reviewed
+                          ? "bg-indigo-600 text-white border-indigo-600 hover:bg-indigo-700"
+                          : "bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100"
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>{fichas[currentAccount.code]?.reviewed ? "Revisada ✓" : "Marcar como Revisada"}</span>
                     </button>
                     <button
                       type="button"

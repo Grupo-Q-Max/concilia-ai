@@ -29,6 +29,7 @@ from app.engine.elyon_processor import (
     _parse_date,
     _parse_number,
     _read_all_sheets,
+    append_divergent_items_sheet,
 )
 
 
@@ -458,6 +459,14 @@ def export_associacoes_to_excel(result: Dict[str, Any], out_path: str) -> str:
     ws_con.column_dimensions["C"].width = 16
     ws_con.column_dimensions["D"].width = 16
     ws_con.column_dimensions["E"].width = 32
+
+    if result.get("extrato_items"):
+        append_divergent_items_sheet(
+            wb,
+            result.get("extrato_items", []),
+            result.get("transformado", []),
+            right_label="Transformado",
+        )
 
     wb.save(out_path)
     return out_path

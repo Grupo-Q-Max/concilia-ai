@@ -82,7 +82,8 @@ class TestElyonProcessor(unittest.TestCase):
             # Export to Excel and validate sheets + live formulas
             export_elyon_to_excel(res, out_path)
             wb = openpyxl.load_workbook(out_path, data_only=False)
-            self.assertEqual(wb.sheetnames, ["Conferencia", "Relatório"])
+            self.assertEqual(wb.sheetnames[:2], ["Conferencia", "Relatório"])
+            self.assertIn("Itens Divergentes", wb.sheetnames)
             ws_conf = wb["Conferencia"]
             self.assertEqual(ws_conf["A1"].value, "Data")
             self.assertEqual(ws_conf["D2"].value, "=ROUND(B2-C2,2)")

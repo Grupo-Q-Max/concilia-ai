@@ -147,6 +147,11 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
             pass
 
     full_text = "\n".join(text_pages)
+    if len(full_text.strip()) < 30:
+        raise ValueError(
+            "Este PDF parece ser uma imagem escaneada (sem texto selecionável). "
+            "Solicite o extrato PDF original gerado pelo Internet Banking ou envie em Excel/CSV."
+        )
 
     # Detect Bank (prioritize header lines so a counterparty name like "BANCO DO BRASIL" inside a PIX/TED doesn't hijack an Itaú statement)
     header_upper = "\n".join(lines[:20]).upper()
@@ -747,6 +752,117 @@ def convert_bank_statement_to_excel(
         r2 += 1
     for ci, w in enumerate([14, 18, 18, 18, 20, 24, 24, 16], start=1):
         ws2.column_dimensions[get_column_letter(ci)].width = w
+
+    wb.save(output_path)
+    return output_path
+
+
+def convert_multiple_bank_statements_to_excel(
+    parsed_items: List[Tuple[str, Dict[str, Any]]],
+    output_path: str,
+) -> str:
+    """
+    Converts multiple parsed bank statements [(original_filename, parsed_dict), ...]
+    into a single Excel workbook with a 'Resumo' sheet + 1 structured sheet per file.
+    """
+    wb = openpyxl.Workbook()
+    ws_sum = wb.active
+    ws_sum.title = "Resumo"
+
+    font_header = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    font_reg = Font(name="Calibri", size=10, color="1E293B")
+    font_pos = Font(name="Calibri", size=10, bold=True, color="166534")
+    font_neg = Font(name="Calibri", size=10, bold=True, color="991B1B")
+    fill_navy = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    fill_sub = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+    thin = Side(style="thin", color="CBD5E1")
+    border_thin = Border(left=thin, right=thin, top=thin, bottom=thin)
+    fmt_money = 'R$ #,##0.00;[Red]R$ -#,##0.00'
+
+    sum_headers = ["Arquivo", "Banco", "Período", "Lançamentos", "Entradas (R$)", "Saídas (R$)", "Líquido (R$)", "Saldo Final (R$)"]
+    for ci, h in enumerate(sum_headers, start=1):
+        c = ws_sum.cell(row=1, column=ci, value=h)
+        c.font = font_header
+        c.fill = fill_navy
+        c.border = border_thin
+        c.alignment = Alignment(horizontal="center" if ci in (3, 4) else ("right" if ci >= 5 else "left"))
+    ws_sum.row_dimensions[1].height = 24
+
+    used_titles = {"Resumo"}
+    for file_idx, (orig_name, parsed) in enumerate(parsed_items, start=1):
+        stem = re.sub(r'[\\/*?:\[\]]', "_", Path(orig_name).stem).strip() or f"Extrato_{file_idx}"
+        title = stem[:31]
+        suf = 2
+        while title in used_titles:
+            title = f"{stem[:27]}_{suf}"
+            suf += 1
+        used_titles.add(title)
+
+        txs = parsed.get("transactions", [])
+        real_txs = [t for t in txs if not t.get("internal")]
+        ins = sum((Decimal(str(t["amount"])) for t in real_txs if Decimal(str(t["amount"])) > 0), Decimal("0.00"))
+        outs = sum((Decimal(str(t["amount"])) for t in real_txs if Decimal(str(t["amount"])) < 0), Decimal("0.00"))
+        net = ins + outs
+        final_bal = Decimal(str(parsed.get("final_balance", 0)))
+
+        r_sum = file_idx + 1
+        row_vals = [orig_name, parsed.get("bank_name", ""), parsed.get("period", ""), len(real_txs), float(ins), float(outs), float(net), float(final_bal)]
+        for ci, v in enumerate(row_vals, start=1):
+            c = ws_sum.cell(row=r_sum, column=ci, value=v)
+            c.font = font_reg
+            c.border = border_thin
+            if ci == 4:
+                c.alignment = Alignment(horizontal="center")
+            elif ci >= 5:
+                c.number_format = fmt_money
+                c.alignment = Alignment(horizontal="right")
+
+        ws = wb.create_sheet(title=title)
+        ws.cell(row=1, column=1, value=f"{parsed.get('bank_name', '')} — {parsed.get('company_name', orig_name)}").font = font_bold
+        ws.cell(row=2, column=1, value=f"Arquivo: {orig_name} | Período: {parsed.get('period', '')}").font = font_reg
+        col_headers = ["Data", "Lançamento", "Razão Social", "CNPJ/CPF", "Valor (R$)", "Saldo (R$)"]
+        for ci, h in enumerate(col_headers, start=1):
+            c = ws.cell(row=4, column=ci, value=h)
+            c.font = font_header
+            c.fill = fill_navy
+            c.border = border_thin
+            c.alignment = Alignment(horizontal="center" if ci in (1, 4) else ("right" if ci >= 5 else "left"))
+        ws.row_dimensions[4].height = 22
+
+        for t_idx, tx in enumerate(txs, start=5):
+            amt = float(tx.get("amount", 0))
+            bal = float(tx.get("balance", 0))
+            vals = [
+                tx.get("trans_date_br") or tx.get("trans_date", ""),
+                tx.get("history", ""),
+                tx.get("counterparty", ""),
+                tx.get("cnpj_cpf", ""),
+                amt,
+                bal,
+            ]
+            for ci, v in enumerate(vals, start=1):
+                c = ws.cell(row=t_idx, column=ci, value=v)
+                c.border = border_thin
+                c.font = font_reg
+                if ci in (1, 4):
+                    c.alignment = Alignment(horizontal="center")
+                elif ci == 5:
+                    c.number_format = fmt_money
+                    c.alignment = Alignment(horizontal="right")
+                    c.font = font_neg if amt < 0 else font_pos
+                elif ci == 6:
+                    c.number_format = fmt_money
+                    c.alignment = Alignment(horizontal="right")
+                    c.fill = fill_sub if tx.get("internal") else PatternFill(fill_type=None)
+
+        ws.freeze_panes = "A5"
+        for ci, w in enumerate([14, 48, 28, 20, 18, 18], start=1):
+            ws.column_dimensions[get_column_letter(ci)].width = w
+
+    ws_sum.freeze_panes = "A2"
+    for ci, w in enumerate([34, 22, 24, 14, 18, 18, 18, 18], start=1):
+        ws_sum.column_dimensions[get_column_letter(ci)].width = w
 
     wb.save(output_path)
     return output_path
