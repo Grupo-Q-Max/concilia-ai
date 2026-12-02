@@ -17,10 +17,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import openpyxl
+from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
 from app.engine.elyon_processor import (
     _clean_text,
+    _extract_extrato_from_pdf,
+    _extract_extrato_rows,
+    _find_sheet_by_keywords,
     _norm_key,
     _parse_date,
     _parse_number,
@@ -57,10 +61,15 @@ def _detect_sheet_columns(rows: List[List[Any]]) -> Tuple[int, int, int, int, in
     return 0, 1, 2, 3, 0
 
 
-def process_associacoes_files(file_specs: List[Tuple[str, str]]) -> Dict[str, Any]:
+def process_associacoes_files(
+    file_specs: List[Tuple[str, str]],
+    extrato_path: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Consolidates multiple uploaded files [(tmp_path, original_filename), ...] and
     applies `TransformarConsolidado` faithfully.
+    Optionally compares daily totals against a bank statement file (`extrato_path`),
+    producing a `conferencia` table identical to ELYON.
     """
     if not file_specs:
         raise ValueError("Envie ao menos um arquivo Excel (.xlsx, .xls, .xlsm) ou CSV.")
@@ -167,8 +176,65 @@ def process_associacoes_files(file_specs: List[Tuple[str, str]]) -> Dict[str, An
 
     total_liquido = (total_recebimentos + total_pagamentos).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
+    # Conferência opcional com Extrato Bancário (igual ao ELYON: compara totais por dia)
+    extrato_entries: List[Dict[str, Any]] = []
+    if extrato_path:
+        if Path(extrato_path).suffix.lower() == ".pdf":
+            extrato_entries = _extract_extrato_from_pdf(extrato_path)
+        else:
+            s_ext = _read_all_sheets(extrato_path)
+            preferred = _find_sheet_by_keywords(s_ext, ("extrato", "lancament", "moviment"))
+            if preferred is not None:
+                extrato_entries = _extract_extrato_rows(preferred)
+            if not extrato_entries:
+                for sheet_rows in s_ext.values():
+                    extrato_entries = _extract_extrato_rows(sheet_rows)
+                    if extrato_entries:
+                        break
+
+    conferencia: List[Dict[str, Any]] = []
+    days_ok = 0
+    days_divergent = 0
+    total_extrato = Decimal("0.00")
+    total_diferenca = Decimal("0.00")
+
+    if extrato_path:
+        ext_by_date: Dict[str, Decimal] = {}
+        for e in extrato_entries:
+            d = e["date"]
+            ext_by_date[d] = ext_by_date.get(d, Decimal("0.00")) + e["amount_dec"]
+
+        tr_by_date: Dict[str, Decimal] = {}
+        for item in transformado:
+            d = item["date"]
+            tr_by_date[d] = tr_by_date.get(d, Decimal("0.00")) + Decimal(str(item["amount"])).quantize(Decimal("0.01"))
+
+        all_dates = sorted(set(ext_by_date.keys()) | set(tr_by_date.keys()))
+        for d_iso in all_dates:
+            s_ext = ext_by_date.get(d_iso, Decimal("0.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            s_tr = tr_by_date.get(d_iso, Decimal("0.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            diff = (s_ext - s_tr).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            is_ok = diff == Decimal("0.00")
+            if is_ok:
+                days_ok += 1
+            else:
+                days_divergent += 1
+            d_obj = dt.date.fromisoformat(d_iso)
+            conferencia.append({
+                "date": d_iso,
+                "date_br": d_obj.strftime("%d/%m/%Y"),
+                "valor_extrato": float(s_ext),
+                "valor_transformado": float(s_tr),
+                "diferenca": float(diff),
+                "status": "OK" if is_ok else "DIVERGENTE",
+            })
+
+        total_extrato = sum(ext_by_date.values(), Decimal("0.00")).quantize(Decimal("0.01"))
+        total_diferenca = (total_extrato - total_liquido).quantize(Decimal("0.01"))
+
     return {
         "company": "ASSOCIACOES_CONDOMINIO",
+        "has_extrato": bool(extrato_path),
         "summary": {
             "files_count": len(file_specs),
             "count_total": len(transformado),
@@ -177,8 +243,15 @@ def process_associacoes_files(file_specs: List[Tuple[str, str]]) -> Dict[str, An
             "total_recebimentos": float(total_recebimentos.quantize(Decimal("0.01"))),
             "total_pagamentos": float(total_pagamentos.quantize(Decimal("0.01"))),
             "total_liquido": float(total_liquido),
+            "count_extrato": len(extrato_entries),
+            "total_extrato": float(total_extrato),
+            "total_diferenca": float(total_diferenca),
+            "days_total": len(conferencia),
+            "days_ok": days_ok,
+            "days_divergent": days_divergent,
         },
         "files": files_summary,
+        "conferencia": conferencia,
         "transformado": transformado,
         "consolidado": consolidado,
     }
@@ -186,8 +259,8 @@ def process_associacoes_files(file_specs: List[Tuple[str, str]]) -> Dict[str, An
 
 def export_associacoes_to_excel(result: Dict[str, Any], out_path: str) -> str:
     """
-    Exports both `Transformado` (`DATA`, `HISTÓRICO`, `VALOR`) and
-    `Consolidado` (`HISTÓRICO`, `DATA`, `DÉBITO`, `CRÉDITO`, `ARQUIVO`) to .xlsx.
+    Exports `Conferencia` (when bank statement was attached), `Transformado` (`DATA`, `HISTÓRICO`, `VALOR`),
+    and `Consolidado` (`HISTÓRICO`, `DATA`, `DÉBITO`, `CRÉDITO`, `ARQUIVO ORIGEM`) to .xlsx.
     """
     wb = openpyxl.Workbook()
 
@@ -198,14 +271,90 @@ def export_associacoes_to_excel(result: Dict[str, Any], out_path: str) -> str:
     font_err = Font(name="Calibri", size=10, bold=True, color="991B1B")
 
     fill_navy = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+    fill_ok = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+    fill_err = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
     fill_total = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
 
     thin = Side(style="thin", color="CBD5E1")
     border_thin = Border(left=thin, right=thin, top=thin, bottom=thin)
 
-    # 1. ABA TRANSFORMADO (exatamente A=DATA, B=HISTÓRICO, C=VALOR)
-    ws_tr = wb.active
-    ws_tr.title = "Transformado"
+    conf_rows = result.get("conferencia") or []
+    if conf_rows:
+        # 0. ABA CONFERENCIA (Data | Valor Extrato | Valor Transformado | Diferença | Status)
+        ws_conf = wb.active
+        ws_conf.title = "Conferencia"
+        for col_i, h in enumerate(["Data", "Valor Extrato", "Valor Transformado", "Diferença", "Status"], start=1):
+            c = ws_conf.cell(row=1, column=col_i, value=h)
+            c.font = font_header
+            c.fill = fill_navy
+            c.border = border_thin
+            c.alignment = Alignment(horizontal="center" if col_i in (1, 5) else "right", vertical="center")
+        ws_conf.row_dimensions[1].height = 24
+
+        for idx, item in enumerate(conf_rows, start=2):
+            d_obj = dt.date.fromisoformat(item["date"])
+            c_d = ws_conf.cell(row=idx, column=1, value=d_obj)
+            c_d.number_format = "dd/mm/yyyy"
+            c_d.alignment = Alignment(horizontal="center")
+            c_d.font = font_regular
+            c_d.border = border_thin
+
+            c_e = ws_conf.cell(row=idx, column=2, value=float(item["valor_extrato"]))
+            c_e.number_format = "#,##0.00"
+            c_e.alignment = Alignment(horizontal="right")
+            c_e.font = font_regular
+            c_e.border = border_thin
+
+            c_t = ws_conf.cell(row=idx, column=3, value=float(item["valor_transformado"]))
+            c_t.number_format = "#,##0.00"
+            c_t.alignment = Alignment(horizontal="right")
+            c_t.font = font_regular
+            c_t.border = border_thin
+
+            c_diff = ws_conf.cell(row=idx, column=4, value=f"=ROUND(B{idx}-C{idx},2)")
+            c_diff.number_format = "#,##0.00"
+            c_diff.alignment = Alignment(horizontal="right")
+            is_ok = item.get("status") == "OK"
+            c_diff.font = font_ok if is_ok else font_err
+            c_diff.fill = fill_ok if is_ok else fill_err
+            c_diff.border = border_thin
+
+            c_st = ws_conf.cell(row=idx, column=5, value="OK" if is_ok else "DIVERGENTE")
+            c_st.alignment = Alignment(horizontal="center")
+            c_st.font = font_ok if is_ok else font_err
+            c_st.fill = fill_ok if is_ok else fill_err
+            c_st.border = border_thin
+
+        last_c = len(conf_rows) + 1
+        tot_c = last_c + 1
+        ws_conf.cell(row=tot_c, column=1, value="TOTAL").alignment = Alignment(horizontal="center")
+        for col_i, col_let in ((2, "B"), (3, "C"), (4, "D")):
+            cs = ws_conf.cell(row=tot_c, column=col_i, value=f"=SUM({col_let}2:{col_let}{last_c})")
+            cs.number_format = "#,##0.00"
+            cs.alignment = Alignment(horizontal="right")
+        ws_conf.cell(row=tot_c, column=5, value="").alignment = Alignment(horizontal="center")
+        for col_i in range(1, 6):
+            cell = ws_conf.cell(row=tot_c, column=col_i)
+            cell.font = font_bold
+            cell.fill = fill_total
+            cell.border = border_thin
+
+        ws_conf.conditional_formatting.add(
+            f"D2:D{last_c}",
+            CellIsRule(operator="notEqual", formula=["0"], fill=fill_err, font=font_err),
+        )
+        ws_conf.freeze_panes = "A2"
+        ws_conf.column_dimensions["A"].width = 14
+        ws_conf.column_dimensions["B"].width = 18
+        ws_conf.column_dimensions["C"].width = 20
+        ws_conf.column_dimensions["D"].width = 18
+        ws_conf.column_dimensions["E"].width = 14
+
+        ws_tr = wb.create_sheet(title="Transformado")
+    else:
+        # 1. ABA TRANSFORMADO (exatamente A=DATA, B=HISTÓRICO, C=VALOR)
+        ws_tr = wb.active
+        ws_tr.title = "Transformado"
     for col_i, h in enumerate(["DATA", "HISTÓRICO", "VALOR"], start=1):
         c = ws_tr.cell(row=1, column=col_i, value=h)
         c.font = font_header

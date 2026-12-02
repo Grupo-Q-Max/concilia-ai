@@ -1188,8 +1188,18 @@ export interface AssociacoesConsolidadoRow {
   source_sheet: string;
 }
 
+export interface AssociacoesConferenciaRow {
+  date: string;
+  date_br: string;
+  valor_extrato: number;
+  valor_transformado: number;
+  diferenca: number;
+  status: "OK" | "DIVERGENTE";
+}
+
 export interface AssociacoesProcessResult {
   company: string;
+  has_extrato?: boolean;
   summary: {
     files_count: number;
     count_total: number;
@@ -1198,15 +1208,28 @@ export interface AssociacoesProcessResult {
     total_recebimentos: number;
     total_pagamentos: number;
     total_liquido: number;
+    count_extrato?: number;
+    total_extrato?: number;
+    total_diferenca?: number;
+    days_total?: number;
+    days_ok?: number;
+    days_divergent?: number;
   };
   files: { filename: string; sheets_read: number; rows_extracted: number }[];
+  conferencia?: AssociacoesConferenciaRow[];
   transformado: AssociacoesTransformadoRow[];
   consolidado: AssociacoesConsolidadoRow[];
 }
 
-export async function processAssociacoesBankFiles(files: File[]): Promise<AssociacoesProcessResult> {
+export async function processAssociacoesBankFiles(
+  files: File[],
+  extratoFile?: File | null
+): Promise<AssociacoesProcessResult> {
   const form = new FormData();
   files.forEach((f) => form.append("files", f));
+  if (extratoFile) {
+    form.append("extrato_file", extratoFile);
+  }
 
   const res = await authFetch(`${API_BASE}/bank/companies/associacoes/process`, {
     method: "POST",

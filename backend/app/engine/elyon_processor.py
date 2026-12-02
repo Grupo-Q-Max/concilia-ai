@@ -816,11 +816,150 @@ def _extract_santander_consolidado_pdf(pdf_path: str) -> Optional[List[Dict[str,
     return out
 
 
+def _extract_itau_mensal_pdf(pdf_path: str) -> Optional[List[Dict[str, Any]]]:
+    """
+    Dedicated parser for Itaú 'extrato mensal' consolidated PDFs (supports single or multiple accounts in one PDF):
+    - Reads each 'Conta Corrente | Movimentação' table and stops at 'Saldo em C/C' / 'Saldo final' / 'totalizador'.
+    - Strips left-margin legend notes that pdfplumber merges on page 1 before the DD/MM column.
+    - Carries forward DD/MM across multiple lines on the same day.
+    - Handles trailing '-' for debits, strips the right-hand balance column, skips internal Aplic Aut Mais
+      sweeps (Apl/Res/SALDO APLIC AUT MAIS), and keeps real income like 'Rend Pago Aplic Aut Mais'.
+    Returns None if the PDF is not in this Itaú monthly layout.
+    """
+    import pdfplumber
+
+    full_lines: List[str] = []
+    with pdfplumber.open(pdf_path) as pdf:
+        for page in pdf.pages:
+            txt = page.extract_text() or ""
+            full_lines.extend(txt.splitlines())
+
+    head_norm = _norm_key("\n".join(full_lines[:80]))
+    if "extrato mensal" not in head_norm or (
+        "conta corrente | movimentacao" not in head_norm
+        and not ("entradas r$" in head_norm and "saidas r$" in head_norm)
+    ):
+        return None
+
+    pt_short_months = {
+        "jan": 1, "fev": 2, "mar": 3, "abr": 4, "mai": 5, "jun": 6,
+        "jul": 7, "ago": 8, "set": 9, "out": 10, "nov": 11, "dez": 12,
+    }
+
+    ref_year = dt.date.today().year
+    in_section = False
+    current_date: Optional[dt.date] = None
+    out: List[Dict[str, Any]] = []
+
+    money_re = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d{3})*,\d{2})(-)?(?=\s|$)")
+    # Matches DD/MM either at start of line or right after left-margin legend text on page 1
+    legend_date_re = re.compile(
+        r"^(?:(?:[A-Z]\s*=\s*[^0-9]+|pela\s+Bolsa\s+de\s+Valores|Para\s+demais\s+siglas[^0-9]*|Explicativas\s+no\s+final\s+do\s+extrato)\s+)?(\d{2})/(\d{2})\s+(.*)$",
+        flags=re.IGNORECASE,
+    )
+
+    for raw_line in full_lines:
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            continue
+        nk = _norm_key(line)
+
+        # Update reference year from page header (e.g. "extrato mensal ag 3807 cc 02482-7 set 2026")
+        m_my = re.search(r"\b(" + "|".join(pt_short_months.keys()) + r")\s+(\d{4})\b", nk)
+        if m_my:
+            ref_year = int(m_my.group(2))
+
+        if "data" in nk and "descricao" in nk and ("entradas r$" in nk or "saidas r$" in nk):
+            in_section = True
+            continue
+
+        if not in_section:
+            continue
+
+        # End of current account's Movimentação section (another account may start on later pages)
+        if (
+            nk.startswith("saldo em c/c")
+            or nk.startswith("saldo final")
+            or nk.startswith("totalizador de aplicacoes")
+            or nk.startswith("conta corrente | aplicacoes")
+            or nk.startswith("02. investimentos")
+            or nk.startswith("notas explicativas")
+            or nk.startswith("movimentacao - aplicacoes")
+        ):
+            in_section = False
+            current_date = None
+            continue
+
+        # Skip page footers/headers and sub-header lines
+        if (
+            nk.startswith("extrato mensal")
+            or nk.startswith("este material esta disponivel")
+            or nk in ("(creditos) (debitos)", "creditos debitos")
+            or ("(creditos)" in nk and "(debitos)" in nk)
+            or re.match(r"^\d{6}\s+[A-Z0-9]+\s+\d{2}/\d{2}/\d{4}", line)
+        ):
+            continue
+
+        rest = line
+        m_day = legend_date_re.match(line)
+        if m_day:
+            d_i, mo_i = int(m_day.group(1)), int(m_day.group(2))
+            try:
+                current_date = dt.date(ref_year, mo_i, d_i)
+                rest = m_day.group(3).strip()
+            except ValueError:
+                pass
+
+        if current_date is None:
+            continue
+
+        matches = list(money_re.finditer(rest))
+        if not matches:
+            continue
+
+        desc_part = _norm_key(rest[: matches[0].start()])
+        if not desc_part:
+            continue
+
+        # Ignore balance rows and automatic sweeps (Apl/Res Aplic Aut Mais), while keeping Rend Pago Aplic Aut Mais
+        if (
+            desc_part.startswith("saldo")
+            or desc_part.startswith("apl aplic aut")
+            or desc_part.startswith("res aplic aut")
+            or ("aplic aut mais" in desc_part and not any(k in desc_part for k in ("rend", "juros", "irrf", "iof")))
+        ):
+            continue
+
+        m_val = matches[0]
+        amt_str = m_val.group(1).replace(".", "").replace(",", ".")
+        is_neg = m_val.group(2) == "-"
+        try:
+            amt_dec = Decimal(amt_str)
+            if is_neg:
+                amt_dec = -amt_dec
+            amt_q = amt_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        except InvalidOperation:
+            continue
+
+        out.append({
+            "date": current_date.isoformat(),
+            "date_br": current_date.strftime("%d/%m/%Y"),
+            "amount": float(amt_q),
+            "amount_dec": amt_q,
+        })
+
+    return out
+
+
 def _extract_extrato_from_pdf(pdf_path: str) -> List[Dict[str, Any]]:
-    """Parses a bank statement PDF (Santander Consolidado Inteligente or generic bank_extractor)."""
+    """Parses a bank statement PDF (Santander Consolidado, Itaú Mensal, or generic bank_extractor)."""
     santander_entries = _extract_santander_consolidado_pdf(pdf_path)
     if santander_entries is not None:
         return santander_entries
+
+    itau_entries = _extract_itau_mensal_pdf(pdf_path)
+    if itau_entries is not None:
+        return itau_entries
 
     from app.engine.bank_extractor import parse_bank_statement_file
 

@@ -3949,6 +3949,7 @@ async def bank_company_elyon_export_excel_endpoint(
 @router.post("/bank/companies/associacoes/process")
 async def bank_company_associacoes_process_endpoint(
     files: List[UploadFile] = File(...),
+    extrato_file: Optional[UploadFile] = File(None),
 ):
     """
     Executa a rotina específica de ASSOCIAÇÕES E CONDOMÍNIO (equivalente às macros
@@ -3956,12 +3957,15 @@ async def bank_company_associacoes_process_endpoint(
     - Consolida múltiplos arquivos Excel/CSV (todas as abas) em `Consolidado`
     - Transforma em `Transformado` (`DATA`, `HISTÓRICO`, `VALOR`), prefixando
       `PAGAMENTO ` (crédito -> negativo) e `RECEBIMENTO ` (débito -> positivo).
+    - Opcionalmente confere os totais diários contra um `extrato_file` (.pdf, .xlsx, .xls, .xlsm, .csv).
     """
     import tempfile
     from app.engine.associacoes_processor import process_associacoes_files
 
     allowed_exts = (".xlsx", ".xls", ".xlsm", ".csv")
+    allowed_extrato_exts = (".xlsx", ".xls", ".xlsm", ".csv", ".pdf")
     tmp_specs: List[Tuple[str, str]] = []
+    tmp_extrato: Optional[str] = None
     try:
         for uf in files:
             if not uf or not uf.filename:
@@ -3979,7 +3983,18 @@ async def bank_company_associacoes_process_endpoint(
         if not tmp_specs:
             raise HTTPException(400, "Envie ao menos um arquivo de extrato para consolidar e transformar.")
 
-        return process_associacoes_files(tmp_specs)
+        if extrato_file and extrato_file.filename:
+            ext_suf = Path(extrato_file.filename).suffix.lower()
+            if ext_suf not in allowed_extrato_exts:
+                raise HTTPException(
+                    400,
+                    f"Extrato '{extrato_file.filename}' com formato não suportado. Envie PDF, Excel (.xlsx, .xls, .xlsm) ou CSV."
+                )
+            with tempfile.NamedTemporaryFile(delete=False, suffix=ext_suf) as tf_ext:
+                tf_ext.write(await extrato_file.read())
+                tmp_extrato = tf_ext.name
+
+        return process_associacoes_files(tmp_specs, extrato_path=tmp_extrato)
     except HTTPException:
         raise
     except Exception as exc:
@@ -3988,6 +4003,11 @@ async def bank_company_associacoes_process_endpoint(
         for tp, _ in tmp_specs:
             try:
                 os.remove(tp)
+            except OSError:
+                pass
+        if tmp_extrato:
+            try:
+                os.remove(tmp_extrato)
             except OSError:
                 pass
 

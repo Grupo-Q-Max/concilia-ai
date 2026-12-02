@@ -35,6 +35,36 @@ class AssociacoesHtmlXlsTests(unittest.TestCase):
         self.assertTrue(rows[2]["history"].startswith("PAGAMENTO "))
         self.assertAlmostEqual(res["summary"]["total_liquido"], 451.37 - 4355.44, places=2)
 
+    def test_associacoes_conferencia_with_extrato_and_excel_export(self):
+        import openpyxl
+        from app.engine.associacoes_processor import export_associacoes_to_excel
+
+        tmp = tempfile.mkdtemp()
+        rel_path = os.path.join(tmp, "RelExtrato2.xls")
+        with open(rel_path, "wb") as f:
+            f.write(HTML_XLS.encode("cp1252"))
+
+        ext_path = os.path.join(tmp, "extrato_banco.csv")
+        with open(ext_path, "w", encoding="utf-8") as f:
+            f.write("Data;Lançamento;Valor (R$)\n")
+            f.write("05/10/2026;BOLETO PAGO INSIGHT;-4.355,44\n")
+            f.write("08/10/2026;PIX RECEBIDO MERCADO ENERGIA;483,00\n")
+            f.write("31/10/2026;IOF E IR;-31,63\n")
+
+        res = process_associacoes_files([(rel_path, "RelExtrato2.xls")], extrato_path=ext_path)
+        self.assertTrue(res["has_extrato"])
+        self.assertEqual(res["summary"]["count_extrato"], 3)
+        self.assertEqual(res["summary"]["days_total"], 3)
+        self.assertEqual(res["summary"]["days_ok"], 3)
+        self.assertEqual(res["summary"]["days_divergent"], 0)
+        self.assertAlmostEqual(res["summary"]["total_diferenca"], 0.0, places=2)
+
+        out_xlsx = os.path.join(tmp, "out.xlsx")
+        export_associacoes_to_excel(res, out_xlsx)
+        wb = openpyxl.load_workbook(out_xlsx)
+        self.assertEqual(wb.sheetnames, ["Conferencia", "Transformado", "Consolidado"])
+        wb.close()
+
 
 if __name__ == "__main__":
     unittest.main()

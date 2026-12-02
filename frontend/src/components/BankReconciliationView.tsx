@@ -125,11 +125,13 @@ export default function BankReconciliationView({
 
   // ASSOCIAÇÕES E CONDOMÍNIO specialized state
   const [assocFiles, setAssocFiles] = useState<File[]>([]);
+  const [assocExtratoFile, setAssocExtratoFile] = useState<File | null>(null);
   const [assocDragOver, setAssocDragOver] = useState(false);
   const [assocBusy, setAssocBusy] = useState(false);
   const [assocExportBusy, setAssocExportBusy] = useState(false);
   const [assocResult, setAssocResult] = useState<AssociacoesProcessResult | null>(null);
-  const [assocSubTab, setAssocSubTab] = useState<"transformado" | "consolidado">("transformado");
+  const [assocSubTab, setAssocSubTab] = useState<"conferencia" | "transformado" | "consolidado">("transformado");
+  const [assocOnlyDiff, setAssocOnlyDiff] = useState(false);
   const [assocOriginFilter, setAssocOriginFilter] = useState<"ALL" | "RECEBIMENTO" | "PAGAMENTO">("ALL");
   const [assocSearch, setAssocSearch] = useState("");
   const assocFileInputRef = useRef<HTMLInputElement>(null);
@@ -394,8 +396,7 @@ export default function BankReconciliationView({
     setAssocFiles((prev) => prev.filter((_, i) => i !== index));
   };
 
-  const handleProcessAssoc = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runAssocProcess = async (extratoOverride?: File | null) => {
     setError("");
     setSuccessMsg("");
     if (assocFiles.length === 0) {
@@ -403,19 +404,41 @@ export default function BankReconciliationView({
       return;
     }
 
+    const activeExtrato = extratoOverride !== undefined ? extratoOverride : assocExtratoFile;
     setAssocBusy(true);
     try {
-      const res = await processAssociacoesBankFiles(assocFiles);
+      const res = await processAssociacoesBankFiles(assocFiles, activeExtrato);
       setAssocResult(res);
-      setAssocSubTab("transformado");
-      setSuccessMsg(
-        `Consolidação e transformação concluídas! ${res.summary.files_count} arquivo(s) processado(s) com ${res.summary.count_total} lançamento(s) (${res.summary.count_recebimentos} recebimentos e ${res.summary.count_pagamentos} pagamentos).`
-      );
+      setAssocSubTab(activeExtrato ? "conferencia" : "transformado");
+      if (activeExtrato && (res.summary.count_extrato || 0) === 0) {
+        setError(
+          `O arquivo de extrato "${activeExtrato.name}" foi lido, mas nenhum lançamento com data e valor foi reconhecido. Verifique o arquivo enviado.`
+        );
+      } else if (activeExtrato) {
+        setSuccessMsg(
+          `Conferência atualizada com o extrato "${activeExtrato.name}"! ${res.summary.count_extrato} lançamento(s) lido(s) do extrato em ${res.summary.days_total || 0} data(s).`
+        );
+      } else {
+        setSuccessMsg(
+          `Consolidação e transformação concluídas! ${res.summary.files_count} arquivo(s) processado(s) com ${res.summary.count_total} lançamento(s) (${res.summary.count_recebimentos} recebimentos e ${res.summary.count_pagamentos} pagamentos). Agora você pode anexar o Extrato Bancário abaixo para conferência dia a dia.`
+        );
+      }
     } catch (err: any) {
       setError(err?.message || "Erro ao consolidar e transformar extratos.");
     } finally {
       setAssocBusy(false);
     }
+  };
+
+  const handleProcessAssoc = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAssocExtratoFile(null);
+    await runAssocProcess(null);
+  };
+
+  const handleAttachAssocExtrato = async (file: File | null) => {
+    setAssocExtratoFile(file);
+    await runAssocProcess(file);
   };
 
   const handleExportAssocExcel = async () => {
@@ -427,12 +450,18 @@ export default function BankReconciliationView({
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "Associacoes_Condominio_Transformado.xlsx";
+      a.download = assocResult.has_extrato
+        ? "Associacoes_Condominio_Conferencia_Transformado.xlsx"
+        : "Associacoes_Condominio_Transformado.xlsx";
       document.body.appendChild(a);
       a.click();
       a.remove();
       window.URL.revokeObjectURL(url);
-      setSuccessMsg("Planilha Excel (Transformado + Consolidado) baixada com sucesso!");
+      setSuccessMsg(
+        assocResult.has_extrato
+          ? "Planilha Excel (Conferencia + Transformado + Consolidado) baixada com sucesso!"
+          : "Planilha Excel (Transformado + Consolidado) baixada com sucesso!"
+      );
     } catch (err: any) {
       setError(err?.message || "Erro ao exportar planilha de Associações e Condomínio.");
     } finally {
@@ -443,6 +472,8 @@ export default function BankReconciliationView({
   const handleClearAssoc = () => {
     setAssocResult(null);
     setAssocFiles([]);
+    setAssocExtratoFile(null);
+    setAssocOnlyDiff(false);
     setAssocSearch("");
     setAssocOriginFilter("ALL");
     setError("");
@@ -2036,7 +2067,11 @@ export default function BankReconciliationView({
                     ) : (
                       <Download className="h-4 w-4" />
                     )}
-                    <span>Baixar Excel (Transformado + Consolidado)</span>
+                    <span>
+                      {assocResult.has_extrato
+                        ? "Baixar Excel (Conferencia + Transformado + Consolidado)"
+                        : "Baixar Excel (Transformado + Consolidado)"}
+                    </span>
                   </button>
                 )}
               </div>
@@ -2046,8 +2081,78 @@ export default function BankReconciliationView({
           {/* RESULTADO ASSOCIAÇÕES E CONDOMÍNIO */}
           {assocResult && (
             <div className="space-y-5">
+              {/* PASSO 2: CONFERÊNCIA COM EXTRATO BANCÁRIO (IGUAL AO ELYON) */}
+              <div
+                {...makeDropProps("assoc_extrato", (f) => void handleAttachAssocExtrato(f))}
+                className={`rounded-2xl border-2 border-dashed p-5 transition ${
+                  dragZone === "assoc_extrato"
+                    ? "border-blue-500 bg-blue-50/80"
+                    : assocExtratoFile
+                    ? "border-emerald-300 bg-emerald-50/40"
+                    : "border-blue-300 bg-blue-50/30 hover:border-blue-400"
+                }`}
+              >
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center rounded-full bg-blue-600 px-2.5 py-0.5 text-[10px] font-black text-white">
+                        Passo 2 • Conferência com Extrato
+                      </span>
+                      <h4 className="text-xs sm:text-sm font-black text-slate-900">
+                        Anexar Extrato Bancário para Conferência Dia a Dia
+                      </h4>
+                    </div>
+                    <p className="text-[11px] text-slate-600">
+                      Arraste o extrato aqui ou clique para selecionar (<code>.pdf</code>, <code>.xlsx</code>, <code>.xls</code> ou <code>.csv</code> — suporta Extrato Mensal Itaú em PDF, Santander PDF, Bradesco, BB, etc.).
+                    </p>
+                    {assocExtratoFile && (
+                      <p className="text-xs font-bold text-emerald-700 flex items-center gap-1.5 pt-1">
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          Extrato carregado: {assocExtratoFile.name} ({assocResult.summary.count_extrato || 0} lançamento(s) reconhecido(s))
+                        </span>
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <label className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-blue-700 transition cursor-pointer">
+                      {assocBusy ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <UploadCloud className="h-4 w-4" />
+                      )}
+                      <span>{assocExtratoFile ? "Trocar Extrato" : "Selecionar Extrato"}</span>
+                      <input
+                        type="file"
+                        accept=".pdf,.xlsx,.xls,.xlsm,.csv"
+                        disabled={assocBusy}
+                        onChange={(e) => {
+                          const f = e.target.files?.[0] || null;
+                          e.target.value = "";
+                          if (f) void handleAttachAssocExtrato(f);
+                        }}
+                        className="hidden"
+                      />
+                    </label>
+
+                    {assocExtratoFile && (
+                      <button
+                        type="button"
+                        disabled={assocBusy}
+                        onClick={() => void handleAttachAssocExtrato(null)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition cursor-pointer disabled:opacity-50"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        <span>Remover</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
               {/* KPIs */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className={`grid grid-cols-2 ${assocResult.has_extrato ? "lg:grid-cols-6" : "lg:grid-cols-4"} gap-3`}>
                 <div className="rounded-xl border border-slate-200 bg-white p-4">
                   <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
                     Arquivos / Lançamentos
@@ -2077,18 +2182,71 @@ export default function BankReconciliationView({
 
                 <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4">
                   <p className="text-[11px] font-bold uppercase tracking-wider text-blue-700">
-                    Saldo Líquido
+                    Total Transformado
                   </p>
                   <p className="mt-1 text-base font-black font-mono text-blue-900">
                     {fmtMoney(assocResult.summary.total_liquido)}
                   </p>
                 </div>
+
+                {assocResult.has_extrato && (
+                  <>
+                    <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-4">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-700">
+                        Total Extrato ({assocResult.summary.count_extrato || 0})
+                      </p>
+                      <p className="mt-1 text-base font-black font-mono text-indigo-900">
+                        {fmtMoney(assocResult.summary.total_extrato || 0)}
+                      </p>
+                    </div>
+
+                    <div
+                      className={`rounded-xl border p-4 ${
+                        Math.abs(assocResult.summary.total_diferenca || 0) < 0.005
+                          ? "border-emerald-200 bg-emerald-50/60"
+                          : "border-rose-300 bg-rose-50/70"
+                      }`}
+                    >
+                      <p
+                        className={`text-[11px] font-bold uppercase tracking-wider ${
+                          Math.abs(assocResult.summary.total_diferenca || 0) < 0.005
+                            ? "text-emerald-700"
+                            : "text-rose-700"
+                        }`}
+                      >
+                        Diferença ({assocResult.summary.days_ok || 0} OK / {assocResult.summary.days_divergent || 0} Div.)
+                      </p>
+                      <p
+                        className={`mt-1 text-base font-black font-mono ${
+                          Math.abs(assocResult.summary.total_diferenca || 0) < 0.005
+                            ? "text-emerald-800"
+                            : "text-rose-800"
+                        }`}
+                      >
+                        {fmtMoney(assocResult.summary.total_diferenca || 0)}
+                      </p>
+                    </div>
+                  </>
+                )}
               </div>
 
-              {/* Abas Transformado vs Consolidado */}
+              {/* Abas Conferencia vs Transformado vs Consolidado */}
               <div className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 bg-slate-50/70">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {assocResult.has_extrato && (
+                      <button
+                        type="button"
+                        onClick={() => setAssocSubTab("conferencia")}
+                        className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+                          assocSubTab === "conferencia"
+                            ? "bg-blue-600 text-white shadow-xs"
+                            : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                        }`}
+                      >
+                        Conferencia Dia a Dia ({(assocResult.conferencia || []).length})
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setAssocSubTab("transformado")}
@@ -2114,6 +2272,17 @@ export default function BankReconciliationView({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    {assocSubTab === "conferencia" && (
+                      <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={assocOnlyDiff}
+                          onChange={(e) => setAssocOnlyDiff(e.target.checked)}
+                          className="rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                        />
+                        <span>Apenas divergências</span>
+                      </label>
+                    )}
                     {assocSubTab === "transformado" && (
                       <div className="flex items-center gap-1 text-xs">
                         {(["ALL", "RECEBIMENTO", "PAGAMENTO"] as const).map((orig) => (
@@ -2132,20 +2301,77 @@ export default function BankReconciliationView({
                         ))}
                       </div>
                     )}
-                    <div className="relative">
-                      <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="text"
-                        value={assocSearch}
-                        onChange={(e) => setAssocSearch(e.target.value)}
-                        placeholder="Buscar histórico, data ou arquivo..."
-                        className="pl-8 pr-3 py-1 rounded-lg border border-slate-200 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-teal-500 w-56"
-                      />
-                    </div>
+                    {assocSubTab !== "conferencia" && (
+                      <div className="relative">
+                        <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={assocSearch}
+                          onChange={(e) => setAssocSearch(e.target.value)}
+                          placeholder="Buscar histórico, data ou arquivo..."
+                          className="pl-8 pr-3 py-1 rounded-lg border border-slate-200 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-teal-500 w-56"
+                        />
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                {assocSubTab === "transformado" ? (
+                {assocSubTab === "conferencia" && assocResult.has_extrato ? (
+                  <div className="overflow-x-auto max-h-[520px]">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-900 text-white uppercase tracking-wider font-bold sticky top-0">
+                        <tr>
+                          <th className="py-2.5 px-4 text-center w-32">Data</th>
+                          <th className="py-2.5 px-4 text-right">Valor Extrato</th>
+                          <th className="py-2.5 px-4 text-right">Valor Transformado</th>
+                          <th className="py-2.5 px-4 text-right">Diferença</th>
+                          <th className="py-2.5 px-4 text-center w-32">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {(assocResult.conferencia || [])
+                          .filter((row) => (!assocOnlyDiff ? true : row.status !== "OK"))
+                          .map((row) => {
+                            const isOk = row.status === "OK";
+                            return (
+                              <tr
+                                key={row.date}
+                                className={isOk ? "hover:bg-slate-50" : "bg-rose-50/60 hover:bg-rose-50"}
+                              >
+                                <td className="py-2.5 px-4 text-center font-mono font-semibold text-slate-800">
+                                  {row.date_br}
+                                </td>
+                                <td className="py-2.5 px-4 text-right font-mono text-slate-800">
+                                  {fmtMoney(row.valor_extrato)}
+                                </td>
+                                <td className="py-2.5 px-4 text-right font-mono text-slate-800">
+                                  {fmtMoney(row.valor_transformado)}
+                                </td>
+                                <td
+                                  className={`py-2.5 px-4 text-right font-mono font-bold ${
+                                    isOk ? "text-emerald-700" : "text-rose-700"
+                                  }`}
+                                >
+                                  {fmtMoney(row.diferenca)}
+                                </td>
+                                <td className="py-2.5 px-4 text-center">
+                                  <span
+                                    className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                                      isOk
+                                        ? "bg-emerald-100 text-emerald-800"
+                                        : "bg-rose-100 text-rose-800"
+                                    }`}
+                                  >
+                                    {isOk ? "✓ OK" : "DIVERGENTE"}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : assocSubTab === "transformado" ? (
                   <div className="overflow-x-auto max-h-[520px]">
                     <table className="w-full text-left text-xs">
                       <thead className="bg-slate-900 text-white uppercase tracking-wider font-bold sticky top-0">
