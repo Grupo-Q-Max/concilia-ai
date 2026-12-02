@@ -202,13 +202,17 @@ def ensure_schema(conn, force: bool = False):
         except Exception:
             pass
 
-    # Upgrade JSON/large text columns to LONGTEXT on MySQL to support large files (>64KB)
+    # Upgrade JSON/large text columns to LONGTEXT/TEXT on MySQL to support large files (>64KB) and long histories
     if conn.__class__.__name__ == "MySQLConnection":
         for alter_sql in [
             "ALTER TABLE jobs MODIFY COLUMN metadata_json LONGTEXT",
             "ALTER TABLE opening_compositions MODIFY COLUMN payload LONGTEXT NOT NULL",
             "ALTER TABLE bank_reconciliations MODIFY COLUMN result_json LONGTEXT NOT NULL",
-            "ALTER TABLE balance_sheet_maps MODIFY COLUMN payload_json LONGTEXT NOT NULL"
+            "ALTER TABLE balance_sheet_maps MODIFY COLUMN payload_json LONGTEXT NOT NULL",
+            "ALTER TABLE transactions MODIFY COLUMN extracted_supplier TEXT",
+            "ALTER TABLE transactions MODIFY COLUMN cleaned_supplier TEXT",
+            "ALTER TABLE transactions MODIFY COLUMN category TEXT",
+            "ALTER TABLE reconciliations MODIFY COLUMN supplier TEXT"
         ]:
             try:
                 conn.execute(alter_sql)

@@ -1274,6 +1274,12 @@ async def upload_and_process_ledger(
         now_utc_dt = _utc_now()
         job_expires_iso = _fmt_utc_iso(now_utc_dt + _td(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS))
 
+        def _trunc(val, max_len: int):
+            if val is None:
+                return None
+            s = str(val)
+            return s[:max_len] if len(s) > max_len else s
+
         conn = get_connection()
         with conn:
             conn.execute("""
@@ -1285,13 +1291,13 @@ async def upload_and_process_ledger(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 job_id,
-                filename,
+                _trunc(filename, 255),
                 str(saved_path),
                 datetime.now().isoformat(),
-                metadata["company_name"],
-                metadata["cnpj"],
-                metadata["period"],
-                metadata["account_code"],
+                _trunc(metadata["company_name"], 255),
+                _trunc(metadata["cnpj"], 50),
+                _trunc(metadata["period"], 100),
+                _trunc(metadata["account_code"], 100),
                 str(metadata["initial_balance"]),
                 str(metadata["final_reported_balance"]),
                 str(summary["total_credits_value"]),
@@ -1325,16 +1331,16 @@ async def upload_and_process_ledger(
                     t["id"],
                     job_id,
                     t["row_index"],
-                    t["trans_date"],
+                    _trunc(t["trans_date"], 50),
                     t["history"],
-                    t["trans_type"],
+                    _trunc(t["trans_type"], 50),
                     str(t["amount"]),
                     str(t["reported_balance"]) if t["reported_balance"] is not None else None,
-                    t["extracted_nf"],
-                    t["extracted_supplier"],
-                    t["cleaned_supplier"],
-                    t["category"],
-                    t["status"],
+                    _trunc(t["extracted_nf"], 100),
+                    _trunc(t["extracted_supplier"], 255),
+                    _trunc(t["cleaned_supplier"], 255),
+                    _trunc(t["category"], 100),
+                    _trunc(t["status"], 50),
                     str(t["matched_amount"]),
                     str(t["remaining_amount"]),
                     t["is_reversal"],
@@ -1351,17 +1357,17 @@ async def upload_and_process_ledger(
                 """, (
                     r["id"],
                     job_id,
-                    r["match_type"],
+                    _trunc(r["match_type"], 50),
                     r["invoice_trans_id"],
                     r["payment_trans_id"],
-                    r["nf"],
-                    r["supplier"],
+                    _trunc(r["nf"], 100),
+                    _trunc(r["supplier"], 255),
                     r["invoice_amount"],
                     r["payment_amount"],
                     r["reconciled_amount"],
                     r["difference"],
                     r["confidence_score"],
-                    r["status"],
+                    _trunc(r["status"], 50),
                     r["match_notes"],
                     r["created_at"]
                 ))
