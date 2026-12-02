@@ -148,22 +148,30 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
 
     full_text = "\n".join(text_pages)
 
-    # Detect Bank
-    bank_name = "Banco Itaú"
-    if "BRADESCO" in full_text.upper():
-        bank_name = "Banco Bradesco"
-    elif "SANTANDER" in full_text.upper():
-        bank_name = "Banco Santander"
-    elif "BANCO DO BRASIL" in full_text.upper() or "BB.COM.BR" in full_text.upper():
-        bank_name = "Banco do Brasil"
-    elif "CAIXA ECONOMICA" in full_text.upper() or "CEF" in full_text.upper():
-        bank_name = "Caixa Econômica Federal"
-    elif "BANCO INTER" in full_text.upper():
-        bank_name = "Banco Inter"
-    elif "SICOOB" in full_text.upper():
-        bank_name = "Sicoob"
-    elif "SICREDI" in full_text.upper():
-        bank_name = "Sicredi"
+    # Detect Bank (prioritize header lines so a counterparty name like "BANCO DO BRASIL" inside a PIX/TED doesn't hijack an Itaú statement)
+    header_upper = "\n".join(lines[:20]).upper()
+    full_upper = full_text.upper()
+
+    def _detect_bank(text_u: str) -> Optional[str]:
+        if "ITAÚ" in text_u or "ITAU" in text_u or "APLIC AUT MAIS" in text_u:
+            return "Banco Itaú"
+        if "BRADESCO" in text_u:
+            return "Banco Bradesco"
+        if "SANTANDER" in text_u:
+            return "Banco Santander"
+        if "BANCO DO BRASIL" in text_u or "BB.COM.BR" in text_u:
+            return "Banco do Brasil"
+        if "CAIXA ECONOMICA" in text_u or "CAIXA ECONÔMICA" in text_u or "CEF" in text_u:
+            return "Caixa Econômica Federal"
+        if "BANCO INTER" in text_u:
+            return "Banco Inter"
+        if "SICOOB" in text_u:
+            return "Sicoob"
+        if "SICREDI" in text_u:
+            return "Sicredi"
+        return None
+
+    bank_name = _detect_bank(header_upper) or _detect_bank(full_upper) or "Banco Itaú"
 
     # Detect Company Name
     company_name = ""
@@ -200,13 +208,63 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
     has_initial = False
     has_final = False
 
+    # Detect whether this statement already prints explicit '-' signs on debit values.
+    # When it does (e.g. Itaú/Santander), positive numbers without '-' MUST remain positive
+    # (never overridden by keyword heuristics like 'BOLETO RECEBIDO' or 'REND PAGO').
+    pdf_has_explicit_minus = False
+    for raw_l in lines:
+        if re.match(r"^\s*\d{2}[/.-]\d{2}(?:[/.-]\d{2,4})?\b", raw_l):
+            if any(_match_is_negative(m) for m in CURRENCY_PATTERN.finditer(raw_l)):
+                pdf_has_explicit_minus = True
+                break
+
+    def _is_orphan_desc_line(candidate: str) -> bool:
+        """True for wrapped description text (no leading date, no currency, not a header/footer/balance line)."""
+        s = candidate.strip()
+        if not s or len(s) < 2:
+            return False
+        if re.match(r"^\s*\d{2}[/.-]\d{2}(?:[/.-]\d{2,4})?\b", s):
+            return False
+        if CURRENCY_PATTERN.search(s):
+            return False
+        su = s.upper()
+        for a_, b_ in (("Í", "I"), ("Ã", "A"), ("Ç", "C"), ("Ó", "O"), ("Â", "A"), ("É", "E")):
+            su = su.replace(a_, b_)
+        skip_starts = (
+            "DATA ", "LANCAMENTOS", "SALDO", "PAGINA", "FOLHA", "EXTRATO", "PERIODO",
+            "AGENCIA", "CONTA", "RAZAO SOCIAL", "CNPJ", "CPF", "TOTAL", "ATUALIZACAO",
+            "ESTE MATERIAL", "CENTRAL DE ATENDIMENTO", "OUVIDORIA", "SAC ",
+        )
+        if any(su.startswith(p) for p in skip_starts):
+            return False
+        return bool(re.search(r"[A-Z]", su))
+
+    def _infer_outflow(raw_amt: str, after_amt: str, hist_cand_u: str) -> bool:
+        if "-" in raw_amt or "-" in after_amt or re.search(r"\b(D|DEB|DEBITO)\b", after_amt, re.I):
+            return True
+        if "C" in after_amt or "+" in after_amt or re.search(r"\b(C|CRED|CREDITO)\b", after_amt, re.I):
+            return False
+        # If the statement uses explicit '-' on debits, an unsigned number is a credit (+)
+        if pdf_has_explicit_minus:
+            return False
+        # Fallback keyword heuristic only for statements without explicit signs
+        inflow_kw = (
+            "RECEBID", "RECEBIMENTO", "CREDITO", "RENDIMENTO", "REND PAGO",
+            "DEPOSITO", "RESGATE", "RES APLIC", "ESTORNO", "DEVOLUC",
+        )
+        if any(w in hist_cand_u for w in inflow_kw):
+            return False
+        outflow_kw = ("PAGAMENTO", "PAGTO", "PGTO", "TAR/", "TAR ", "TARIFA", "DEB ", "DEBITO", "DARF", "SAQUE", "BOLETO PAGO", "COMPRA")
+        return any(w in hist_cand_u for w in outflow_kw)
+
     # Extract transactions
     transactions: List[Dict[str, Any]] = []
     running_balance = Decimal("0.00")
     reported_daily: Dict[str, Decimal] = {}
     header_total: Optional[Decimal] = None
+    consumed_desc_indices = set()
 
-    for line in lines:
+    for line_idx, line in enumerate(lines):
         upper = line.upper()
 
         m_head = re.match(r"^\s*(\d{2})[/.-](\d{2})(?:[/.-](\d{2,4}))?\s*(.*)$", line)
@@ -261,9 +319,6 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
         if not amounts_matches:
             continue
 
-        # Remove date from line start
-        rest = line[m_date.end():].strip()
-
         # Extract values
         # If two amounts are found at end, last is balance, penultimate is transaction value
         if len(amounts_matches) >= 2:
@@ -271,50 +326,58 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
             bal_match = amounts_matches[-1]
             raw_amt_str = line[amt_match.start():amt_match.end()]
             raw_bal_str = line[bal_match.start():bal_match.end()]
-
-            # Determine sign: check if '-' or 'D' follows or is adjacent
-            is_outflow = False
             after_amt = line[amt_match.end():bal_match.start()].strip()
-            if "-" in raw_amt_str or "-" in after_amt or re.search(r"\b(D|DEB|DEBITO)\b", after_amt, re.I):
-                is_outflow = True
-            elif "C" in after_amt or "+" in after_amt or re.search(r"\b(C|CRED|CREDITO)\b", after_amt, re.I):
-                is_outflow = False
-            else:
-                # Context heuristic based on keywords
-                hist_cand = line[m_date.end():amt_match.start()].upper()
-                if any(w in hist_cand for w in ["PAG", "TAR", "DEB", "DARF", "SAQUE", "BOLETO", "COMPRA"]):
-                    is_outflow = True
-
-            amt_val = abs(parse_bank_number(amt_match.group(1)))
-            signed_amt = -amt_val if is_outflow else amt_val
-            bal_val = parse_bank_number(raw_bal_str)
-            running_balance = bal_val
-
             hist_text = line[m_date.end():amt_match.start()].strip()
         else:
             amt_match = amounts_matches[-1]
+            bal_match = None
             raw_amt_str = line[amt_match.start():amt_match.end()]
-            is_outflow = False
+            raw_bal_str = None
             after_amt = line[amt_match.end():].strip()
-            if "-" in raw_amt_str or "-" in after_amt or re.search(r"\b(D|DEB|DEBITO)\b", after_amt, re.I):
-                is_outflow = True
-            elif "C" in after_amt or "+" in after_amt or re.search(r"\b(C|CRED|CREDITO)\b", after_amt, re.I):
-                is_outflow = False
-            else:
-                hist_cand = line[m_date.end():amt_match.start()].upper()
-                if any(w in hist_cand for w in ["PAG", "TAR", "DEB", "DARF", "SAQUE", "BOLETO", "COMPRA"]):
-                    is_outflow = True
-
-            amt_val = abs(parse_bank_number(amt_match.group(1)))
-            signed_amt = -amt_val if is_outflow else amt_val
-            running_balance += signed_amt
-            bal_val = running_balance
             hist_text = line[m_date.end():amt_match.start()].strip()
 
-        # Clean up history string
+        # Reassemble wrapped PDF table descriptions (e.g. "RENDIMENTOS REND PAGO APLIC" on line_idx-1
+        # and "AUT MAIS" on line_idx+1 when date+amount sit centered on line_idx).
         hist_text = re.sub(r"\s+", " ", hist_text).strip()
         if not hist_text:
+            parts: List[str] = []
+            if line_idx > 0 and (line_idx - 1) not in consumed_desc_indices and _is_orphan_desc_line(lines[line_idx - 1]):
+                parts.append(lines[line_idx - 1].strip())
+                consumed_desc_indices.add(line_idx - 1)
+            if line_idx + 1 < len(lines) and (line_idx + 1) not in consumed_desc_indices and _is_orphan_desc_line(lines[line_idx + 1]):
+                # Only attach the next line if the line after it is NOT another empty-history transaction that owns it
+                next_is_owned_by_following = (
+                    line_idx + 2 < len(lines)
+                    and bool(re.match(r"^\s*\d{2}[/.-]\d{2}(?:[/.-]\d{2,4})?\s+[-+]?\d", lines[line_idx + 2]))
+                )
+                if not next_is_owned_by_following:
+                    parts.append(lines[line_idx + 1].strip())
+                    consumed_desc_indices.add(line_idx + 1)
+            hist_text = re.sub(r"\s+", " ", " ".join(parts)).strip()
+        else:
+            # Also attach a single wrapped continuation line right below when it isn't claimed by the next row
+            if line_idx + 1 < len(lines) and (line_idx + 1) not in consumed_desc_indices and _is_orphan_desc_line(lines[line_idx + 1]):
+                next_is_owned_by_following = (
+                    line_idx + 2 < len(lines)
+                    and bool(re.match(r"^\s*\d{2}[/.-]\d{2}(?:[/.-]\d{2,4})?\s+[-+]?\d", lines[line_idx + 2]))
+                )
+                if not next_is_owned_by_following:
+                    hist_text = re.sub(r"\s+", " ", f"{hist_text} {lines[line_idx + 1].strip()}").strip()
+                    consumed_desc_indices.add(line_idx + 1)
+
+        if not hist_text:
             hist_text = "Lançamento Bancário"
+
+        is_outflow = _infer_outflow(raw_amt_str, after_amt, hist_text.upper())
+        amt_val = abs(parse_bank_number(amt_match.group(1)))
+        signed_amt = -amt_val if is_outflow else amt_val
+
+        if bal_match is not None and raw_bal_str is not None:
+            bal_val = parse_bank_number(raw_bal_str)
+            running_balance = bal_val
+        else:
+            running_balance += signed_amt
+            bal_val = running_balance
 
         # Search for CNPJ / CPF in line
         m_cnpj = CNPJ_PATTERN.search(line)

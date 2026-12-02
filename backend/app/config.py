@@ -45,8 +45,13 @@ DB_NAME = os.getenv("DB_NAME", "").strip().strip("'\"")
 SECRET_KEY = os.getenv("SECRET_KEY", "concilia-ai-secret-key-grupo-qmax-2026").strip().strip("'\"")
 
 # Determine base directory:
-# If running in Azure App Service, use persistent storage in /home/data to preserve history across deployments
-if os.getenv("WEBSITE_SITE_NAME") or (Path("/home").exists() and os.path.isdir("/home") and not getattr(sys, 'frozen', False) and os.name != "nt"):
+# 1. Explicit env override (e.g. CI/tests)
+# 2. Azure App Service persistent storage in /home/data (only when running in Azure or /home/data is writable)
+_env_data_dir = os.getenv("CONCILIA_DATA_DIR", "").strip().strip("'\"")
+if _env_data_dir:
+    DATA_DIR = Path(_env_data_dir)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+elif os.getenv("WEBSITE_SITE_NAME"):
     DATA_DIR = Path("/home/data")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     legacy_db = Path(__file__).resolve().parent.parent / "data" / "concilia_ai.db"

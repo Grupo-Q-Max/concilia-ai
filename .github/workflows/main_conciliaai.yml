@@ -42,8 +42,11 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run Backend Unit Tests
+        env:
+          CONCILIA_DATA_DIR: ${{ runner.temp }}/concilia_test_data
         run: |
           source antenv/bin/activate
+          pip install -q httpx
           cd backend
           python -m unittest discover -s tests
                 
