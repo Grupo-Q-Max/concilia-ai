@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
@@ -34,12 +35,12 @@ app.add_middleware(
     allow_headers=["Content-Type", "Accept", "Authorization"],
 )
 
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(LocalSecurityMiddlewareV5)
 
 _startup_db_error = None
 
-@app.on_event("startup")
-def startup_event():
+def _bg_init_db():
     global _startup_db_error
     try:
         init_db()
@@ -49,6 +50,12 @@ def startup_event():
         _startup_db_error = f"{type(exc).__name__}: {exc}"
         print(f"[CONCILIA AI] Startup DB initialization warning: {_startup_db_error}", flush=True)
         traceback.print_exc()
+
+
+@app.on_event("startup")
+def startup_event():
+    import threading
+    threading.Thread(target=_bg_init_db, daemon=True).start()
 
 
 @app.get("/api/health")

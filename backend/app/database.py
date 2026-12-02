@@ -231,16 +231,13 @@ def _ensure_schema_unlocked(conn):
                 except Exception:
                     pass
 
-        # Upgrade large text columns ONLY when not already text/longtext (prevents full table copy on every startup!)
+        # Upgrade ONLY small metadata/JSON columns when not already longtext
+        # (never run ALTER TABLE MODIFY on large transactions/reconciliations tables — routes.py truncates safely)
         mysql_modify_cols = [
             ("jobs", "metadata_json", ("longtext",), "ALTER TABLE jobs MODIFY COLUMN metadata_json LONGTEXT"),
             ("opening_compositions", "payload", ("longtext",), "ALTER TABLE opening_compositions MODIFY COLUMN payload LONGTEXT NOT NULL"),
             ("bank_reconciliations", "result_json", ("longtext",), "ALTER TABLE bank_reconciliations MODIFY COLUMN result_json LONGTEXT NOT NULL"),
             ("balance_sheet_maps", "payload_json", ("longtext",), "ALTER TABLE balance_sheet_maps MODIFY COLUMN payload_json LONGTEXT NOT NULL"),
-            ("transactions", "extracted_supplier", ("text", "mediumtext", "longtext"), "ALTER TABLE transactions MODIFY COLUMN extracted_supplier TEXT"),
-            ("transactions", "cleaned_supplier", ("text", "mediumtext", "longtext"), "ALTER TABLE transactions MODIFY COLUMN cleaned_supplier TEXT"),
-            ("transactions", "category", ("text", "mediumtext", "longtext"), "ALTER TABLE transactions MODIFY COLUMN category TEXT"),
-            ("reconciliations", "supplier", ("text", "mediumtext", "longtext"), "ALTER TABLE reconciliations MODIFY COLUMN supplier TEXT"),
         ]
         for tname, cname, ok_types, sql in mysql_modify_cols:
             cur_type = existing_cols.get((tname, cname))
@@ -364,7 +361,9 @@ def get_connection():
             "database": str(db).strip().strip("'\""),
             "charset": "utf8mb4",
             "autocommit": True,
-            "connect_timeout": 15
+            "connect_timeout": 10,
+            "read_timeout": 20,
+            "write_timeout": 20
         }
         if "azure.com" in host.lower() or os.getenv("DB_SSL", "").lower() in ("true", "1", "required"):
             connect_kwargs["ssl"] = {"ssl_mode": "REQUIRED"}
