@@ -63,7 +63,7 @@ const COMPANY_AUTOMATIONS: CompanyAutomationItem[] = [
   },
   {
     id: "ASSOCIACOES_CONDOMINIO",
-    name: "ASSOCIAÇÕES E CONDOMÍNIO",
+    name: "ASSOCIAÇÕES",
     shortName: "Associações",
     badge: "Consolidar + Transformar",
     description: "Consolida vários extratos Excel/CSV e transforma históricos em PAGAMENTO (-) e RECEBIMENTO (+).",
@@ -153,24 +153,21 @@ const renderDayDrilldown = (
                 {extSorted.map((it, idx) => (
                   <div
                     key={idx}
-                    className={`px-3 py-2 flex items-center justify-between gap-2 text-[11px] ${
-                      it.matched ? "text-slate-600" : "bg-rose-50/80 text-slate-900 font-semibold"
-                    }`}
+                    className={`px-3 py-2 flex items-center justify-between gap-2 text-[11px] ${it.matched ? "text-slate-600" : "bg-rose-50/80 text-slate-900 font-semibold"
+                      }`}
                   >
                     <div className="min-w-0 flex items-center gap-1.5">
                       <span
-                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${
-                          it.matched ? "bg-emerald-100 text-emerald-800" : "bg-rose-600 text-white"
-                        }`}
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${it.matched ? "bg-emerald-100 text-emerald-800" : "bg-rose-600 text-white"
+                          }`}
                       >
                         {it.matched ? "OK" : "SEM PAR"}
                       </span>
                       <span className="truncate" title={it.history}>{it.history}</span>
                     </div>
                     <span
-                      className={`shrink-0 font-mono font-bold ${
-                        it.amount < 0 ? "text-rose-700" : "text-emerald-700"
-                      }`}
+                      className={`shrink-0 font-mono font-bold ${it.amount < 0 ? "text-rose-700" : "text-emerald-700"
+                        }`}
                     >
                       {fmtMoney(it.amount)}
                     </span>
@@ -197,24 +194,21 @@ const renderDayDrilldown = (
                 {relSorted.map((it, idx) => (
                   <div
                     key={idx}
-                    className={`px-3 py-2 flex items-center justify-between gap-2 text-[11px] ${
-                      it.matched ? "text-slate-600" : "bg-amber-50/80 text-slate-900 font-semibold"
-                    }`}
+                    className={`px-3 py-2 flex items-center justify-between gap-2 text-[11px] ${it.matched ? "text-slate-600" : "bg-amber-50/80 text-slate-900 font-semibold"
+                      }`}
                   >
                     <div className="min-w-0 flex items-center gap-1.5">
                       <span
-                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${
-                          it.matched ? "bg-emerald-100 text-emerald-800" : "bg-amber-600 text-white"
-                        }`}
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${it.matched ? "bg-emerald-100 text-emerald-800" : "bg-amber-600 text-white"
+                          }`}
                       >
                         {it.matched ? "OK" : "SEM PAR"}
                       </span>
                       <span className="truncate" title={it.history}>{it.history}</span>
                     </div>
                     <span
-                      className={`shrink-0 font-mono font-bold ${
-                        it.amount < 0 ? "text-rose-700" : "text-emerald-700"
-                      }`}
+                      className={`shrink-0 font-mono font-bold ${it.amount < 0 ? "text-rose-700" : "text-emerald-700"
+                        }`}
                     >
                       {fmtMoney(it.amount)}
                     </span>
@@ -552,11 +546,11 @@ export default function BankReconciliationView({
         elyonInputMode === "workbook"
           ? { workbookFile: elyonWorkbookFile, bankFilter: bankFilter || undefined }
           : {
-              pagosFile: elyonPagosFile,
-              recebidosFile: elyonRecebidosFile,
-              extratoFile: activeExtrato,
-              bankFilter: bankFilter || undefined,
-            }
+            pagosFile: elyonPagosFile,
+            recebidosFile: elyonRecebidosFile,
+            extratoFile: activeExtrato,
+            bankFilter: bankFilter || undefined,
+          }
       );
       setElyonResult(res);
       setElyonSubTab(activeExtrato || elyonInputMode === "workbook" ? "conferencia" : "relatorio");
@@ -570,8 +564,8 @@ export default function BankReconciliationView({
           res.selected_bank && res.selected_bank !== "ALL"
             ? ` (${res.selected_bank})`
             : res.selected_bank === "ALL"
-            ? " (Todos os bancos)"
-            : "";
+              ? " (Todos os bancos)"
+              : "";
         if (activeExtrato && res.summary.count_extrato === 0) {
           setError(
             `O arquivo de extrato "${activeExtrato.name}" foi lido, mas nenhum lançamento com data e valor foi reconhecido. Verifique se o arquivo possui colunas de Data e Valor (ou Crédito/Débito).`
@@ -786,8 +780,8 @@ export default function BankReconciliationView({
             {loadingHistory
               ? "Carregando conciliações salvas..."
               : historyList.length === 0
-              ? "Nenhuma conciliação salva (retidas automaticamente por 3 dias)"
-              : "+ Nova conciliação (anexar outro extrato/razão)"}
+                ? "Nenhuma conciliação salva (retidas automaticamente por 3 dias)"
+                : "+ Nova conciliação (anexar outro extrato/razão)"}
           </option>
           {historyList.map((h) => (
             <option key={h.id} value={h.id}>
@@ -803,16 +797,14 @@ export default function BankReconciliationView({
 
         {activeSavedBankRec && (
           <span
-            title={`Salvo até ${formatExpiryFull(activeSavedBankRec.expires_at)}${
-              (activeSavedBankRec.extensions_count || 0) > 0
-                ? ` • Prorrogado ${activeSavedBankRec.extensions_count}x`
-                : ""
-            }`}
-            className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-bold whitespace-nowrap ${
-              (activeSavedBankRec.hours_remaining ?? 72) <= 24
-                ? "bg-amber-100 text-amber-800 border border-amber-300"
-                : "bg-blue-50 text-blue-700 border border-blue-200"
-            }`}
+            title={`Salvo até ${formatExpiryFull(activeSavedBankRec.expires_at)}${(activeSavedBankRec.extensions_count || 0) > 0
+              ? ` • Prorrogado ${activeSavedBankRec.extensions_count}x`
+              : ""
+              }`}
+            className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-bold whitespace-nowrap ${(activeSavedBankRec.hours_remaining ?? 72) <= 24
+              ? "bg-amber-100 text-amber-800 border border-amber-300"
+              : "bg-blue-50 text-blue-700 border border-blue-200"
+              }`}
           >
             <Clock className="w-3 h-3 shrink-0" />
             <span>{formatRemainingShort(activeSavedBankRec)}</span>
@@ -871,27 +863,24 @@ export default function BankReconciliationView({
           <div className="flex flex-wrap items-center gap-1 rounded-xl bg-white/10 p-1 backdrop-blur-xs">
             <button
               onClick={() => { setTab("reconcile"); setCompaniesMenuOpen(false); setError(""); }}
-              className={`flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-                tab === "reconcile" ? "bg-white text-blue-900 shadow-sm" : "text-blue-100 hover:text-white"
-              }`}
+              className={`flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${tab === "reconcile" ? "bg-white text-blue-900 shadow-sm" : "text-blue-100 hover:text-white"
+                }`}
             >
               <ShieldCheck className="h-4 w-4" />
               <span>Conferir Extrato x Razão</span>
             </button>
             <button
               onClick={() => { setTab("convert"); setCompaniesMenuOpen(false); setError(""); }}
-              className={`flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-                tab === "convert" ? "bg-white text-blue-900 shadow-sm" : "text-blue-100 hover:text-white"
-              }`}
+              className={`flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${tab === "convert" ? "bg-white text-blue-900 shadow-sm" : "text-blue-100 hover:text-white"
+                }`}
             >
               <FileSpreadsheet className="h-4 w-4" />
               <span>Converter PDF em Excel</span>
             </button>
             <button
               onClick={() => { setTab("history"); setCompaniesMenuOpen(false); setError(""); }}
-              className={`flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-                tab === "history" ? "bg-white text-blue-900 shadow-sm" : "text-blue-100 hover:text-white"
-              }`}
+              className={`flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${tab === "history" ? "bg-white text-blue-900 shadow-sm" : "text-blue-100 hover:text-white"
+                }`}
             >
               <FileText className="h-4 w-4" />
               <span>Histórico</span>
@@ -902,11 +891,10 @@ export default function BankReconciliationView({
               <button
                 type="button"
                 onClick={() => setCompaniesMenuOpen((open) => !open)}
-                className={`flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-                  tab === "company"
-                    ? "bg-white text-blue-900 shadow-sm"
-                    : "text-blue-100 hover:text-white"
-                }`}
+                className={`flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${tab === "company"
+                  ? "bg-white text-blue-900 shadow-sm"
+                  : "text-blue-100 hover:text-white"
+                  }`}
               >
                 <Building2 className="h-4 w-4" />
                 <span>
@@ -937,11 +925,10 @@ export default function BankReconciliationView({
                             setCompaniesMenuOpen(false);
                             setError("");
                           }}
-                          className={`w-full text-left rounded-lg px-3 py-2 transition ${
-                            isActive
-                              ? "bg-blue-50 text-blue-900"
-                              : "hover:bg-slate-50 text-slate-700"
-                          }`}
+                          className={`w-full text-left rounded-lg px-3 py-2 transition ${isActive
+                            ? "bg-blue-50 text-blue-900"
+                            : "hover:bg-slate-50 text-slate-700"
+                            }`}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-xs font-black tracking-tight">{comp.name}</span>
@@ -990,11 +977,10 @@ export default function BankReconciliationView({
                 {/* Statement Input */}
                 <div
                   {...makeDropProps("reconcile_statement", (f) => setStatementFile(f))}
-                  className={`rounded-xl border-2 border-dashed p-4 transition ${
-                    dragZone === "reconcile_statement"
-                      ? "border-blue-500 bg-blue-50/70"
-                      : "border-slate-300 hover:border-blue-400"
-                  }`}
+                  className={`rounded-xl border-2 border-dashed p-4 transition ${dragZone === "reconcile_statement"
+                    ? "border-blue-500 bg-blue-50/70"
+                    : "border-slate-300 hover:border-blue-400"
+                    }`}
                 >
                   <label className="block text-xs font-bold text-slate-700 mb-1">
                     1. Extrato Bancário (PDF, Excel ou CSV) *
@@ -1021,11 +1007,10 @@ export default function BankReconciliationView({
                     setUseCurrentJob(false);
                     setLedgerFile(f);
                   })}
-                  className={`rounded-xl border-2 border-dashed p-4 transition ${
-                    dragZone === "reconcile_ledger"
-                      ? "border-blue-500 bg-blue-50/70"
-                      : "border-slate-300 hover:border-blue-400"
-                  }`}
+                  className={`rounded-xl border-2 border-dashed p-4 transition ${dragZone === "reconcile_ledger"
+                    ? "border-blue-500 bg-blue-50/70"
+                    : "border-slate-300 hover:border-blue-400"
+                    }`}
                 >
                   <label className="block text-xs font-bold text-slate-700 mb-1">
                     2. Razão Contábil da Conta Bancária
@@ -1184,17 +1169,15 @@ export default function BankReconciliationView({
                           <td className="p-3 font-medium text-slate-800">Saldo inicial</td>
                           <td className="p-3 text-right font-bold text-slate-700">{fmtMoney(report.saldos.initial.bank)}</td>
                           <td className="p-3 text-right font-bold text-slate-700">{fmtMoney(report.saldos.initial.ledger)}</td>
-                          <td className={`p-3 text-right font-bold ${
-                            Number(report.saldos.initial.difference) === 0 ? "text-emerald-600" : "text-rose-600"
-                          }`}>
+                          <td className={`p-3 text-right font-bold ${Number(report.saldos.initial.difference) === 0 ? "text-emerald-600" : "text-rose-600"
+                            }`}>
                             {fmtMoney(report.saldos.initial.difference)}
                           </td>
                           <td className="p-3 text-center">
-                            <span className={`rounded-md px-2.5 py-0.5 text-[11px] font-bold ${
-                              report.saldos.initial.status === "OK"
-                                ? "bg-emerald-50 border border-emerald-200 text-emerald-700"
-                                : "bg-rose-50 border border-rose-200 text-rose-700"
-                            }`}>
+                            <span className={`rounded-md px-2.5 py-0.5 text-[11px] font-bold ${report.saldos.initial.status === "OK"
+                              ? "bg-emerald-50 border border-emerald-200 text-emerald-700"
+                              : "bg-rose-50 border border-rose-200 text-rose-700"
+                              }`}>
                               {report.saldos.initial.status}
                             </span>
                           </td>
@@ -1203,17 +1186,15 @@ export default function BankReconciliationView({
                           <td className="p-3 font-medium text-slate-800">Saldo final</td>
                           <td className="p-3 text-right font-bold text-slate-700">{fmtMoney(report.saldos.final.bank)}</td>
                           <td className="p-3 text-right font-bold text-slate-700">{fmtMoney(report.saldos.final.ledger)}</td>
-                          <td className={`p-3 text-right font-bold ${
-                            Number(report.saldos.final.difference) === 0 ? "text-emerald-600" : "text-rose-600"
-                          }`}>
+                          <td className={`p-3 text-right font-bold ${Number(report.saldos.final.difference) === 0 ? "text-emerald-600" : "text-rose-600"
+                            }`}>
                             {fmtMoney(report.saldos.final.difference)}
                           </td>
                           <td className="p-3 text-center">
-                            <span className={`rounded-md px-2.5 py-0.5 text-[11px] font-bold ${
-                              report.saldos.final.status === "OK"
-                                ? "bg-emerald-50 border border-emerald-200 text-emerald-700"
-                                : "bg-rose-50 border border-rose-200 text-rose-700"
-                            }`}>
+                            <span className={`rounded-md px-2.5 py-0.5 text-[11px] font-bold ${report.saldos.final.status === "OK"
+                              ? "bg-emerald-50 border border-emerald-200 text-emerald-700"
+                              : "bg-rose-50 border border-rose-200 text-rose-700"
+                              }`}>
                               {report.saldos.final.status}
                             </span>
                           </td>
@@ -1222,17 +1203,15 @@ export default function BankReconciliationView({
                           <td className="p-3 text-slate-900">Diferença Total</td>
                           <td className="p-3 text-right text-slate-700">{fmtMoney(report.saldos.final.bank)}</td>
                           <td className="p-3 text-right text-slate-700">{fmtMoney(report.saldos.final.ledger)}</td>
-                          <td className={`p-3 text-right ${
-                            report.saldos.status === "OK" ? "text-emerald-600" : "text-rose-600"
-                          }`}>
+                          <td className={`p-3 text-right ${report.saldos.status === "OK" ? "text-emerald-600" : "text-rose-600"
+                            }`}>
                             {fmtMoney(report.saldos.difference_total)}
                           </td>
                           <td className="p-3 text-center">
-                            <span className={`rounded-md px-3 py-1 text-[11px] font-bold ${
-                              report.saldos.status === "OK"
-                                ? "bg-emerald-100 text-emerald-800"
-                                : "bg-rose-100 text-rose-800"
-                            }`}>
+                            <span className={`rounded-md px-3 py-1 text-[11px] font-bold ${report.saldos.status === "OK"
+                              ? "bg-emerald-100 text-emerald-800"
+                              : "bg-rose-100 text-rose-800"
+                              }`}>
                               {report.saldos.status === "OK" ? "CONCILIADO" : "DIVERGENTE"}
                             </span>
                           </td>
@@ -1286,9 +1265,8 @@ export default function BankReconciliationView({
                               </td>
                               <td className="p-2.5 text-right font-bold text-slate-900">{fmtMoney(dm.bank_balance)}</td>
                               <td className="p-2.5 text-right font-bold text-slate-900">{fmtMoney(dm.ledger_balance)}</td>
-                              <td className={`p-2.5 text-right font-bold ${
-                                Number(dm.difference) === 0 ? "text-emerald-600" : "text-rose-600"
-                              }`}>
+                              <td className={`p-2.5 text-right font-bold ${Number(dm.difference) === 0 ? "text-emerald-600" : "text-rose-600"
+                                }`}>
                                 {fmtMoney(dm.difference)}
                               </td>
                               <td className="p-2.5 text-center font-sans">
@@ -1458,18 +1436,14 @@ export default function BankReconciliationView({
                       <span className="text-[11px] text-slate-500 font-medium">Saldo do razão</span>
                       <p className="text-base font-bold text-slate-900 mt-1">{fmtMoney(report.final_position.ledger_final)}</p>
                     </div>
-                    <div className={`rounded-xl border p-4 ${
-                      Number(report.final_position.difference) === 0 ? "border-emerald-200 bg-emerald-50" : "border-rose-200 bg-rose-50"
-                    }`}>
-                      <span className={`text-[11px] font-medium ${
-                        Number(report.final_position.difference) === 0 ? "text-emerald-700" : "text-rose-700"
-                      }`}>Diferença</span>
-                      <p className={`text-base font-bold mt-1 ${
-                        Number(report.final_position.difference) === 0 ? "text-emerald-800" : "text-rose-800"
-                      }`}>{fmtMoney(report.final_position.difference)}</p>
-                      <span className={`inline-block mt-1 text-[10px] font-bold uppercase ${
-                        Number(report.final_position.difference) === 0 ? "text-emerald-700" : "text-rose-700"
+                    <div className={`rounded-xl border p-4 ${Number(report.final_position.difference) === 0 ? "border-emerald-200 bg-emerald-50" : "border-rose-200 bg-rose-50"
                       }`}>
+                      <span className={`text-[11px] font-medium ${Number(report.final_position.difference) === 0 ? "text-emerald-700" : "text-rose-700"
+                        }`}>Diferença</span>
+                      <p className={`text-base font-bold mt-1 ${Number(report.final_position.difference) === 0 ? "text-emerald-800" : "text-rose-800"
+                        }`}>{fmtMoney(report.final_position.difference)}</p>
+                      <span className={`inline-block mt-1 text-[10px] font-bold uppercase ${Number(report.final_position.difference) === 0 ? "text-emerald-700" : "text-rose-700"
+                        }`}>
                         {report.final_position.status}
                       </span>
                     </div>
@@ -1519,11 +1493,10 @@ export default function BankReconciliationView({
               setDragZone(null);
               if (e.dataTransfer.files) handleAddConvertFiles(e.dataTransfer.files);
             }}
-            className={`border-2 border-dashed rounded-2xl p-8 text-center space-y-4 transition ${
-              dragZone === "convert_pdf"
-                ? "border-blue-500 bg-blue-100/50"
-                : "border-blue-200 bg-blue-50/30 hover:border-blue-400"
-            }`}
+            className={`border-2 border-dashed rounded-2xl p-8 text-center space-y-4 transition ${dragZone === "convert_pdf"
+              ? "border-blue-500 bg-blue-100/50"
+              : "border-blue-200 bg-blue-50/30 hover:border-blue-400"
+              }`}
           >
             <div className="w-12 h-12 rounded-xl bg-blue-100 text-blue-700 mx-auto flex items-center justify-center font-bold">
               <FileSpreadsheet className="w-6 h-6" />
@@ -1709,11 +1682,10 @@ export default function BankReconciliationView({
                 <button
                   type="button"
                   onClick={() => setElyonInputMode("workbook")}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
-                    elyonInputMode === "workbook"
-                      ? "bg-white text-indigo-700 shadow-xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${elyonInputMode === "workbook"
+                    ? "bg-white text-indigo-700 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                    }`}
                 >
                   <FileSpreadsheet className="h-3.5 w-3.5" />
                   <span>Planilha Única (3 abas)</span>
@@ -1721,11 +1693,10 @@ export default function BankReconciliationView({
                 <button
                   type="button"
                   onClick={() => setElyonInputMode("separate")}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
-                    elyonInputMode === "separate"
-                      ? "bg-white text-indigo-700 shadow-xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${elyonInputMode === "separate"
+                    ? "bg-white text-indigo-700 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                    }`}
                 >
                   <Layers className="h-3.5 w-3.5" />
                   <span>Pagos e Recebidos</span>
@@ -1750,11 +1721,10 @@ export default function BankReconciliationView({
               {elyonInputMode === "workbook" ? (
                 <div
                   {...makeDropProps("elyon_workbook", (f) => setElyonWorkbookFile(f))}
-                  className={`rounded-xl border-2 border-dashed p-6 transition ${
-                    dragZone === "elyon_workbook"
-                      ? "border-indigo-500 bg-indigo-50/70"
-                      : "border-slate-300 hover:border-indigo-400 bg-slate-50/40"
-                  }`}
+                  className={`rounded-xl border-2 border-dashed p-6 transition ${dragZone === "elyon_workbook"
+                    ? "border-indigo-500 bg-indigo-50/70"
+                    : "border-slate-300 hover:border-indigo-400 bg-slate-50/40"
+                    }`}
                 >
                   <label className="block text-xs font-bold text-slate-800 mb-1">
                     Planilha ELYON (.xlsm, .xlsx ou .xls) com abas Pagos, Recebidos e Extrato *
@@ -1780,11 +1750,10 @@ export default function BankReconciliationView({
                   {/* Slot 1: Pagos */}
                   <div
                     {...makeDropProps("elyon_pagos", (f) => setElyonPagosFile(f))}
-                    className={`rounded-xl border-2 border-dashed p-4 transition ${
-                      dragZone === "elyon_pagos"
-                        ? "border-rose-500 bg-rose-50/70"
-                        : "border-slate-300 hover:border-indigo-400"
-                    }`}
+                    className={`rounded-xl border-2 border-dashed p-4 transition ${dragZone === "elyon_pagos"
+                      ? "border-rose-500 bg-rose-50/70"
+                      : "border-slate-300 hover:border-indigo-400"
+                      }`}
                   >
                     <label className="block text-xs font-bold text-slate-800 mb-1">
                       1. Arquivo Pagos (.xlsx / .xls / .csv)
@@ -1808,11 +1777,10 @@ export default function BankReconciliationView({
                   {/* Slot 2: Recebidos */}
                   <div
                     {...makeDropProps("elyon_recebidos", (f) => setElyonRecebidosFile(f))}
-                    className={`rounded-xl border-2 border-dashed p-4 transition ${
-                      dragZone === "elyon_recebidos"
-                        ? "border-emerald-500 bg-emerald-50/70"
-                        : "border-slate-300 hover:border-indigo-400"
-                    }`}
+                    className={`rounded-xl border-2 border-dashed p-4 transition ${dragZone === "elyon_recebidos"
+                      ? "border-emerald-500 bg-emerald-50/70"
+                      : "border-slate-300 hover:border-indigo-400"
+                      }`}
                   >
                     <label className="block text-xs font-bold text-slate-800 mb-1">
                       2. Arquivo Recebidos (.xlsx / .xls / .csv)
@@ -1851,8 +1819,8 @@ export default function BankReconciliationView({
                       {elyonBusy
                         ? "Processando ELYON..."
                         : elyonInputMode === "separate"
-                        ? "Carregar Pagos e Recebidos"
-                        : "Iniciar Relatório e Conferência"}
+                          ? "Carregar Pagos e Recebidos"
+                          : "Iniciar Relatório e Conferência"}
                     </span>
                   </button>
 
@@ -1997,13 +1965,12 @@ export default function BankReconciliationView({
               {elyonInputMode === "separate" && (
                 <div
                   {...makeDropProps("elyon_extrato", (f) => void handleAttachElyonExtrato(f))}
-                  className={`rounded-2xl border-2 border-dashed p-5 transition ${
-                    dragZone === "elyon_extrato"
-                      ? "border-blue-500 bg-blue-50/80"
-                      : elyonExtratoFile
+                  className={`rounded-2xl border-2 border-dashed p-5 transition ${dragZone === "elyon_extrato"
+                    ? "border-blue-500 bg-blue-50/80"
+                    : elyonExtratoFile
                       ? "border-emerald-300 bg-emerald-50/40"
                       : "border-blue-300 bg-blue-50/30 hover:border-blue-400"
-                  }`}
+                    }`}
                 >
                   <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                     <div className="space-y-1">
@@ -2108,23 +2075,20 @@ export default function BankReconciliationView({
                 </div>
 
                 <div
-                  className={`rounded-xl border p-4 ${
-                    elyonResult.summary.days_divergent > 0
-                      ? "border-rose-300 bg-rose-50"
-                      : "border-emerald-300 bg-emerald-50"
-                  }`}
+                  className={`rounded-xl border p-4 ${elyonResult.summary.days_divergent > 0
+                    ? "border-rose-300 bg-rose-50"
+                    : "border-emerald-300 bg-emerald-50"
+                    }`}
                 >
                   <p
-                    className={`text-[11px] font-bold uppercase tracking-wider ${
-                      elyonResult.summary.days_divergent > 0 ? "text-rose-700" : "text-emerald-700"
-                    }`}
+                    className={`text-[11px] font-bold uppercase tracking-wider ${elyonResult.summary.days_divergent > 0 ? "text-rose-700" : "text-emerald-700"
+                      }`}
                   >
                     Dias c/ Diferença
                   </p>
                   <p
-                    className={`mt-1 text-base font-black font-mono ${
-                      elyonResult.summary.days_divergent > 0 ? "text-rose-800" : "text-emerald-800"
-                    }`}
+                    className={`mt-1 text-base font-black font-mono ${elyonResult.summary.days_divergent > 0 ? "text-rose-800" : "text-emerald-800"
+                      }`}
                   >
                     {elyonResult.summary.days_divergent} / {elyonResult.summary.days_total}
                   </p>
@@ -2138,22 +2102,20 @@ export default function BankReconciliationView({
                     <button
                       type="button"
                       onClick={() => setElyonSubTab("conferencia")}
-                      className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
-                        elyonSubTab === "conferencia"
-                          ? "bg-indigo-600 text-white shadow-xs"
-                          : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
-                      }`}
+                      className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${elyonSubTab === "conferencia"
+                        ? "bg-indigo-600 text-white shadow-xs"
+                        : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                        }`}
                     >
                       Conferência Diária ({elyonResult.conferencia.length})
                     </button>
                     <button
                       type="button"
                       onClick={() => setElyonSubTab("relatorio")}
-                      className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
-                        elyonSubTab === "relatorio"
-                          ? "bg-indigo-600 text-white shadow-xs"
-                          : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
-                      }`}
+                      className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${elyonSubTab === "relatorio"
+                        ? "bg-indigo-600 text-white shadow-xs"
+                        : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                        }`}
                     >
                       Relatório Consolidado ({elyonResult.relatorio.length})
                     </button>
@@ -2177,11 +2139,10 @@ export default function BankReconciliationView({
                             key={orig}
                             type="button"
                             onClick={() => setElyonOriginFilter(orig)}
-                            className={`rounded-lg px-2.5 py-1 font-semibold transition ${
-                              elyonOriginFilter === orig
-                                ? "bg-indigo-600 text-white"
-                                : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
-                            }`}
+                            className={`rounded-lg px-2.5 py-1 font-semibold transition ${elyonOriginFilter === orig
+                              ? "bg-indigo-600 text-white"
+                              : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                              }`}
                           >
                             {orig === "ALL" ? "Todos" : orig === "RECEBIDO" ? "Recebidos (+)" : "Pagos (-)"}
                           </button>
@@ -2224,9 +2185,8 @@ export default function BankReconciliationView({
                                 <tr
                                   onClick={() => setElyonExpandedDate(isOpen ? null : row.date)}
                                   title="Clique para comparar os lançamentos deste dia lado a lado"
-                                  className={`cursor-pointer transition ${
-                                    isDiff ? "bg-rose-50/60 hover:bg-rose-100/70" : "hover:bg-slate-50"
-                                  }`}
+                                  className={`cursor-pointer transition ${isDiff ? "bg-rose-50/60 hover:bg-rose-100/70" : "hover:bg-slate-50"
+                                    }`}
                                 >
                                   <td className="py-2.5 px-4 text-center font-semibold text-slate-800">
                                     <span className="inline-flex items-center gap-1.5">
@@ -2241,19 +2201,17 @@ export default function BankReconciliationView({
                                     {fmtMoney(row.valor_relatorio)}
                                   </td>
                                   <td
-                                    className={`py-2.5 px-4 text-right font-bold ${
-                                      isDiff ? "text-rose-700" : "text-emerald-700"
-                                    }`}
+                                    className={`py-2.5 px-4 text-right font-bold ${isDiff ? "text-rose-700" : "text-emerald-700"
+                                      }`}
                                   >
                                     {fmtMoney(row.diferenca)}
                                   </td>
                                   <td className="py-2.5 px-4 text-center font-sans">
                                     <span
-                                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
-                                        isDiff
-                                          ? "bg-rose-100 text-rose-800"
-                                          : "bg-emerald-100 text-emerald-800"
-                                      }`}
+                                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold ${isDiff
+                                        ? "bg-rose-100 text-rose-800"
+                                        : "bg-emerald-100 text-emerald-800"
+                                        }`}
                                     >
                                       {isDiff ? "DIVERGENTE" : "BATIDO (OK)"}
                                     </span>
@@ -2304,20 +2262,18 @@ export default function BankReconciliationView({
                               </td>
                               <td className="py-2.5 px-3 text-center">
                                 <span
-                                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                    row.origin === "RECEBIDO"
-                                      ? "bg-emerald-100 text-emerald-800"
-                                      : "bg-rose-100 text-rose-800"
-                                  }`}
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${row.origin === "RECEBIDO"
+                                    ? "bg-emerald-100 text-emerald-800"
+                                    : "bg-rose-100 text-rose-800"
+                                    }`}
                                 >
                                   {row.origin === "RECEBIDO" ? "RECEBIDO" : "PAGO"}
                                 </span>
                               </td>
                               <td className="py-2.5 px-4 text-slate-800 font-medium">{row.history}</td>
                               <td
-                                className={`py-2.5 px-4 text-right font-mono font-bold ${
-                                  row.amount < 0 ? "text-rose-700" : "text-emerald-700"
-                                }`}
+                                className={`py-2.5 px-4 text-right font-mono font-bold ${row.amount < 0 ? "text-rose-700" : "text-emerald-700"
+                                  }`}
                               >
                                 {fmtMoney(row.amount)}
                               </td>
@@ -2358,7 +2314,7 @@ export default function BankReconciliationView({
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="text-base font-black text-slate-900 tracking-tight">
-                      ASSOCIAÇÕES E CONDOMÍNIO — Consolidar &amp; Transformar Extratos
+                      ASSOCIAÇÕES — Consolidar &amp; Transformar Extratos
                     </h3>
                     <span className="rounded-full bg-teal-100 px-2.5 py-0.5 text-[10px] font-bold text-teal-800">
                       Múltiplos Arquivos Excel/CSV
@@ -2368,21 +2324,6 @@ export default function BankReconciliationView({
                     Consolida todos os extratos selecionados na aba <strong>Consolidado</strong> e transforma na aba <strong>Transformado</strong> (<code>DATA | HISTÓRICO | VALOR</code>) com prefixo automático <strong>PAGAMENTO</strong> (-) e <strong>RECEBIMENTO</strong> (+).
                   </p>
                 </div>
-              </div>
-              <div className="inline-flex rounded-xl bg-slate-100 p-1 text-xs font-bold shrink-0">
-                <button
-                  type="button"
-                  className="rounded-lg bg-white px-3 py-1.5 text-teal-700 shadow-xs"
-                >
-                  Consolidar &amp; Transformar
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedCompany("CONDOMINIO")}
-                  className="rounded-lg px-3 py-1.5 text-slate-600 hover:text-indigo-700 transition"
-                >
-                  Condomínio (Consolidado × Extratos)
-                </button>
               </div>
             </div>
 
@@ -2412,11 +2353,10 @@ export default function BankReconciliationView({
                   if (e.dataTransfer.files) handleAddAssocFiles(e.dataTransfer.files);
                 }}
                 onClick={() => assocFileInputRef.current?.click()}
-                className={`cursor-pointer rounded-xl border-2 border-dashed p-6 text-center transition ${
-                  assocDragOver
-                    ? "border-teal-500 bg-teal-50/50 scale-[1.005]"
-                    : "border-slate-300 bg-slate-50/40 hover:border-teal-400"
-                }`}
+                className={`cursor-pointer rounded-xl border-2 border-dashed p-6 text-center transition ${assocDragOver
+                  ? "border-teal-500 bg-teal-50/50 scale-[1.005]"
+                  : "border-slate-300 bg-slate-50/40 hover:border-teal-400"
+                  }`}
               >
                 <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-teal-50 border border-teal-100 text-teal-600 mb-3">
                   <UploadCloud className="h-6 w-6" />
@@ -2524,13 +2464,12 @@ export default function BankReconciliationView({
               {/* PASSO 2: CONFERÊNCIA COM EXTRATO BANCÁRIO (IGUAL AO ELYON) */}
               <div
                 {...makeDropProps("assoc_extrato", (f) => void handleAttachAssocExtrato(f))}
-                className={`rounded-2xl border-2 border-dashed p-5 transition ${
-                  dragZone === "assoc_extrato"
-                    ? "border-blue-500 bg-blue-50/80"
-                    : assocExtratoFile
+                className={`rounded-2xl border-2 border-dashed p-5 transition ${dragZone === "assoc_extrato"
+                  ? "border-blue-500 bg-blue-50/80"
+                  : assocExtratoFile
                     ? "border-emerald-300 bg-emerald-50/40"
                     : "border-blue-300 bg-blue-50/30 hover:border-blue-400"
-                }`}
+                  }`}
               >
                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                   <div className="space-y-1">
@@ -2641,27 +2580,24 @@ export default function BankReconciliationView({
                     </div>
 
                     <div
-                      className={`rounded-xl border p-4 ${
-                        Math.abs(assocResult.summary.total_diferenca || 0) < 0.005
-                          ? "border-emerald-200 bg-emerald-50/60"
-                          : "border-rose-300 bg-rose-50/70"
-                      }`}
+                      className={`rounded-xl border p-4 ${Math.abs(assocResult.summary.total_diferenca || 0) < 0.005
+                        ? "border-emerald-200 bg-emerald-50/60"
+                        : "border-rose-300 bg-rose-50/70"
+                        }`}
                     >
                       <p
-                        className={`text-[11px] font-bold uppercase tracking-wider ${
-                          Math.abs(assocResult.summary.total_diferenca || 0) < 0.005
-                            ? "text-emerald-700"
-                            : "text-rose-700"
-                        }`}
+                        className={`text-[11px] font-bold uppercase tracking-wider ${Math.abs(assocResult.summary.total_diferenca || 0) < 0.005
+                          ? "text-emerald-700"
+                          : "text-rose-700"
+                          }`}
                       >
                         Diferença ({assocResult.summary.days_ok || 0} OK / {assocResult.summary.days_divergent || 0} Div.)
                       </p>
                       <p
-                        className={`mt-1 text-base font-black font-mono ${
-                          Math.abs(assocResult.summary.total_diferenca || 0) < 0.005
-                            ? "text-emerald-800"
-                            : "text-rose-800"
-                        }`}
+                        className={`mt-1 text-base font-black font-mono ${Math.abs(assocResult.summary.total_diferenca || 0) < 0.005
+                          ? "text-emerald-800"
+                          : "text-rose-800"
+                          }`}
                       >
                         {fmtMoney(assocResult.summary.total_diferenca || 0)}
                       </p>
@@ -2678,11 +2614,10 @@ export default function BankReconciliationView({
                       <button
                         type="button"
                         onClick={() => setAssocSubTab("conferencia")}
-                        className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
-                          assocSubTab === "conferencia"
-                            ? "bg-blue-600 text-white shadow-xs"
-                            : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
-                        }`}
+                        className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${assocSubTab === "conferencia"
+                          ? "bg-blue-600 text-white shadow-xs"
+                          : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                          }`}
                       >
                         Conferencia Dia a Dia ({(assocResult.conferencia || []).length})
                       </button>
@@ -2690,22 +2625,20 @@ export default function BankReconciliationView({
                     <button
                       type="button"
                       onClick={() => setAssocSubTab("transformado")}
-                      className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
-                        assocSubTab === "transformado"
-                          ? "bg-teal-600 text-white shadow-xs"
-                          : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
-                      }`}
+                      className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${assocSubTab === "transformado"
+                        ? "bg-teal-600 text-white shadow-xs"
+                        : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                        }`}
                     >
                       Transformado ({assocResult.transformado.length})
                     </button>
                     <button
                       type="button"
                       onClick={() => setAssocSubTab("consolidado")}
-                      className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
-                        assocSubTab === "consolidado"
-                          ? "bg-teal-600 text-white shadow-xs"
-                          : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
-                      }`}
+                      className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${assocSubTab === "consolidado"
+                        ? "bg-teal-600 text-white shadow-xs"
+                        : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                        }`}
                     >
                       Consolidado ({assocResult.consolidado.length})
                     </button>
@@ -2730,11 +2663,10 @@ export default function BankReconciliationView({
                             key={orig}
                             type="button"
                             onClick={() => setAssocOriginFilter(orig)}
-                            className={`rounded-lg px-2.5 py-1 font-semibold transition ${
-                              assocOriginFilter === orig
-                                ? "bg-teal-600 text-white"
-                                : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
-                            }`}
+                            className={`rounded-lg px-2.5 py-1 font-semibold transition ${assocOriginFilter === orig
+                              ? "bg-teal-600 text-white"
+                              : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                              }`}
                           >
                             {orig === "ALL" ? "Todos" : orig === "RECEBIMENTO" ? "Recebimentos (+)" : "Pagamentos (-)"}
                           </button>
@@ -2779,9 +2711,8 @@ export default function BankReconciliationView({
                                 <tr
                                   onClick={() => setAssocExpandedDate(isOpen ? null : row.date)}
                                   title="Clique para comparar os lançamentos deste dia lado a lado"
-                                  className={`cursor-pointer transition ${
-                                    isOk ? "hover:bg-slate-50" : "bg-rose-50/60 hover:bg-rose-100/70"
-                                  }`}
+                                  className={`cursor-pointer transition ${isOk ? "hover:bg-slate-50" : "bg-rose-50/60 hover:bg-rose-100/70"
+                                    }`}
                                 >
                                   <td className="py-2.5 px-4 text-center font-mono font-semibold text-slate-800">
                                     <span className="inline-flex items-center gap-1.5">
@@ -2796,19 +2727,17 @@ export default function BankReconciliationView({
                                     {fmtMoney(row.valor_transformado)}
                                   </td>
                                   <td
-                                    className={`py-2.5 px-4 text-right font-mono font-bold ${
-                                      isOk ? "text-emerald-700" : "text-rose-700"
-                                    }`}
+                                    className={`py-2.5 px-4 text-right font-mono font-bold ${isOk ? "text-emerald-700" : "text-rose-700"
+                                      }`}
                                   >
                                     {fmtMoney(row.diferenca)}
                                   </td>
                                   <td className="py-2.5 px-4 text-center">
                                     <span
-                                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
-                                        isOk
-                                          ? "bg-emerald-100 text-emerald-800"
-                                          : "bg-rose-100 text-rose-800"
-                                      }`}
+                                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold ${isOk
+                                        ? "bg-emerald-100 text-emerald-800"
+                                        : "bg-rose-100 text-rose-800"
+                                        }`}
                                     >
                                       {isOk ? "✓ OK" : "DIVERGENTE"}
                                     </span>
@@ -2857,26 +2786,24 @@ export default function BankReconciliationView({
                               <td className="py-2.5 px-4 text-center font-mono text-slate-700">{row.date_br}</td>
                               <td className="py-2.5 px-3 text-center">
                                 <span
-                                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                    row.origin === "RECEBIMENTO"
-                                      ? "bg-emerald-100 text-emerald-800"
-                                      : row.origin === "PAGAMENTO"
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${row.origin === "RECEBIMENTO"
+                                    ? "bg-emerald-100 text-emerald-800"
+                                    : row.origin === "PAGAMENTO"
                                       ? "bg-rose-100 text-rose-800"
                                       : "bg-slate-100 text-slate-600"
-                                  }`}
+                                    }`}
                                 >
                                   {row.origin}
                                 </span>
                               </td>
                               <td className="py-2.5 px-4 text-slate-800 font-medium">{row.history}</td>
                               <td
-                                className={`py-2.5 px-4 text-right font-mono font-bold ${
-                                  row.amount < 0
-                                    ? "text-rose-700"
-                                    : row.amount > 0
+                                className={`py-2.5 px-4 text-right font-mono font-bold ${row.amount < 0
+                                  ? "text-rose-700"
+                                  : row.amount > 0
                                     ? "text-emerald-700"
                                     : "text-slate-600"
-                                }`}
+                                  }`}
                               >
                                 {fmtMoney(row.amount)}
                               </td>
@@ -2935,9 +2862,7 @@ export default function BankReconciliationView({
 
       {/* TAB 4C: EMPRESAS ESPECÍFICAS — CONDOMÍNIO (CONSOLIDADO × EXTRATOS POR CONDOMÍNIO) */}
       {tab === "company" && selectedCompany === "CONDOMINIO" && (
-        <CondominioReconciliationPanel
-          onSwitchToAssociacoes={() => setSelectedCompany("ASSOCIACOES_CONDOMINIO")}
-        />
+        <CondominioReconciliationPanel />
       )}
 
       {/* TAB 4D: EMPRESAS ESPECÍFICAS — MARIA DO BOLO */}

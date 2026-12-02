@@ -5,18 +5,23 @@ import {
   AlertCircle,
   AlertTriangle,
   Building2,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Download,
   FileSpreadsheet,
   FileText,
   Layers,
   Loader2,
   Search,
+  Sparkles,
   Trash2,
   UploadCloud,
   X,
 } from "lucide-react";
 import {
+  CondominioItemResult,
   CondominioProcessResult,
   exportCondominioExcel,
   processCondominioReconciliation,
@@ -26,10 +31,6 @@ interface CondoUploadEntry {
   id: string;
   file: File;
   name: string;
-}
-
-interface Props {
-  onSwitchToAssociacoes?: () => void;
 }
 
 const fmtMoney = (val: string | number) => {
@@ -55,7 +56,64 @@ function inferCondoName(filename: string): string {
     .join(" ");
 }
 
-export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }: Props) {
+function recalcResultSummary(condos: CondominioItemResult[], base: CondominioProcessResult): CondominioProcessResult {
+  const updatedCondos = condos.map((c) => {
+    const enc = c.encontrados || [];
+    const props = c.propostas || [];
+    const rends = c.rendimentos || [];
+    const nenc = c.nao_encontrados || [];
+    const totalExt = enc.length + props.length + rends.length + nenc.length;
+    const valEnc = Number(enc.reduce((acc, x) => acc + Number(x.amount || 0), 0).toFixed(2));
+    const valProp = Number(props.reduce((acc, x) => acc + Number(x.amount || 0), 0).toFixed(2));
+    const valRend = Number(rends.reduce((acc, x) => acc + Number(x.amount || 0), 0).toFixed(2));
+    const valNenc = Number(nenc.reduce((acc, x) => acc + Number(x.amount || 0), 0).toFixed(2));
+    const valTotal = Number((valEnc + valProp + valRend + valNenc).toFixed(2));
+    const pct = totalExt > 0 ? Number((((enc.length + rends.length) / totalExt) * 100).toFixed(1)) : 0;
+    return {
+      ...c,
+      summary: {
+        total_extrato: totalExt,
+        encontrados_count: enc.length,
+        propostas_count: props.length,
+        rendimentos_count: rends.length,
+        nao_encontrados_count: nenc.length,
+        valor_total_extrato: valTotal,
+        valor_encontrados: valEnc,
+        valor_propostas: valProp,
+        valor_rendimentos: valRend,
+        valor_nao_encontrados: valNenc,
+        pct_encontrados: pct,
+      },
+    };
+  });
+
+  const totExt = updatedCondos.reduce((s, c) => s + c.summary.total_extrato, 0);
+  const totEnc = updatedCondos.reduce((s, c) => s + c.summary.encontrados_count, 0);
+  const totProp = updatedCondos.reduce((s, c) => s + (c.summary.propostas_count || 0), 0);
+  const totRend = updatedCondos.reduce((s, c) => s + (c.summary.rendimentos_count || 0), 0);
+  const totNenc = updatedCondos.reduce((s, c) => s + c.summary.nao_encontrados_count, 0);
+  const valEncAll = Number(updatedCondos.reduce((s, c) => s + c.summary.valor_encontrados, 0).toFixed(2));
+  const valNencAll = Number(updatedCondos.reduce((s, c) => s + c.summary.valor_nao_encontrados, 0).toFixed(2));
+  const pctAll = totExt > 0 ? Number((((totEnc + totRend) / totExt) * 100).toFixed(1)) : 0;
+
+  return {
+    ...base,
+    summary: {
+      total_condominios: updatedCondos.length,
+      total_extrato_rows: totExt,
+      total_encontrados: totEnc,
+      total_propostas: totProp,
+      total_rendimentos: totRend,
+      total_nao_encontrados: totNenc,
+      valor_encontrados: valEncAll,
+      valor_nao_encontrados: valNencAll,
+      pct_encontrados: pctAll,
+    },
+    condominios: updatedCondos,
+  };
+}
+
+export default function CondominioReconciliationPanel() {
   const consInputRef = useRef<HTMLInputElement>(null);
   const extInputRef = useRef<HTMLInputElement>(null);
 
@@ -70,9 +128,9 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const [result, setResult] = useState<CondominioProcessResult | null>(null);
-  // activeTab: "RESUMO" | "MISSING_ALL" | `CONDO_${index}`
   const [activeTab, setActiveTab] = useState<string>("RESUMO");
-  const [sectionFilter, setSectionFilter] = useState<"ALL" | "FOUND" | "MISSING">("ALL");
+  const [sectionFilter, setSectionFilter] = useState<"ALL" | "FOUND" | "PROPOSALS" | "MISSING">("ALL");
+  const [expandedPropId, setExpandedPropId] = useState<string | null>(null);
 
   const handleAddExtratoFiles = (fileList: FileList | File[]) => {
     const incoming = Array.from(fileList);
@@ -110,6 +168,7 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
     setSuccessMsg(null);
     setActiveTab("RESUMO");
     setSectionFilter("ALL");
+    setExpandedPropId(null);
   };
 
   const handleProcess = async (e: React.FormEvent) => {
@@ -134,9 +193,18 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
       setResult(res);
       setActiveTab(res.condominios.length > 0 ? "CONDO_0" : "RESUMO");
       setSectionFilter("ALL");
+      setExpandedPropId(null);
+      const propInfo =
+        (res.summary.total_propostas || 0) > 0
+          ? `, ${res.summary.total_propostas} proposta(s) para aprovação`
+          : "";
+      const rendInfo =
+        (res.summary.total_rendimentos || 0) > 0
+          ? `, ${res.summary.total_rendimentos} rendimento(s) automático(s)`
+          : "";
       setSuccessMsg(
-        `Conciliação concluída! ${res.summary.total_condominios} condomínio(s) analisado(s): ` +
-          `${res.summary.total_encontrados} encontrado(s) no consolidado e ` +
+        `Conciliação concluída! ${res.summary.total_condominios} condomínio(s): ` +
+          `${res.summary.total_encontrados} encontrado(s)${propInfo}${rendInfo} e ` +
           `${res.summary.total_nao_encontrados} não encontrado(s).`
       );
     } catch (err: any) {
@@ -144,6 +212,87 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
     } finally {
       setProcessing(false);
     }
+  };
+
+  const handleApproveProposal = (condoIdx: number, propId: string) => {
+    if (!result) return;
+    const nextCondos = result.condominios.map((c, idx) => {
+      if (idx !== condoIdx) return c;
+      const prop = (c.propostas || []).find((p) => p.id === propId);
+      if (!prop) return c;
+      return {
+        ...c,
+        propostas: (c.propostas || []).filter((p) => p.id !== propId),
+        encontrados: [
+          ...c.encontrados,
+          {
+            date: prop.date,
+            date_br: prop.date_br,
+            extrato_history: prop.extrato_history,
+            amount: prop.amount,
+            match_type: `Aprovado • ${prop.match_type}`,
+            consolidated_date: prop.consolidated_date,
+            consolidated_date_br: prop.consolidated_date_br,
+            consolidated_history: prop.consolidated_history,
+            consolidated_items_count: prop.consolidated_items_count,
+          },
+        ],
+      };
+    });
+    setResult(recalcResultSummary(nextCondos, result));
+  };
+
+  const handleRejectProposal = (condoIdx: number, propId: string) => {
+    if (!result) return;
+    const nextCondos = result.condominios.map((c, idx) => {
+      if (idx !== condoIdx) return c;
+      const prop = (c.propostas || []).find((p) => p.id === propId);
+      if (!prop) return c;
+      return {
+        ...c,
+        propostas: (c.propostas || []).filter((p) => p.id !== propId),
+        nao_encontrados: [
+          ...c.nao_encontrados,
+          {
+            date: prop.date,
+            date_br: prop.date_br,
+            extrato_history: prop.extrato_history,
+            amount: prop.amount,
+            reason: "Não encontrado no relatório consolidado",
+            observation: `Proposta rejeitada (${prop.match_type})`,
+          },
+        ],
+      };
+    });
+    setResult(recalcResultSummary(nextCondos, result));
+  };
+
+  const handleApproveAllProposals = (condoIdx: number) => {
+    if (!result) return;
+    const nextCondos = result.condominios.map((c, idx) => {
+      if (idx !== condoIdx) return c;
+      const props = c.propostas || [];
+      if (props.length === 0) return c;
+      return {
+        ...c,
+        propostas: [],
+        encontrados: [
+          ...c.encontrados,
+          ...props.map((prop) => ({
+            date: prop.date,
+            date_br: prop.date_br,
+            extrato_history: prop.extrato_history,
+            amount: prop.amount,
+            match_type: `Aprovado • ${prop.match_type}`,
+            consolidated_date: prop.consolidated_date,
+            consolidated_date_br: prop.consolidated_date_br,
+            consolidated_history: prop.consolidated_history,
+            consolidated_items_count: prop.consolidated_items_count,
+          })),
+        ],
+      };
+    });
+    setResult(recalcResultSummary(nextCondos, result));
   };
 
   const handleExportExcel = async () => {
@@ -155,7 +304,7 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "Condominios_Conciliacao_Por_Abas.xlsx";
+      a.download = "Condominios_Conciliacao_Lancamento.xlsx";
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -184,7 +333,6 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
 
   return (
     <div className="space-y-6">
-      {/* Hidden File Inputs */}
       <input
         ref={consInputRef}
         type="file"
@@ -244,37 +392,19 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                   CONDOMÍNIO — Relatório Consolidado × Extratos por Condomínio
                 </h3>
                 <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[10px] font-bold text-indigo-800">
-                  Separação Automática por Abas
+                  Combinações + Aba Lançamento
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Envie o <strong>Relatório Consolidado</strong> e anexe o <strong>extrato bancário de cada condomínio</strong> (PDF, Excel ou CSV). O sistema procura cada movimentação no consolidado, separa por aba o que foi encontrado e aponta o que consta no extrato mas não foi encontrado.
+                Envie o <strong>Relatório Consolidado</strong> e os <strong>extratos de cada condomínio</strong>. O sistema identifica pares exatos, propõe combinações de vários lançamentos em datas diferentes para aprovação, leva <strong>Rend Pago Aplic Aut Mais</strong> para a aba <strong>Lançamento</strong> e aponta os não encontrados.
               </p>
             </div>
           </div>
-
-          {onSwitchToAssociacoes && (
-            <div className="inline-flex rounded-xl bg-slate-100 p-1 text-xs font-bold shrink-0">
-              <button
-                type="button"
-                onClick={onSwitchToAssociacoes}
-                className="rounded-lg px-3 py-1.5 text-slate-600 hover:text-slate-900 transition"
-              >
-                Consolidar &amp; Transformar
-              </button>
-              <button
-                type="button"
-                className="rounded-lg bg-white px-3 py-1.5 text-indigo-700 shadow-xs"
-              >
-                Condomínio (Consolidado × Extratos)
-              </button>
-            </div>
-          )}
         </div>
 
         <form onSubmit={handleProcess} className="space-y-5">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            {/* Passo 1: Relatório Consolidado */}
+            {/* Passo 1 */}
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <label className="text-xs font-extrabold text-slate-800 flex items-center gap-1.5">
@@ -346,7 +476,7 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
               </div>
             </div>
 
-            {/* Passo 2: Extratos por Condomínio */}
+            {/* Passo 2 */}
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
                 <label className="text-xs font-extrabold text-slate-800 flex items-center gap-1.5">
@@ -397,7 +527,6 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
             </div>
           </div>
 
-          {/* Lista de Condomínios Anexados (com edição do nome da aba) */}
           {condoEntries.length > 0 && (
             <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
               <div className="flex items-center justify-between">
@@ -443,7 +572,6 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
             </div>
           )}
 
-          {/* Botões de Ação */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <div className="flex flex-wrap items-center gap-2.5">
               <button
@@ -454,7 +582,7 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                 {processing ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Procurando movimentações...
+                    Procurando movimentações e combinações...
                   </>
                 ) : (
                   <>
@@ -489,7 +617,7 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                 ) : (
                   <Download className="h-4 w-4" />
                 )}
-                Baixar Excel (Separado por Abas)
+                Baixar Excel (Resumo + Lançamento + Abas)
               </button>
             )}
           </div>
@@ -500,34 +628,58 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
       {result && (
         <div className="space-y-5">
           {/* KPIs */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                Condomínios Analisados
+              <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                Condomínios
               </p>
               <p className="mt-1 text-2xl font-black text-slate-900">
                 {result.summary.total_condominios}
               </p>
               <p className="text-[11px] text-slate-500 mt-0.5">
-                {result.summary.total_extrato_rows} lançamentos nos extratos
+                {result.summary.total_extrato_rows} lanç. nos extratos
               </p>
             </div>
 
             <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 shadow-2xs">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">
-                Encontrados no Consolidado
+              <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-700">
+                Encontrados
               </p>
               <p className="mt-1 text-2xl font-black text-emerald-800">
                 {result.summary.total_encontrados}
               </p>
               <p className="text-[11px] text-emerald-700 font-semibold mt-0.5">
-                {fmtMoney(result.summary.valor_encontrados)} ({result.summary.pct_encontrados}%)
+                {fmtMoney(result.summary.valor_encontrados)}
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 shadow-2xs">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-amber-800">
+                Propostas p/ Aprovar
+              </p>
+              <p className="mt-1 text-2xl font-black text-amber-900">
+                {result.summary.total_propostas || 0}
+              </p>
+              <p className="text-[11px] text-amber-700 font-semibold mt-0.5">
+                Combinações em outra data
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-2xs">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-blue-700">
+                Rendimentos (PDF)
+              </p>
+              <p className="mt-1 text-2xl font-black text-blue-900">
+                {result.summary.total_rendimentos || 0}
+              </p>
+              <p className="text-[11px] text-blue-700 font-semibold mt-0.5">
+                Levados p/ aba Lançamento
               </p>
             </div>
 
             <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-4 shadow-2xs">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-rose-700">
-                Não Encontrados (Só no Extrato)
+              <p className="text-[10px] font-bold uppercase tracking-wider text-rose-700">
+                Não Encontrados
               </p>
               <p className="mt-1 text-2xl font-black text-rose-800">
                 {result.summary.total_nao_encontrados}
@@ -536,21 +688,9 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                 {fmtMoney(result.summary.valor_nao_encontrados)}
               </p>
             </div>
-
-            <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-4 shadow-2xs">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-indigo-700">
-                Base Consolidada Lida
-              </p>
-              <p className="mt-1 text-2xl font-black text-indigo-900">
-                {result.consolidated_total_rows}
-              </p>
-              <p className="text-[11px] text-indigo-700 truncate mt-0.5" title={result.consolidated_filename}>
-                {result.consolidated_filename}
-              </p>
-            </div>
           </div>
 
-          {/* Barra de Abas por Condomínio */}
+          {/* Barra de Abas */}
           <div className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
             <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 bg-slate-50 px-4 py-3">
               <button
@@ -569,6 +709,7 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
               {result.condominios.map((c, idx) => {
                 const key = `CONDO_${idx}`;
                 const isAct = activeTab === key;
+                const pCount = (c.propostas || []).length;
                 return (
                   <button
                     key={key}
@@ -577,7 +718,7 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                       setActiveTab(key);
                       setSectionFilter("ALL");
                     }}
-                    className={`inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-extrabold transition ${
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition ${
                       isAct
                         ? "bg-indigo-600 text-white shadow-xs"
                         : "bg-white text-slate-700 border border-slate-200 hover:bg-slate-100"
@@ -587,19 +728,25 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                     <span>{c.name}</span>
                     <span
                       className={`rounded-full px-1.5 py-0.2 text-[10px] font-black ${
-                        isAct
-                          ? "bg-white/20 text-white"
-                          : "bg-emerald-100 text-emerald-800"
+                        isAct ? "bg-white/20 text-white" : "bg-emerald-100 text-emerald-800"
                       }`}
                     >
                       {c.summary.encontrados_count}✓
                     </span>
+                    {pCount > 0 && (
+                      <span
+                        className={`rounded-full px-1.5 py-0.2 text-[10px] font-black ${
+                          isAct ? "bg-amber-300 text-amber-950" : "bg-amber-100 text-amber-800"
+                        }`}
+                        title={`${pCount} proposta(s) para aprovação`}
+                      >
+                        {pCount}?
+                      </span>
+                    )}
                     {c.summary.nao_encontrados_count > 0 && (
                       <span
                         className={`rounded-full px-1.5 py-0.2 text-[10px] font-black ${
-                          isAct
-                            ? "bg-rose-400/30 text-white"
-                            : "bg-rose-100 text-rose-800"
+                          isAct ? "bg-rose-400/30 text-white" : "bg-rose-100 text-rose-800"
                         }`}
                       >
                         {c.summary.nao_encontrados_count}!
@@ -623,7 +770,7 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
               </button>
             </div>
 
-            {/* ABA: RESUMO GERAL */}
+            {/* ABA: RESUMO */}
             {activeTab === "RESUMO" && (
               <div className="p-5 overflow-x-auto">
                 <table className="w-full text-left text-xs">
@@ -631,11 +778,11 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                     <tr className="border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500">
                       <th className="py-2.5 pr-3 font-extrabold">Condomínio</th>
                       <th className="py-2.5 px-3 font-extrabold">Extrato</th>
-                      <th className="py-2.5 px-3 text-center font-extrabold">Lançamentos</th>
+                      <th className="py-2.5 px-3 text-center font-extrabold">Lanç.</th>
                       <th className="py-2.5 px-3 text-center font-extrabold text-emerald-700">Encontrados</th>
+                      <th className="py-2.5 px-3 text-center font-extrabold text-amber-700">Propostas</th>
+                      <th className="py-2.5 px-3 text-center font-extrabold text-blue-700">Rendimentos</th>
                       <th className="py-2.5 px-3 text-center font-extrabold text-rose-700">Não Encontrados</th>
-                      <th className="py-2.5 px-3 text-right font-extrabold">Valor Encontrado</th>
-                      <th className="py-2.5 pl-3 text-right font-extrabold">Valor Não Encontrado</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -646,20 +793,28 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                         className="cursor-pointer hover:bg-indigo-50/40 transition"
                       >
                         <td className="py-3 pr-3 font-extrabold text-indigo-700">{c.name}</td>
-                        <td className="py-3 px-3 text-slate-500 max-w-[260px] truncate" title={c.filename}>
+                        <td className="py-3 px-3 text-slate-500 max-w-[240px] truncate" title={c.filename}>
                           {c.filename}
                         </td>
-                        <td className="py-3 px-3 text-center font-bold text-slate-800">
-                          {c.summary.total_extrato}
+                        <td className="py-3 px-3 text-center font-bold text-slate-800">{c.summary.total_extrato}</td>
+                        <td className="py-3 px-3 text-center">
+                          <span className="inline-flex rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-800">
+                            {c.summary.encontrados_count}
+                          </span>
                         </td>
                         <td className="py-3 px-3 text-center">
-                          <span className="inline-flex items-center rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-800">
-                            {c.summary.encontrados_count} ({c.summary.pct_encontrados}%)
+                          <span className="inline-flex rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-extrabold text-amber-800">
+                            {c.summary.propostas_count || 0}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3 text-center">
+                          <span className="inline-flex rounded-full bg-blue-100 px-2.5 py-0.5 text-[11px] font-extrabold text-blue-800">
+                            {c.summary.rendimentos_count || 0}
                           </span>
                         </td>
                         <td className="py-3 px-3 text-center">
                           <span
-                            className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-extrabold ${
+                            className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-extrabold ${
                               c.summary.nao_encontrados_count > 0
                                 ? "bg-rose-100 text-rose-800"
                                 : "bg-emerald-100 text-emerald-800"
@@ -667,12 +822,6 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                           >
                             {c.summary.nao_encontrados_count}
                           </span>
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono font-bold text-emerald-700">
-                          {fmtMoney(c.summary.valor_encontrados)}
-                        </td>
-                        <td className="py-3 pl-3 text-right font-mono font-bold text-rose-700">
-                          {fmtMoney(c.summary.valor_nao_encontrados)}
                         </td>
                       </tr>
                     ))}
@@ -686,23 +835,14 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
               <div className="p-5 space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <h4 className="text-sm font-black text-slate-900">
-                      {selectedCondo.name}
-                    </h4>
+                    <h4 className="text-sm font-black text-slate-900">{selectedCondo.name}</h4>
                     <p className="text-[11px] text-slate-500">
                       Extrato: <strong>{selectedCondo.filename}</strong> •{" "}
-                      {selectedCondo.summary.total_extrato} lançamento(s) •{" "}
-                      <span className="text-emerald-700 font-bold">
-                        {selectedCondo.summary.encontrados_count} encontrado(s)
-                      </span>{" "}
-                      •{" "}
-                      <span className="text-rose-700 font-bold">
-                        {selectedCondo.summary.nao_encontrados_count} não encontrado(s)
-                      </span>
+                      {selectedCondo.summary.total_extrato} lançamento(s)
                     </p>
                   </div>
 
-                  <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-[11px] font-bold">
+                  <div className="inline-flex flex-wrap rounded-lg bg-slate-100 p-0.5 text-[11px] font-bold">
                     <button
                       type="button"
                       onClick={() => setSectionFilter("ALL")}
@@ -711,6 +851,15 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                       }`}
                     >
                       Todos ({selectedCondo.summary.total_extrato})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSectionFilter("PROPOSALS")}
+                      className={`rounded-md px-2.5 py-1 transition ${
+                        sectionFilter === "PROPOSALS" ? "bg-white text-amber-800 shadow-2xs" : "text-slate-600"
+                      }`}
+                    >
+                      Propostas ({(selectedCondo.propostas || []).length})
                     </button>
                     <button
                       type="button"
@@ -732,6 +881,114 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                     </button>
                   </div>
                 </div>
+
+                {/* Seção 0: PROPOSTAS PARA APROVAÇÃO (combinações em outra data) */}
+                {(sectionFilter === "ALL" || sectionFilter === "PROPOSALS") &&
+                  (selectedCondo.propostas || []).length > 0 && (
+                    <div className="rounded-xl border-2 border-amber-300 bg-amber-50/40 overflow-hidden">
+                      <div className="bg-amber-100/80 px-4 py-2.5 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-amber-950 flex items-center gap-1.5">
+                          <Sparkles className="h-4 w-4 text-amber-700" />
+                          Propostas de Combinação em Data Diferente — Aguardando Aprovação (
+                          {(selectedCondo.propostas || []).length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleApproveAllProposals(selectedCondoIndex)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-extrabold text-white hover:bg-emerald-700 transition"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          Aprovar Todas
+                        </button>
+                      </div>
+
+                      <div className="divide-y divide-amber-200/80 bg-white">
+                        {(selectedCondo.propostas || []).map((prop) => {
+                          const isExp = expandedPropId === prop.id;
+                          return (
+                            <div key={prop.id} className="p-3.5 space-y-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-3">
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                                    <span className="font-mono font-bold text-slate-700">{prop.date_br}</span>
+                                    <span className="font-extrabold text-slate-900">{prop.extrato_history}</span>
+                                    <span
+                                      className={`font-mono font-black ${
+                                        prop.amount < 0 ? "text-rose-700" : "text-emerald-700"
+                                      }`}
+                                    >
+                                      {fmtMoney(prop.amount)}
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-amber-900">
+                                    <span className="rounded-full bg-amber-100 px-2 py-0.5 font-extrabold">
+                                      {prop.match_type}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedPropId(isExp ? null : prop.id)}
+                                      className="inline-flex items-center gap-1 font-bold text-indigo-700 hover:underline"
+                                    >
+                                      {isExp ? (
+                                        <ChevronDown className="h-3.5 w-3.5" />
+                                      ) : (
+                                        <ChevronRight className="h-3.5 w-3.5" />
+                                      )}
+                                      Ver {prop.consolidated_items_count} lançamento(s) combinado(s)
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleApproveProposal(selectedCondoIndex, prop.id)}
+                                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-emerald-700 transition"
+                                  >
+                                    <Check className="h-3.5 w-3.5" />
+                                    Aprovar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRejectProposal(selectedCondoIndex, prop.id)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100 transition"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                    Rejeitar
+                                  </button>
+                                </div>
+                              </div>
+
+                              {isExp && prop.proposed_items && prop.proposed_items.length > 0 && (
+                                <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 max-h-52 overflow-y-auto">
+                                  <table className="w-full text-[11px]">
+                                    <thead>
+                                      <tr className="text-slate-500 border-b border-slate-200">
+                                        <th className="py-1 pr-2 text-left">Data Consol.</th>
+                                        <th className="py-1 px-2 text-left">Histórico no Consolidado</th>
+                                        <th className="py-1 pl-2 text-right">Valor</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-200/60">
+                                      {prop.proposed_items.map((pi, piIdx) => (
+                                        <tr key={piIdx}>
+                                          <td className="py-1 pr-2 font-mono whitespace-nowrap">{pi.date_br}</td>
+                                          <td className="py-1 px-2 text-slate-700">{pi.history}</td>
+                                          <td className="py-1 pl-2 text-right font-mono font-bold whitespace-nowrap">
+                                            {fmtMoney(pi.amount)}
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                 {/* Seção 1: Encontrados */}
                 {(sectionFilter === "ALL" || sectionFilter === "FOUND") && (
@@ -794,19 +1051,56 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                       </div>
                     ) : (
                       <p className="p-4 text-xs text-slate-500">
-                        Nenhum lançamento deste extrato foi encontrado no relatório consolidado.
+                        Nenhum lançamento encontrado automaticamente no relatório consolidado.
                       </p>
                     )}
                   </div>
                 )}
 
-                {/* Seção 2: Não Encontrados */}
+                {/* Seção 2: Rendimentos Automáticos (Rend Pago Aplic Aut Mais) */}
+                {sectionFilter === "ALL" && (selectedCondo.rendimentos || []).length > 0 && (
+                  <div className="rounded-xl border border-blue-200 overflow-hidden">
+                    <div className="bg-blue-50 px-4 py-2.5 border-b border-blue-200 flex items-center justify-between">
+                      <span className="text-xs font-extrabold text-blue-900">
+                        Rendimentos Automáticos do Extrato — Levados para a aba Lançamento (
+                        {(selectedCondo.rendimentos || []).length})
+                      </span>
+                      <span className="text-xs font-mono font-extrabold text-blue-800">
+                        {fmtMoney(selectedCondo.summary.valor_rendimentos || 0)}
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <tbody className="divide-y divide-blue-100 bg-white">
+                          {(selectedCondo.rendimentos || []).map((row, idx) => (
+                            <tr key={idx} className="hover:bg-blue-50/40">
+                              <td className="py-2 px-3 font-mono font-bold text-slate-700 whitespace-nowrap w-28">
+                                {row.date_br}
+                              </td>
+                              <td className="py-2 px-3 font-semibold text-slate-900">{row.extrato_history}</td>
+                              <td className="py-2 px-3 text-right font-mono font-extrabold text-emerald-700 whitespace-nowrap">
+                                {fmtMoney(row.amount)}
+                              </td>
+                              <td className="py-2 px-3 text-right whitespace-nowrap">
+                                <span className="inline-flex rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-extrabold text-blue-800">
+                                  Vai para aba Lançamento
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {/* Seção 3: Não Encontrados */}
                 {(sectionFilter === "ALL" || sectionFilter === "MISSING") && (
                   <div className="rounded-xl border border-rose-200 overflow-hidden">
                     <div className="bg-rose-50 px-4 py-2.5 border-b border-rose-200 flex items-center justify-between">
                       <span className="text-xs font-extrabold text-rose-900 flex items-center gap-1.5">
                         <AlertTriangle className="h-4 w-4 text-rose-600" />
-                        Não Encontrados no Consolidado — Constam apenas no Extrato ({selectedCondo.nao_encontrados.length})
+                        Não Encontrados no Consolidado — Para Identificação ({selectedCondo.nao_encontrados.length})
                       </span>
                       <span className="text-xs font-mono font-extrabold text-rose-800">
                         {fmtMoney(selectedCondo.summary.valor_nao_encontrados)}
@@ -855,7 +1149,7 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                       </div>
                     ) : (
                       <p className="p-4 text-xs font-bold text-emerald-700">
-                        Todos os lançamentos deste extrato foram encontrados no relatório consolidado!
+                        Nenhum lançamento ausente neste condomínio!
                       </p>
                     )}
                   </div>
@@ -905,7 +1199,7 @@ export default function CondominioReconciliationPanel({ onSwitchToAssociacoes }:
                   </table>
                 ) : (
                   <p className="text-xs font-bold text-emerald-700">
-                    Nenhum lançamento pendente — 100% dos extratos foram encontrados no relatório consolidado!
+                    Nenhum lançamento pendente — 100% conciliado!
                   </p>
                 )}
               </div>

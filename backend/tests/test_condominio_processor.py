@@ -2,7 +2,6 @@ import io
 import os
 import tempfile
 import unittest
-from pathlib import Path
 
 import openpyxl
 
@@ -23,12 +22,15 @@ def _make_consolidated_xlsx(path: str) -> None:
     ws.append(["Eletricidade - NF:66074 - BTG PACTUAL - Bl. B", "09/09/2026", 0, 1974.48])
     ws.append(["Eletricidade - NF:93621 - ENEL - Bl. B", "11/09/2026", 0, 4665.41])
     ws.append(["Eletricidade - NF:66069 - BTG PACTUAL - Bl. A", "09/09/2026", 0, 1888.00])
-    # Grouped Boleto 1063187 for Atlanta (Col C -> RECEBIMENTO positive, sums to 31133.88)
+    # Grouped Boleto 1063187 for Atlanta on DIFFERENT date (04/09 vs 09/09) -> proposed for approval
     ws.append(["Boleto: 1063187 / Taxa Condominio - Atlanta - Unid A-101", "04/09/2026", 20000.00, 0])
     ws.append(["Boleto: 1063187 / Taxa Condominio - Atlanta - Unid A-102", "04/09/2026", 11133.88, 0])
     # Grouped Boleto 1063188 for Philadelphia (sums to 29693.39 -> near-miss vs 26693.39)
     ws.append(["Boleto: 1063188 / Taxa Condominio - Philadelphia - Unid B-101", "04/09/2026", 19693.39, 0])
     ws.append(["Boleto: 1063188 / Taxa Condominio - Philadelphia - Unid B-102", "04/09/2026", 10000.00, 0])
+    # Two separate items on 07/09 that combine to -500.00 (tested as multi-entry proposal)
+    ws.append(["Manutencao Elevador Parte 1 - Atlanta", "07/09/2026", 0, 300.00])
+    ws.append(["Manutencao Elevador Parte 2 - Atlanta", "07/09/2026", 0, 200.00])
     wb.save(path)
 
 
@@ -53,7 +55,7 @@ class TestCondominioProcessor(unittest.TestCase):
             "Atlanta",
         )
 
-    def test_reconcile_exact_grouped_missing_and_excel_export(self):
+    def test_reconcile_proposals_rendimentos_and_lancamento_sheet(self):
         with tempfile.TemporaryDirectory() as td:
             cons_path = os.path.join(td, "Relatorio_consolidado.xlsx")
             phil_path = os.path.join(td, "09_2026 extratos philadelphia.xlsx")
@@ -75,6 +77,7 @@ class TestCondominioProcessor(unittest.TestCase):
                 [
                     ("09/09/2026", "BOLETO PAGO BTG PACTUAL", -1888.00),
                     ("09/09/2026", "Sispag CONDOMINIO AMERI", 31133.88),
+                    ("10/09/2026", "BOLETO PAGO ELEVADOR", -500.00),
                     ("25/09/2026", "Sispag TRANSF CC MESMA", -15185.13),
                 ],
             )
@@ -89,35 +92,35 @@ class TestCondominioProcessor(unittest.TestCase):
             )
 
             self.assertEqual(res["summary"]["total_condominios"], 2)
-            self.assertEqual(res["summary"]["total_extrato_rows"], 7)
-            self.assertEqual(res["summary"]["total_encontrados"], 4)
-            self.assertEqual(res["summary"]["total_nao_encontrados"], 3)
+            self.assertEqual(res["summary"]["total_extrato_rows"], 8)
+            self.assertEqual(res["summary"]["total_encontrados"], 3)
+            self.assertEqual(res["summary"]["total_propostas"], 2)  # Boleto 1063187 + 2-item -500.00 combo
+            self.assertEqual(res["summary"]["total_rendimentos"], 1)  # Rend Pago Aplic Aut Mais
+            self.assertEqual(res["summary"]["total_nao_encontrados"], 2)
 
             phil = res["condominios"][0]
             self.assertEqual(phil["name"], "Philadelphia")
-            self.assertEqual(phil["summary"]["encontrados_count"], 2)
-            self.assertEqual(phil["summary"]["nao_encontrados_count"], 2)
-            # 26693.39 should have the near-Boleto 1063188 hint; 0.72 should NOT
-            miss_by_amt = {m["amount"]: m for m in phil["nao_encontrados"]}
-            self.assertIn("1063188", miss_by_amt[26693.39]["observation"])
-            self.assertEqual(miss_by_amt[0.72]["observation"], "")
+            self.assertEqual(len(phil["rendimentos"]), 1)
+            self.assertEqual(phil["rendimentos"][0]["extrato_history"], "Rend Pago Aplic Aut Mais")
+            self.assertEqual(len(phil["nao_encontrados"]), 1)
+            self.assertIn("1063188", phil["nao_encontrados"][0]["observation"])
 
             atl = res["condominios"][1]
             self.assertEqual(atl["name"], "Atlanta")
-            self.assertEqual(atl["summary"]["encontrados_count"], 2)
-            self.assertEqual(atl["summary"]["nao_encontrados_count"], 1)
-            # Verify grouped Boleto 1063187 match
-            grouped = [e for e in atl["encontrados"] if "1063187" in e["match_type"]]
-            self.assertEqual(len(grouped), 1)
-            self.assertEqual(grouped[0]["consolidated_items_count"], 2)
+            self.assertEqual(len(atl["propostas"]), 2)
+            self.assertTrue(any("1063187" in p["match_type"] for p in atl["propostas"]))
+            self.assertTrue(any("Combinação de 2" in p["match_type"] for p in atl["propostas"]))
 
-            # Export Excel and verify tabs
+            # Export Excel and verify Resumo + Lançamento + per-condo tabs
             export_condominio_to_excel(res, out_xlsx)
             wb = openpyxl.load_workbook(out_xlsx)
             self.assertEqual(
                 wb.sheetnames,
-                ["Resumo", "Philadelphia", "Atlanta", "Não Encontrados (Todos)"],
+                ["Resumo", "Lançamento", "Philadelphia", "Atlanta", "Não Encontrados (Todos)"],
             )
+            ws_lanc = wb["Lançamento"]
+            lanc_hists = [ws_lanc.cell(r, 3).value for r in range(4, ws_lanc.max_row + 1)]
+            self.assertIn("Rend Pago Aplic Aut Mais", lanc_hists)
 
     def test_api_condominio_endpoints(self):
         from fastapi.testclient import TestClient
@@ -147,13 +150,14 @@ class TestCondominioProcessor(unittest.TestCase):
             self.assertEqual(resp.status_code, 200, resp.text)
             payload = resp.json()
             self.assertEqual(payload["condominios"][0]["name"], "Atlanta Custom")
-            self.assertEqual(payload["summary"]["total_encontrados"], 2)
+            self.assertEqual(payload["summary"]["total_encontrados"], 1)
+            self.assertEqual(payload["summary"]["total_propostas"], 1)
 
             exp_resp = client.post("/api/bank/companies/condominio/export-excel", json=payload)
             self.assertEqual(exp_resp.status_code, 200)
             wb = openpyxl.load_workbook(io.BytesIO(exp_resp.content))
+            self.assertIn("Lançamento", wb.sheetnames)
             self.assertIn("Atlanta Custom", wb.sheetnames)
-            self.assertIn("Resumo", wb.sheetnames)
 
 
 if __name__ == "__main__":

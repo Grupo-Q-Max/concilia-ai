@@ -7,15 +7,20 @@ Fluxo:
 2. Recebe N extratos bancários individuais (1 por condomínio: .pdf, .xlsx, .xls, .csv),
    reutilizando os extratores universais do sistema (Itaú Mensal multi-conta, Santander,
    BB, Bradesco e OCR automático para PDFs escaneados/vetorizados).
-3. Para cada condomínio, procura cada movimentação do extrato no relatório consolidado:
-   - 1º: Vínculo exato 1:1 (mesma data + mesmo valor, priorizando histórico com nome do condomínio).
-   - 2º: Vínculo agrupado por Boleto (soma exata das linhas de um mesmo Boleto no consolidado
-         dentro de ±7 dias, ex.: Sispag CONDOMINIO AMERI = soma do Boleto daquele condomínio).
-   - 3º: Vínculo 1:1 por valor exato com tolerância de data (±5 dias).
-   - Demais lançamentos: apontados explicitamente como NÃO ENCONTRADOS no consolidado
-     (com observação auxiliar se houver um Boleto próximo daquele condomínio com diferença).
-4. Exporta planilha Excel formatada com aba Resumo, 1 aba por Condomínio (separando
-   Encontrados e Não Encontrados) e aba consolidada "Não Encontrados (Todos)".
+3. Para cada condomínio:
+   - Lançamentos de rendimento automático ("Rend Pago Aplic Aut Mais"): não constam no
+     relatório consolidado, portanto são classificados como Rendimentos e levados com
+     esse histórico diretamente para a aba "Lançamento".
+   - 1º (Automático): Vínculo exato 1:1 (mesma data + mesmo valor) ou Boleto agrupado na mesma data.
+   - 2º (Propostas para Aprovação): Combinações de múltiplos lançamentos (Boleto agrupado
+     ou combinações de 2–3 lançamentos) ou pares 1:1 em data diferente (±15 dias), propostos
+     ao usuário para Aprovar ou Rejeitar antes de exportar.
+   - Demais lançamentos: apontados como NÃO ENCONTRADOS no consolidado para identificação.
+4. Exporta planilha Excel formatada com:
+   - Aba "Resumo"
+   - Aba "Lançamento" (lista completa de Encontrados, Rendimentos do Extrato e Não Encontrados para identificação)
+   - 1 aba por Condomínio
+   - Aba "Não Encontrados (Todos)"
 """
 
 from __future__ import annotations
@@ -49,6 +54,17 @@ def _norm_text(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip().lower()
 
 
+def _is_rendimento_aplic(history: str) -> bool:
+    """Identifies automatic bank investment yields (e.g. 'Rend Pago Aplic Aut Mais')."""
+    n = _norm_text(history)
+    return (
+        "rend pago aplic" in n
+        or "rend. pago aplic" in n
+        or "rendimentos rend pago" in n
+        or "rendimento aplic aut" in n
+    )
+
+
 def _parse_iso_date(d: str) -> Optional[datetime]:
     try:
         return datetime.strptime(str(d)[:10], "%Y-%m-%d")
@@ -57,16 +73,9 @@ def _parse_iso_date(d: str) -> Optional[datetime]:
 
 
 def infer_condo_name_from_filename(filename: str) -> str:
-    """Derives a clean, readable condominium name from a statement filename.
-
-    Examples:
-        '09_2026 extratos cc e invest. philadelphia 1.pdf' -> 'Philadelphia'
-        '09_2026 extratos cc e invest. atlanta.pdf'        -> 'Atlanta'
-        'extrato_miami_set2026.xlsx'                       -> 'Miami'
-    """
+    """Derives a clean, readable condominium name from a statement filename."""
     base = os.path.splitext(os.path.basename(filename or ""))[0]
     cleaned = re.sub(r"[_\-\.]+", " ", base)
-    # Strip common date/month patterns and generic bank-statement noise words
     cleaned = re.sub(r"\b\d{1,2}\s+\d{4}\b", " ", cleaned)
     cleaned = re.sub(r"\b\d{4}\b", " ", cleaned)
     noise = (
@@ -76,7 +85,6 @@ def infer_condo_name_from_filename(filename: str) -> str:
         r"janeiro|fevereiro|marco|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)\b"
     )
     cleaned = re.sub(noise, " ", cleaned, flags=re.IGNORECASE)
-    # Remove trailing standalone numbers like "1", "2"
     cleaned = re.sub(r"\b\d+\b", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if not cleaned:
@@ -129,7 +137,6 @@ def _history_score(cons_history: str, ext_history: str, condo_tokens: List[str])
     for tok in condo_tokens:
         if tok in c_norm:
             score += 50
-    # Shared meaningful words between bank statement history and consolidated history
     e_words = {
         w
         for w in re.split(r"[^a-z0-9]+", e_norm)
@@ -142,25 +149,51 @@ def _history_score(cons_history: str, ext_history: str, condo_tokens: List[str])
     return score
 
 
+def _find_subset_combination(
+    target_cents: int,
+    candidates: List[Tuple[int, int]],  # (cons_idx, cents)
+    max_items: int = 3,
+) -> Optional[List[int]]:
+    """Fast 2-sum and 3-sum exact match in cents (within ±1 cent tolerance)."""
+    if len(candidates) < 2:
+        return None
+    # Limit pool to avoid combinatorial blowup
+    pool = candidates[:80]
+    by_val: Dict[int, List[int]] = defaultdict(list)
+    for pos, (idx, c) in enumerate(pool):
+        by_val[c].append(pos)
+
+    # 2-sum
+    for i, (idx1, c1) in enumerate(pool):
+        rem = target_cents - c1
+        for delta in (0, 1, -1):
+            for j in by_val.get(rem + delta, []):
+                if j > i:
+                    return [idx1, pool[j][0]]
+
+    # 3-sum (only when pool is modest)
+    if max_items >= 3 and len(pool) <= 45:
+        for i in range(len(pool)):
+            idx1, c1 = pool[i]
+            for j in range(i + 1, len(pool)):
+                idx2, c2 = pool[j]
+                rem = target_cents - c1 - c2
+                for delta in (0, 1, -1):
+                    for k in by_val.get(rem + delta, []):
+                        if k > j:
+                            return [idx1, idx2, pool[k][0]]
+    return None
+
+
 def process_condominio_reconciliation(
     consolidated_path: str,
     consolidated_filename: str,
     condo_extrato_specs: List[Tuple[str, str, Optional[str]]],
 ) -> Dict[str, Any]:
-    """Cross-references multiple condominium bank statements against one consolidated report.
-
-    Args:
-        consolidated_path: Path to the consolidated report (.xls/.xlsx/.xlsm/.csv).
-        consolidated_filename: Original filename of the consolidated report.
-        condo_extrato_specs: List of (file_path, original_filename, optional_condo_name).
-
-    Returns:
-        Structured dictionary with global summary and per-condominium found / not-found items.
-    """
+    """Cross-references multiple condominium bank statements against one consolidated report."""
     if not condo_extrato_specs:
         raise ValueError("Envie ao menos um extrato bancário de condomínio.")
 
-    # 1. Parse consolidated report using Associações engine (handles HTML-in-.xls too)
     assoc = process_associacoes_files([(consolidated_path, consolidated_filename)])
     cons_rows: List[Dict[str, Any]] = assoc.get("transformado") or []
     if not cons_rows:
@@ -169,11 +202,11 @@ def process_condominio_reconciliation(
             "Verifique se o arquivo possui colunas de Histórico, Data, Débito e Crédito."
         )
 
-    # Pre-parse dates and Boleto groups in consolidated report
     cons_dates: List[Optional[datetime]] = [_parse_iso_date(r["date"]) for r in cons_rows]
     cons_amounts: List[float] = [round(float(r["amount"]), 2) for r in cons_rows]
+    cons_cents: List[int] = [int(round(a * 100)) for a in cons_amounts]
 
-    # Group by (boleto_num, date)
+    # Pre-index Boleto groups by (boleto_num, date)
     boleto_groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for idx, r in enumerate(cons_rows):
         m = _BOLETO_RE.search(r.get("history") or "")
@@ -199,9 +232,10 @@ def process_condominio_reconciliation(
         g["norm_text"] = _norm_text(" ".join(cons_rows[i]["history"] for i in g["indices"][:3]))
 
     claimed_indices: Set[int] = set()
+    proposed_indices: Set[int] = set()
     condominios_out: List[Dict[str, Any]] = []
-
     used_names: Dict[str, int] = defaultdict(int)
+    prop_seq = 0
 
     for file_path, orig_filename, custom_name in condo_extrato_specs:
         raw_name = (custom_name or "").strip() or infer_condo_name_from_filename(orig_filename)
@@ -215,14 +249,30 @@ def process_condominio_reconciliation(
 
         txs = _extract_statement_transactions(file_path, orig_filename)
         encontrados: List[Dict[str, Any]] = []
+        propostas: List[Dict[str, Any]] = []
+        rendimentos: List[Dict[str, Any]] = []
         nao_encontrados: List[Dict[str, Any]] = []
 
         for tx in txs:
             tx_dt = _parse_iso_date(tx["date"])
             tx_amt = tx["amount"]
+            tx_cents = int(round(tx_amt * 100))
             tx_hist = tx["history"]
 
-            # --- Tier 1: Exact 1:1 (Same Date + Same Amount) ---
+            # --- Special Rule: "Rend Pago Aplic Aut Mais" (bank yield, not in report -> Lançamento) ---
+            if _is_rendimento_aplic(tx_hist):
+                rendimentos.append(
+                    {
+                        "date": tx["date"],
+                        "date_br": tx["date_br"],
+                        "extrato_history": tx_hist,
+                        "amount": tx_amt,
+                        "status": "RENDIMENTO (EXTRATO)",
+                    }
+                )
+                continue
+
+            # --- Tier 1: Exact 1:1 (Same Date + Same Amount) -> Automatic Match ---
             tier1_cands = [
                 idx
                 for idx, r in enumerate(cons_rows)
@@ -252,25 +302,20 @@ def process_condominio_reconciliation(
                 )
                 continue
 
-            # --- Tier 2: Grouped Boleto Match (Exact Sum within ±7 calendar days) ---
-            tier2_cands: List[Tuple[int, int, Dict[str, Any]]] = []
-            if tx_dt is not None:
-                for g in boleto_groups.values():
-                    if g["dt"] is None:
-                        continue
-                    if abs(g["sum"] - tx_amt) > 0.015:
-                        continue
-                    day_diff = abs((tx_dt - g["dt"]).days)
-                    if day_diff > 7:
-                        continue
-                    if any(i in claimed_indices for i in g["indices"]):
-                        continue
-                    kw_score = sum(50 for tok in tokens if tok in g["norm_text"])
-                    tier2_cands.append((kw_score, -day_diff, g))
-
-            if tier2_cands:
-                tier2_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                best_g = tier2_cands[0][2]
+            # --- Tier 2: Grouped Boleto on SAME Date -> Automatic Match ---
+            same_day_boletos = [
+                g
+                for g in boleto_groups.values()
+                if g["date"] == tx["date"]
+                and abs(g["sum"] - tx_amt) <= 0.015
+                and not any(i in claimed_indices for i in g["indices"])
+            ]
+            if same_day_boletos:
+                same_day_boletos.sort(
+                    key=lambda g: sum(50 for tok in tokens if tok in g["norm_text"]),
+                    reverse=True,
+                )
+                best_g = same_day_boletos[0]
                 for i in best_g["indices"]:
                     claimed_indices.add(i)
                 encontrados.append(
@@ -288,11 +333,57 @@ def process_condominio_reconciliation(
                 )
                 continue
 
-            # --- Tier 3: 1:1 Exact Amount with Date Tolerance (±5 calendar days) ---
-            tier3_cands: List[Tuple[int, int, int]] = []
+            # --- Tier 3A (PROPOSAL): Grouped Boleto on DIFFERENT Date (±15 days) ---
+            diff_day_boletos: List[Tuple[int, int, Dict[str, Any]]] = []
+            if tx_dt is not None:
+                for g in boleto_groups.values():
+                    if g["dt"] is None or g["date"] == tx["date"]:
+                        continue
+                    if abs(g["sum"] - tx_amt) > 0.015:
+                        continue
+                    day_diff = abs((tx_dt - g["dt"]).days)
+                    if day_diff > 15:
+                        continue
+                    if any(i in claimed_indices or i in proposed_indices for i in g["indices"]):
+                        continue
+                    kw_score = sum(50 for tok in tokens if tok in g["norm_text"])
+                    diff_day_boletos.append((kw_score, -day_diff, g))
+
+            if diff_day_boletos:
+                diff_day_boletos.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                best_g = diff_day_boletos[0][2]
+                for i in best_g["indices"]:
+                    proposed_indices.add(i)
+                prop_seq += 1
+                propostas.append(
+                    {
+                        "id": f"prop_{prop_seq}",
+                        "date": tx["date"],
+                        "date_br": tx["date_br"],
+                        "extrato_history": tx_hist,
+                        "amount": tx_amt,
+                        "match_type": f"Combinação Boleto {best_g['boleto']} ({len(best_g['indices'])} itens em {best_g['date_br']})",
+                        "consolidated_date": best_g["date"],
+                        "consolidated_date_br": best_g["date_br"],
+                        "consolidated_history": best_g["sample_history"],
+                        "consolidated_items_count": len(best_g["indices"]),
+                        "proposed_items": [
+                            {
+                                "date_br": cons_rows[i]["date_br"],
+                                "history": cons_rows[i]["history"],
+                                "amount": cons_amounts[i],
+                            }
+                            for i in best_g["indices"][:25]
+                        ],
+                    }
+                )
+                continue
+
+            # --- Tier 3B (PROPOSAL): 1:1 Exact Amount on DIFFERENT Date (±10 days) ---
+            diff_day_single: List[Tuple[int, int, int]] = []
             if tx_dt is not None:
                 for idx, r in enumerate(cons_rows):
-                    if idx in claimed_indices:
+                    if idx in claimed_indices or idx in proposed_indices:
                         continue
                     if abs(cons_amounts[idx] - tx_amt) > 0.015:
                         continue
@@ -300,43 +391,105 @@ def process_condominio_reconciliation(
                     if c_dt is None:
                         continue
                     day_diff = abs((tx_dt - c_dt).days)
-                    if day_diff > 5:
+                    if day_diff > 10:
                         continue
                     sc = _history_score(r["history"], tx_hist, tokens)
-                    tier3_cands.append((sc, -day_diff, idx))
+                    diff_day_single.append((sc, -day_diff, idx))
 
-            if tier3_cands:
-                tier3_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                best_idx = tier3_cands[0][2]
-                claimed_indices.add(best_idx)
+            if diff_day_single:
+                diff_day_single.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                best_idx = diff_day_single[0][2]
+                proposed_indices.add(best_idx)
                 cr = cons_rows[best_idx]
-                encontrados.append(
+                prop_seq += 1
+                propostas.append(
                     {
+                        "id": f"prop_{prop_seq}",
                         "date": tx["date"],
                         "date_br": tx["date_br"],
                         "extrato_history": tx_hist,
                         "amount": tx_amt,
-                        "match_type": "Valor Exato (Diferença de Data)",
+                        "match_type": f"Par 1:1 em Data Diferente ({cr['date_br']})",
                         "consolidated_date": cr["date"],
                         "consolidated_date_br": cr["date_br"],
                         "consolidated_history": cr["history"],
                         "consolidated_items_count": 1,
+                        "proposed_items": [
+                            {
+                                "date_br": cr["date_br"],
+                                "history": cr["history"],
+                                "amount": cons_amounts[best_idx],
+                            }
+                        ],
+                    }
+                )
+                continue
+
+            # --- Tier 3C (PROPOSAL): Multi-entry combination (2–3 rows) on different/same date (±10 days) ---
+            combo_found: Optional[List[int]] = None
+            if tx_dt is not None and abs(tx_amt) >= 1.0:
+                same_sign_cands: List[Tuple[int, int, int]] = []  # (score, idx, cents)
+                for idx, r in enumerate(cons_rows):
+                    if idx in claimed_indices or idx in proposed_indices:
+                        continue
+                    c_dt = cons_dates[idx]
+                    if c_dt is None:
+                        continue
+                    if abs((tx_dt - c_dt).days) > 10:
+                        continue
+                    c_val = cons_cents[idx]
+                    # Only combine same-sign items strictly smaller in magnitude than target
+                    if (tx_cents > 0 and 0 < c_val < tx_cents) or (tx_cents < 0 and tx_cents < c_val < 0):
+                        sc = _history_score(r["history"], tx_hist, tokens)
+                        same_sign_cands.append((sc, idx, c_val))
+                # Prioritize candidates mentioning the condo first
+                same_sign_cands.sort(key=lambda x: x[0], reverse=True)
+                combo_found = _find_subset_combination(
+                    tx_cents,
+                    [(idx, c_val) for _, idx, c_val in same_sign_cands],
+                    max_items=3,
+                )
+
+            if combo_found:
+                for i in combo_found:
+                    proposed_indices.add(i)
+                prop_seq += 1
+                dates_str = ", ".join(sorted({cons_rows[i]["date_br"] for i in combo_found}))
+                combined_hist = " + ".join(cons_rows[i]["history"][:60] for i in combo_found)
+                propostas.append(
+                    {
+                        "id": f"prop_{prop_seq}",
+                        "date": tx["date"],
+                        "date_br": tx["date_br"],
+                        "extrato_history": tx_hist,
+                        "amount": tx_amt,
+                        "match_type": f"Combinação de {len(combo_found)} lançamentos ({dates_str})",
+                        "consolidated_date": cons_rows[combo_found[0]]["date"],
+                        "consolidated_date_br": dates_str,
+                        "consolidated_history": combined_hist,
+                        "consolidated_items_count": len(combo_found),
+                        "proposed_items": [
+                            {
+                                "date_br": cons_rows[i]["date_br"],
+                                "history": cons_rows[i]["history"],
+                                "amount": cons_amounts[i],
+                            }
+                            for i in combo_found
+                        ],
                     }
                 )
                 continue
 
             # --- Not Found in Consolidated ---
             observation = ""
-            # Helpful non-binding hint if there's an unclaimed Boleto for this condo within ±7 days
-            # and within 25% of the statement amount (avoids noisy hints on tiny yields like R$ 0,72)
             if tx_dt is not None and tokens and tx_amt >= 100.0:
                 near_boletos: List[Tuple[float, Dict[str, Any]]] = []
                 for g in boleto_groups.values():
                     if g["dt"] is None:
                         continue
-                    if abs((tx_dt - g["dt"]).days) > 7:
+                    if abs((tx_dt - g["dt"]).days) > 15:
                         continue
-                    if any(i in claimed_indices for i in g["indices"]):
+                    if any(i in claimed_indices or i in proposed_indices for i in g["indices"]):
                         continue
                     if any(tok in g["norm_text"] for tok in tokens):
                         diff = round(tx_amt - g["sum"], 2)
@@ -366,11 +519,15 @@ def process_condominio_reconciliation(
 
         total_ext = len(txs)
         enc_cnt = len(encontrados)
+        prop_cnt = len(propostas)
+        rend_cnt = len(rendimentos)
         nenc_cnt = len(nao_encontrados)
         val_total = round(sum(t["amount"] for t in txs), 2)
         val_enc = round(sum(e["amount"] for e in encontrados), 2)
+        val_prop = round(sum(p["amount"] for p in propostas), 2)
+        val_rend = round(sum(r["amount"] for r in rendimentos), 2)
         val_nenc = round(sum(n["amount"] for n in nao_encontrados), 2)
-        pct = round((enc_cnt / total_ext) * 100, 1) if total_ext > 0 else 0.0
+        pct = round(((enc_cnt + rend_cnt) / total_ext) * 100, 1) if total_ext > 0 else 0.0
 
         condominios_out.append(
             {
@@ -379,23 +536,31 @@ def process_condominio_reconciliation(
                 "summary": {
                     "total_extrato": total_ext,
                     "encontrados_count": enc_cnt,
+                    "propostas_count": prop_cnt,
+                    "rendimentos_count": rend_cnt,
                     "nao_encontrados_count": nenc_cnt,
                     "valor_total_extrato": val_total,
                     "valor_encontrados": val_enc,
+                    "valor_propostas": val_prop,
+                    "valor_rendimentos": val_rend,
                     "valor_nao_encontrados": val_nenc,
                     "pct_encontrados": pct,
                 },
                 "encontrados": encontrados,
+                "propostas": propostas,
+                "rendimentos": rendimentos,
                 "nao_encontrados": nao_encontrados,
             }
         )
 
     tot_ext_all = sum(c["summary"]["total_extrato"] for c in condominios_out)
     tot_enc_all = sum(c["summary"]["encontrados_count"] for c in condominios_out)
+    tot_prop_all = sum(c["summary"]["propostas_count"] for c in condominios_out)
+    tot_rend_all = sum(c["summary"]["rendimentos_count"] for c in condominios_out)
     tot_nenc_all = sum(c["summary"]["nao_encontrados_count"] for c in condominios_out)
     val_enc_all = round(sum(c["summary"]["valor_encontrados"] for c in condominios_out), 2)
     val_nenc_all = round(sum(c["summary"]["valor_nao_encontrados"] for c in condominios_out), 2)
-    pct_all = round((tot_enc_all / tot_ext_all) * 100, 1) if tot_ext_all > 0 else 0.0
+    pct_all = round(((tot_enc_all + tot_rend_all) / tot_ext_all) * 100, 1) if tot_ext_all > 0 else 0.0
 
     return {
         "consolidated_filename": consolidated_filename,
@@ -404,6 +569,8 @@ def process_condominio_reconciliation(
             "total_condominios": len(condominios_out),
             "total_extrato_rows": tot_ext_all,
             "total_encontrados": tot_enc_all,
+            "total_propostas": tot_prop_all,
+            "total_rendimentos": tot_rend_all,
             "total_nao_encontrados": tot_nenc_all,
             "valor_encontrados": val_enc_all,
             "valor_nao_encontrados": val_nenc_all,
@@ -429,22 +596,22 @@ def _safe_sheet_name(name: str, used: Set[str]) -> str:
 
 
 def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
-    """Exports the Condominium reconciliation result to a multi-sheet Excel workbook.
-
-    Sheets:
+    """Exports Condominium reconciliation to Excel:
       1. Resumo
-      2..N+1. One sheet per Condominium (Encontrados + Não Encontrados separated)
-      N+2. Não Encontrados (Todos)
+      2. Lançamento (all Encontrados + Rend Pago Aplic Aut Mais + Não Encontrados para identificação)
+      3..N+2. One sheet per Condominium
+      N+3. Não Encontrados (Todos)
     """
     wb = openpyxl.Workbook()
     used_sheets: Set[str] = set()
 
-    # Palette & styles
     navy_fill = PatternFill("solid", fgColor="1E3A5F")
     green_hdr_fill = PatternFill("solid", fgColor="0F766E")
+    blue_hdr_fill = PatternFill("solid", fgColor="1D4ED8")
     red_hdr_fill = PatternFill("solid", fgColor="991B1B")
     sub_fill = PatternFill("solid", fgColor="F1F5F9")
     green_row_fill = PatternFill("solid", fgColor="ECFDF5")
+    blue_row_fill = PatternFill("solid", fgColor="EFF6FF")
     red_row_fill = PatternFill("solid", fgColor="FEF2F2")
     total_fill = PatternFill("solid", fgColor="E2E8F0")
 
@@ -454,6 +621,7 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
     bold_font = Font(name="Calibri", size=10, bold=True, color="0F172A")
     reg_font = Font(name="Calibri", size=10, color="1E293B")
     green_font = Font(name="Calibri", size=10, bold=True, color="065F46")
+    blue_font = Font(name="Calibri", size=10, bold=True, color="1E40AF")
     red_font = Font(name="Calibri", size=10, bold=True, color="991B1B")
     thin_side = Side(style="thin", color="CBD5E1")
     border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
@@ -466,14 +634,14 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
     ws_res.title = _safe_sheet_name("Resumo", used_sheets)
     ws_res.views.sheetView[0].showGridLines = True
 
-    ws_res.merge_cells("A1:H1")
+    ws_res.merge_cells("A1:I1")
     ws_res["A1"] = f"CONCILIAÇÃO DE CONDOMÍNIOS — Consolidado: {result.get('consolidated_filename', '')}"
     ws_res["A1"].font = title_font
     ws_res["A1"].fill = navy_fill
     ws_res["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
     ws_res.row_dimensions[1].height = 28
 
-    ws_res.merge_cells("A2:H2")
+    ws_res.merge_cells("A2:I2")
     ws_res["A2"] = (
         f"Total de lançamentos no relatório consolidado: {result.get('consolidated_total_rows', 0)} | "
         f"Condomínios analisados: {result['summary']['total_condominios']}"
@@ -488,8 +656,9 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
         "Arquivo do Extrato",
         "Lanç. Extrato",
         "Encontrados",
+        "Rendimentos",
         "Não Encontrados",
-        "% Encontrado",
+        "% Conciliado",
         "Valor Encontrado (R$)",
         "Valor Não Encontrado (R$)",
     ]
@@ -509,6 +678,7 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
             condo["filename"],
             s["total_extrato"],
             s["encontrados_count"],
+            s.get("rendimentos_count", len(condo.get("rendimentos", []))),
             s["nao_encontrados_count"],
             (s["pct_encontrados"] / 100.0),
             s["valor_encontrados"],
@@ -522,25 +692,28 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
                 c.font = green_font
                 c.alignment = Alignment(horizontal="center")
             elif col_i == 5:
+                c.font = blue_font
+                c.alignment = Alignment(horizontal="center")
+            elif col_i == 6:
                 c.font = red_font if s["nao_encontrados_count"] > 0 else green_font
                 c.alignment = Alignment(horizontal="center")
             elif col_i == 3:
                 c.alignment = Alignment(horizontal="center")
-            elif col_i == 6:
+            elif col_i == 7:
                 c.number_format = pct_fmt
                 c.alignment = Alignment(horizontal="center")
-            elif col_i in (7, 8):
+            elif col_i in (8, 9):
                 c.number_format = money_fmt
                 c.alignment = Alignment(horizontal="right")
         r_idx += 1
 
-    # Totals row
     gs = result["summary"]
     tot_vals = [
         "TOTAL GERAL",
         "",
         gs["total_extrato_rows"],
         gs["total_encontrados"],
+        gs.get("total_rendimentos", 0),
         gs["total_nao_encontrados"],
         (gs["pct_encontrados"] / 100.0),
         gs["valor_encontrados"],
@@ -551,17 +724,123 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
         c.font = bold_font
         c.fill = total_fill
         c.border = border
-        if col_i in (3, 4, 5):
+        if col_i in (3, 4, 5, 6):
             c.alignment = Alignment(horizontal="center")
-        elif col_i == 6:
+        elif col_i == 7:
             c.number_format = pct_fmt
             c.alignment = Alignment(horizontal="center")
-        elif col_i in (7, 8):
+        elif col_i in (8, 9):
             c.number_format = money_fmt
             c.alignment = Alignment(horizontal="right")
 
-    for col_i, w in enumerate([24, 40, 14, 14, 17, 15, 22, 24], 1):
+    for col_i, w in enumerate([24, 40, 14, 14, 14, 17, 15, 22, 24], 1):
         ws_res.column_dimensions[get_column_letter(col_i)].width = w
+
+    # ==================== Sheet 2: Lançamento ====================
+    ws_lanc = wb.create_sheet(title=_safe_sheet_name("Lançamento", used_sheets))
+    ws_lanc.merge_cells("A1:F1")
+    ws_lanc["A1"] = "LANÇAMENTOS — ENCONTRADOS, RENDIMENTOS DO EXTRATO E NÃO ENCONTRADOS PARA IDENTIFICAÇÃO"
+    ws_lanc["A1"].font = title_font
+    ws_lanc["A1"].fill = navy_fill
+    ws_lanc["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws_lanc.row_dimensions[1].height = 26
+
+    lanc_headers = [
+        "Condomínio",
+        "Data",
+        "Histórico (Lançamento)",
+        "Valor (R$)",
+        "Situação",
+        "Detalhe / Identificação",
+    ]
+    ws_lanc.row_dimensions[3].height = 22
+    for col_i, h in enumerate(lanc_headers, 1):
+        c = ws_lanc.cell(row=3, column=col_i, value=h)
+        c.font = hdr_font
+        c.fill = navy_fill
+        c.border = border
+        c.alignment = Alignment(horizontal="center" if col_i in (2, 5) else ("right" if col_i == 4 else "left"))
+
+    lr = 4
+    for condo in result.get("condominios", []):
+        cname = condo["name"]
+        # Collect all movements for this condominium in chronological order
+        entries: List[Tuple[str, str, str, float, str, str, PatternFill, Font]] = []
+
+        for item in condo.get("encontrados", []):
+            entries.append(
+                (
+                    item.get("date", ""),
+                    item.get("date_br", ""),
+                    item.get("consolidated_history") or item.get("extrato_history", ""),
+                    float(item.get("amount", 0.0)),
+                    "ENCONTRADO",
+                    f"{item.get('match_type', '')} | Extrato: {item.get('extrato_history', '')}",
+                    green_row_fill,
+                    green_font,
+                )
+            )
+
+        for item in condo.get("rendimentos", []):
+            entries.append(
+                (
+                    item.get("date", ""),
+                    item.get("date_br", ""),
+                    item.get("extrato_history") or "Rend Pago Aplic Aut Mais",
+                    float(item.get("amount", 0.0)),
+                    "RENDIMENTO (EXTRATO)",
+                    "Rendimento automático do PDF (não consta no relatório consolidado)",
+                    blue_row_fill,
+                    blue_font,
+                )
+            )
+
+        # Unapproved proposals and not-found items go as NÃO ENCONTRADO - IDENTIFICAR
+        for item in condo.get("propostas", []):
+            entries.append(
+                (
+                    item.get("date", ""),
+                    item.get("date_br", ""),
+                    item.get("extrato_history", ""),
+                    float(item.get("amount", 0.0)),
+                    "PROPOSTA PENDENTE",
+                    f"Sugestão: {item.get('match_type', '')}",
+                    red_row_fill,
+                    red_font,
+                )
+            )
+
+        for item in condo.get("nao_encontrados", []):
+            entries.append(
+                (
+                    item.get("date", ""),
+                    item.get("date_br", ""),
+                    item.get("extrato_history", ""),
+                    float(item.get("amount", 0.0)),
+                    "NÃO ENCONTRADO - IDENTIFICAR",
+                    item.get("observation") or "Consta apenas no extrato bancário",
+                    red_row_fill,
+                    red_font,
+                )
+            )
+
+        entries.sort(key=lambda e: e[0])
+        for _dt, dt_br, hist, amt, sit, det, rfill, sfont in entries:
+            vals = [cname, dt_br, hist, amt, sit, det]
+            for col_i, v in enumerate(vals, 1):
+                c = ws_lanc.cell(row=lr, column=col_i, value=v)
+                c.fill = rfill
+                c.border = border
+                c.font = bold_font if col_i == 1 else (sfont if col_i == 5 else reg_font)
+                if col_i in (2, 5):
+                    c.alignment = Alignment(horizontal="center")
+                elif col_i == 4:
+                    c.number_format = money_fmt
+                    c.alignment = Alignment(horizontal="right")
+            lr += 1
+
+    for col_i, w in enumerate([20, 14, 58, 16, 28, 48], 1):
+        ws_lanc.column_dimensions[get_column_letter(col_i)].width = w
 
     # ==================== Per-Condominium Sheets ====================
     all_missing: List[Tuple[str, Dict[str, Any]]] = []
@@ -580,7 +859,8 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
         ws.merge_cells("A2:G2")
         ws["A2"] = (
             f"Extrato: {s['total_extrato']} lançamentos | "
-            f"Encontrados no Consolidado: {s['encontrados_count']} ({s['pct_encontrados']}%) | "
+            f"Encontrados: {s['encontrados_count']} | "
+            f"Rendimentos: {s.get('rendimentos_count', len(condo.get('rendimentos', [])))} | "
             f"Não Encontrados: {s['nao_encontrados_count']}"
         )
         ws["A2"].font = bold_font
@@ -614,7 +894,7 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
             c.alignment = Alignment(horizontal="center" if col_i in (1, 3, 5, 7) else "left")
         row_cur += 1
 
-        if condo["encontrados"]:
+        if condo.get("encontrados"):
             for item in condo["encontrados"]:
                 vals = [
                     item["date_br"],
@@ -643,7 +923,37 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
             c.border = border
             row_cur += 1
 
-        # Section 2: Não Encontrados
+        # Section 2: Rendimentos do Extrato (Rend Pago Aplic Aut Mais)
+        if condo.get("rendimentos"):
+            row_cur += 1
+            ws.merge_cells(start_row=row_cur, start_column=1, end_row=row_cur, end_column=7)
+            ws.cell(
+                row=row_cur,
+                column=1,
+                value=f"RENDIMENTOS AUTOMÁTICOS DO EXTRATO — LEVADOS PARA ABA LANÇAMENTO ({len(condo['rendimentos'])})",
+            ).font = sec_font
+            ws.cell(row=row_cur, column=1).fill = blue_hdr_fill
+            ws.cell(row=row_cur, column=1).alignment = Alignment(horizontal="left", vertical="center", indent=1)
+            ws.row_dimensions[row_cur].height = 22
+            row_cur += 1
+
+            for item in condo["rendimentos"]:
+                ws.merge_cells(start_row=row_cur, start_column=5, end_row=row_cur, end_column=7)
+                vals = [item["date_br"], item["extrato_history"], item["amount"], "RENDIMENTO (EXTRATO)", "Levado para aba Lançamento"]
+                for col_i in range(1, 8):
+                    v = vals[col_i - 1] if col_i <= 5 else None
+                    c = ws.cell(row=row_cur, column=col_i, value=v)
+                    c.font = blue_font if col_i == 4 else reg_font
+                    c.fill = blue_row_fill
+                    c.border = border
+                    if col_i == 1:
+                        c.alignment = Alignment(horizontal="center")
+                    elif col_i == 3:
+                        c.number_format = money_fmt
+                        c.alignment = Alignment(horizontal="right")
+                row_cur += 1
+
+        # Section 3: Não Encontrados
         row_cur += 1
         ws.merge_cells(start_row=row_cur, start_column=1, end_row=row_cur, end_column=7)
         ws.cell(
@@ -656,15 +966,7 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
         ws.row_dimensions[row_cur].height = 22
         row_cur += 1
 
-        nenc_headers = [
-            "Data Extrato",
-            "Histórico no Extrato",
-            "Valor (R$)",
-            "Status",
-            "Observação",
-            "",
-            "",
-        ]
+        nenc_headers = ["Data Extrato", "Histórico no Extrato", "Valor (R$)", "Status", "Observação", "", ""]
         for col_i in range(1, 8):
             c = ws.cell(row=row_cur, column=col_i, value=nenc_headers[col_i - 1])
             c.font = bold_font
@@ -674,7 +976,7 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
         ws.merge_cells(start_row=row_cur, start_column=5, end_row=row_cur, end_column=7)
         row_cur += 1
 
-        if condo["nao_encontrados"]:
+        if condo.get("nao_encontrados"):
             for item in condo["nao_encontrados"]:
                 all_missing.append((condo["name"], item))
                 ws.merge_cells(start_row=row_cur, start_column=5, end_row=row_cur, end_column=7)

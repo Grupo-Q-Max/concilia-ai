@@ -450,7 +450,7 @@ export const api = {
   },
 
   async getReconciled(jobId: string, matchType?: string) {
-    const url = matchType 
+    const url = matchType
       ? `${API_BASE}/reconciliation/${jobId}/reconciled?match_type=${matchType}`
       : `${API_BASE}/reconciliation/${jobId}/reconciled`;
     const res = await authFetch(url, { cache: "no-store" });
@@ -549,7 +549,7 @@ export async function deleteHistory(jobId?: string) {
     try {
       const err = await response.json();
       if (err.detail) detail = err.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail);
   }
   return response.json();
@@ -667,53 +667,53 @@ export async function attachOpening(
 
 
 export async function getSmartSuggestions(
-    jobId: string,
-    params?: { stage?: number; limit?: number; offset?: number }
+  jobId: string,
+  params?: { stage?: number; limit?: number; offset?: number }
 ) {
-    const q = new URLSearchParams();
-    if (params?.stage !== undefined) q.append("stage", String(params.stage));
-    if (params?.limit !== undefined) q.append("limit", String(params.limit));
-    if (params?.offset !== undefined) q.append("offset", String(params.offset));
+  const q = new URLSearchParams();
+  if (params?.stage !== undefined) q.append("stage", String(params.stage));
+  if (params?.limit !== undefined) q.append("limit", String(params.limit));
+  if (params?.offset !== undefined) q.append("offset", String(params.offset));
 
-    const qs = q.toString() ? `?${q.toString()}` : "";
-    const res = await authFetch(
-        `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/suggestions${qs}`,
-        { cache: "no-store" }
+  const qs = q.toString() ? `?${q.toString()}` : "";
+  const res = await authFetch(
+    `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/suggestions${qs}`,
+    { cache: "no-store" }
+  );
+
+  const raw = await res.text();
+  let data: any;
+
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    if (res.status === 504 || res.status === 499 || res.status === 502) {
+      throw new Error(
+        `Tempo limite excedido no servidor (HTTP ${res.status}). Por favor, clique em Atualizar.`
+      );
+    }
+    if (res.status === 500) {
+      throw new Error(
+        "Instabilidade temporária no servidor (HTTP 500). Por favor, aguarde alguns segundos e clique em Atualizar."
+      );
+    }
+    throw new Error(
+      `Resposta inválida do servidor (HTTP ${res.status}).`
     );
+  }
 
-    const raw = await res.text();
-    let data: any;
+  if (!res.ok) {
+    throw new Error(
+      data?.detail || `Falha ao carregar sugestões (HTTP ${res.status}).`
+    );
+  }
 
-    try {
-        data = JSON.parse(raw);
-    } catch {
-        if (res.status === 504 || res.status === 499 || res.status === 502) {
-            throw new Error(
-                `Tempo limite excedido no servidor (HTTP ${res.status}). Por favor, clique em Atualizar.`
-            );
-        }
-        if (res.status === 500) {
-            throw new Error(
-                "Instabilidade temporária no servidor (HTTP 500). Por favor, aguarde alguns segundos e clique em Atualizar."
-            );
-        }
-        throw new Error(
-            `Resposta inválida do servidor (HTTP ${res.status}).`
-        );
-    }
-
-    if (!res.ok) {
-        throw new Error(
-            data?.detail || `Falha ao carregar sugestões (HTTP ${res.status}).`
-        );
-    }
-
-    return data;
+  return data;
 }
 
 
 
- // CONCILIA_V5_OPENING_CLIENT
+// CONCILIA_V5_OPENING_CLIENT
 
 export interface OpeningSuggestionV5 {
   opening_index: number;
@@ -791,7 +791,7 @@ export async function approveOpeningV5(
     `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/opening-approve`,
     {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         opening_index: item.opening_index,
         payment_trans_id: item.payment_trans_id,
@@ -817,7 +817,7 @@ export async function undoReconciliationV5(
     `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/undo-match`,
     {
       method: "POST",
-      headers: {"Content-Type": "application/json"},
+      headers: { "Content-Type": "application/json" },
       cache: "no-store",
       body: JSON.stringify({
         match_id: matchId,
@@ -855,7 +855,7 @@ export async function getUndoHistoryV5(jobId: string) {
 
   const res = await authFetch(
     `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/undo-history`,
-    {cache: "no-store"}
+    { cache: "no-store" }
   );
 
   if (!res.ok) {
@@ -1010,7 +1010,7 @@ export async function convertBankPdfToExcel(file: File): Promise<Blob> {
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao converter extrato (HTTP ${res.status}).`);
   }
   return res.blob();
@@ -1029,7 +1029,7 @@ export async function convertBankPdfsBatchToExcel(files: File[]): Promise<Blob> 
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao converter extratos em lote (HTTP ${res.status}).`);
   }
   return res.blob();
@@ -1067,7 +1067,7 @@ export async function runBankReconciliation(params: {
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro na conciliação bancária (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1091,7 +1091,7 @@ export async function extendJobRetention(jobId: string, days: number = 3): Promi
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao prorrogar prazo do razão (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1109,7 +1109,7 @@ export async function extendBankReconciliationRetention(reconcileId: string, day
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao prorrogar prazo da conciliação bancária (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1125,7 +1125,7 @@ export async function deleteBankReconciliation(reconcileId: string): Promise<{ s
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao excluir conciliação bancária (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1229,7 +1229,7 @@ export async function processElyonBankFiles(params: {
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao processar arquivos ELYON (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1247,7 +1247,7 @@ export async function exportElyonExcel(result: ElyonProcessResult): Promise<Blob
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao exportar planilha ELYON (HTTP ${res.status}).`);
   }
   return res.blob();
@@ -1326,7 +1326,7 @@ export async function processAssociacoesBankFiles(
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao processar extratos de Associações e Condomínio (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1344,7 +1344,7 @@ export async function exportAssociacoesExcel(result: AssociacoesProcessResult): 
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao exportar planilha (HTTP ${res.status}).`);
   }
   return res.blob();
@@ -1371,19 +1371,53 @@ export interface CondominioNaoEncontradoRow {
   observation: string;
 }
 
+export interface CondominioPropostaItem {
+  date_br: string;
+  history: string;
+  amount: number;
+}
+
+export interface CondominioPropostaRow {
+  id: string;
+  date: string;
+  date_br: string;
+  extrato_history: string;
+  amount: number;
+  match_type: string;
+  consolidated_date: string;
+  consolidated_date_br: string;
+  consolidated_history: string;
+  consolidated_items_count: number;
+  proposed_items?: CondominioPropostaItem[];
+}
+
+export interface CondominioRendimentoRow {
+  date: string;
+  date_br: string;
+  extrato_history: string;
+  amount: number;
+  status: string;
+}
+
 export interface CondominioItemResult {
   name: string;
   filename: string;
   summary: {
     total_extrato: number;
     encontrados_count: number;
+    propostas_count?: number;
+    rendimentos_count?: number;
     nao_encontrados_count: number;
     valor_total_extrato: number;
     valor_encontrados: number;
+    valor_propostas?: number;
+    valor_rendimentos?: number;
     valor_nao_encontrados: number;
     pct_encontrados: number;
   };
   encontrados: CondominioEncontradoRow[];
+  propostas?: CondominioPropostaRow[];
+  rendimentos?: CondominioRendimentoRow[];
   nao_encontrados: CondominioNaoEncontradoRow[];
 }
 
@@ -1394,6 +1428,8 @@ export interface CondominioProcessResult {
     total_condominios: number;
     total_extrato_rows: number;
     total_encontrados: number;
+    total_propostas?: number;
+    total_rendimentos?: number;
     total_nao_encontrados: number;
     valor_encontrados: number;
     valor_nao_encontrados: number;
@@ -1423,7 +1459,7 @@ export async function processCondominioReconciliation(
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao processar conciliação de Condomínio (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1441,7 +1477,7 @@ export async function exportCondominioExcel(result: CondominioProcessResult): Pr
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao exportar planilha de Condomínio (HTTP ${res.status}).`);
   }
   return res.blob();
@@ -1520,7 +1556,7 @@ export async function processMariaDoBoloPdf(
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao processar PDF da Maria do Bolo (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1538,7 +1574,7 @@ export async function exportMariaDoBoloExcel(result: MariaDoBoloProcessResult): 
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao exportar planilha da Maria do Bolo (HTTP ${res.status}).`);
   }
   return res.blob();
@@ -1636,7 +1672,7 @@ export async function uploadBalanceSheet(file: File): Promise<{
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao processar balancete (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1676,7 +1712,7 @@ export async function uploadDywidagBalanceSheets(
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao processar arquivos DYWIDAG (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1695,7 +1731,7 @@ export async function exportBalanceSheetExcel(projectData: any): Promise<Blob> {
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao exportar planilha Excel (HTTP ${res.status}).`);
   }
   return res.blob();
@@ -1714,7 +1750,7 @@ export async function exportBalanceSheetZip(projectData: any): Promise<Blob> {
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao exportar pacote ZIP (HTTP ${res.status}).`);
   }
   return res.blob();
@@ -1766,7 +1802,7 @@ export async function getSavedBalanceSheetMap(mapId: string): Promise<SavedBalan
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao carregar mapa salvo (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1791,7 +1827,7 @@ export async function saveBalanceSheetMap(payload: {
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao salvar mapa (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1812,7 +1848,7 @@ export async function extendBalanceSheetMap(
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao prorrogar prazo do mapa (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1828,7 +1864,7 @@ export async function deleteBalanceSheetMap(mapId: string): Promise<{ success: b
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || `Erro ao excluir mapa (HTTP ${res.status}).`);
   }
   return res.json();
@@ -1914,7 +1950,7 @@ export async function loginUser(email: string, password: string): Promise<{ acce
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || "Falha no login. Verifique e-mail e senha.");
   }
 
@@ -1959,7 +1995,7 @@ export async function createNewUser(payload: {
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || "Erro ao cadastrar novo usuário.");
   }
   return res.json();
@@ -1981,7 +2017,7 @@ export async function updateUser(
     try {
       const parsed = JSON.parse(errText);
       if (parsed.detail) detail = parsed.detail;
-    } catch {}
+    } catch { }
     throw new Error(detail || "Erro ao atualizar usuário.");
   }
   return res.json();
