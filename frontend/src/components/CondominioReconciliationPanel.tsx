@@ -21,11 +21,14 @@ import {
   X,
 } from "lucide-react";
 import {
+  AccountingMappingRule,
   CondominioItemResult,
   CondominioProcessResult,
   exportCondominioExcel,
   processCondominioReconciliation,
+  saveCompanyRun,
 } from "@/lib/api";
+import CompanyExtrasBar from "./CompanyExtrasBar";
 
 interface CondoUploadEntry {
   id: string;
@@ -128,6 +131,9 @@ export default function CondominioReconciliationPanel() {
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const [result, setResult] = useState<CondominioProcessResult | null>(null);
+  const [activeRunId, setActiveRunId] = useState<string>("");
+  const [runsRefresh, setRunsRefresh] = useState(0);
+  const [mappingRules, setMappingRules] = useState<AccountingMappingRule[]>([]);
   const [activeTab, setActiveTab] = useState<string>("RESUMO");
   const [sectionFilter, setSectionFilter] = useState<"ALL" | "FOUND" | "PROPOSALS" | "MISSING">("ALL");
   const [expandedPropId, setExpandedPropId] = useState<string | null>(null);
@@ -194,6 +200,19 @@ export default function CondominioReconciliationPanel() {
       setActiveTab(res.condominios.length > 0 ? "CONDO_0" : "RESUMO");
       setSectionFilter("ALL");
       setExpandedPropId(null);
+      // Auto-save session for 3 days
+      try {
+        const saved = await saveCompanyRun({
+          company_key: "CONDOMINIO",
+          title: `${res.consolidated_filename} (${res.condominios.map((c) => c.name).join(", ")})`,
+          summary_text: `${res.summary.total_encontrados} encontrados, ${res.summary.total_nao_encontrados} não encontrados`,
+          payload: res,
+        });
+        setActiveRunId(saved.id);
+        setRunsRefresh((n) => n + 1);
+      } catch {
+        // non-blocking
+      }
       const propInfo =
         (res.summary.total_propostas || 0) > 0
           ? `, ${res.summary.total_propostas} proposta(s) para aprovação`
@@ -295,12 +314,40 @@ export default function CondominioReconciliationPanel() {
     setResult(recalcResultSummary(nextCondos, result));
   };
 
+  const persistUpdatedResult = (updated: CondominioProcessResult) => {
+    setResult(updated);
+    if (activeRunId) {
+      void saveCompanyRun({
+        id: activeRunId,
+        company_key: "CONDOMINIO",
+        title: `${updated.consolidated_filename} (${updated.condominios.map((c) => c.name).join(", ")})`,
+        summary_text: `${updated.summary.total_encontrados} encontrados, ${updated.summary.total_nao_encontrados} não encontrados`,
+        payload: updated,
+      }).catch(() => {});
+    }
+  };
+
+  const handleUpdateMissingIdentification = (condoIdx: number, missingIdx: number, text: string) => {
+    if (!result) return;
+    const nextCondos = result.condominios.map((c, idx) => {
+      if (idx !== condoIdx) return c;
+      return {
+        ...c,
+        nao_encontrados: c.nao_encontrados.map((item, mi) =>
+          mi === missingIdx ? { ...item, user_identification: text } : item
+        ),
+      };
+    });
+    persistUpdatedResult({ ...result, condominios: nextCondos });
+  };
+
   const handleExportExcel = async () => {
     if (!result) return;
     setExporting(true);
     setError(null);
     try {
-      const blob = await exportCondominioExcel(result);
+      const payloadWithRules = mappingRules.length > 0 ? { ...result, mapping_rules: mappingRules } : result;
+      const blob = await exportCondominioExcel(payloadWithRules as any);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -333,6 +380,22 @@ export default function CondominioReconciliationPanel() {
 
   return (
     <div className="space-y-6">
+      <CompanyExtrasBar
+        companyKey="CONDOMINIO"
+        activeRunId={activeRunId}
+        refreshTrigger={runsRefresh}
+        onRulesChanged={setMappingRules}
+        onLoadSavedRun={(runId, payload) => {
+          setActiveRunId(runId);
+          setResult(payload);
+          setActiveTab(payload?.condominios?.length > 0 ? "CONDO_0" : "RESUMO");
+          setError(null);
+        }}
+        onClearActiveRun={() => {
+          setActiveRunId("");
+          setResult(null);
+        }}
+      />
       <input
         ref={consInputRef}
         type="file"
@@ -1143,8 +1206,19 @@ export default function CondominioReconciliationPanel() {
                                     Não encontrado
                                   </span>
                                 </td>
-                                <td className="py-2.5 px-3 text-amber-800 font-medium">
-                                  {row.observation || "—"}
+                                <td className="py-2.5 px-3 text-amber-800 font-medium space-y-1.5 min-w-[220px]">
+                                  {row.observation && (
+                                    <p className="text-[11px] text-amber-800">{row.observation}</p>
+                                  )}
+                                  <input
+                                    type="text"
+                                    value={row.user_identification || ""}
+                                    onChange={(e) =>
+                                      handleUpdateMissingIdentification(selectedCondoIndex, idx, e.target.value)
+                                    }
+                                    placeholder="Identificar / classificar p/ aba Lançamento..."
+                                    className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-800 focus:border-indigo-500 focus:outline-none"
+                                  />
                                 </td>
                               </tr>
                             ))}

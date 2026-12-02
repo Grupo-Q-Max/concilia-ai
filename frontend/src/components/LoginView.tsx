@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { Lock, Mail, Eye, EyeOff, Loader2, ShieldCheck, AlertCircle, Sparkles } from "lucide-react";
+import { Lock, Mail, Eye, EyeOff, Loader2, ShieldCheck, AlertCircle } from "lucide-react";
 import { loginUser, AuthUser } from "@/lib/api";
 
 interface LoginViewProps {
@@ -33,12 +33,6 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
     } finally {
       setLoading(false);
     }
-  };
-
-  const fillQuickAccess = (em: string) => {
-    setEmail(em);
-    setPassword("QMax@2026");
-    setError(null);
   };
 
   return (
@@ -139,45 +133,6 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
               </button>
             </div>
           </form>
-
-          {/* Atalhos de Acesso Rápido para Primeiro Acesso */}
-          <div className="mt-6 pt-5 border-t border-slate-100">
-            <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block mb-2">
-              Acessos Pré-configurados (Primeiro Acesso):
-            </span>
-            <div className="space-y-2 text-xs">
-              <button
-                type="button"
-                onClick={() => fillQuickAccess("fernando.sousa@grupoqmax.com.br")}
-                className="w-full p-2.5 rounded-lg border border-slate-200 hover:border-blue-300 hover:bg-blue-50/50 text-left transition flex items-center justify-between"
-              >
-                <div>
-                  <p className="font-bold text-slate-800">Fernando de Sousa Silva</p>
-                  <p className="text-[11px] text-slate-500">fernando.sousa@grupoqmax.com.br</p>
-                </div>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800">
-                  ADMIN GERAL
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => fillQuickAccess("rodrigo@grupoqmax.com.br")}
-                className="w-full p-2.5 rounded-lg border border-slate-200 hover:border-blue-300 hover:bg-blue-50/50 text-left transition flex items-center justify-between"
-              >
-                <div>
-                  <p className="font-bold text-slate-800">Rodrigo Penhalves</p>
-                  <p className="text-[11px] text-slate-500">rodrigo@grupoqmax.com.br</p>
-                </div>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800">
-                  ADMIN
-                </span>
-              </button>
-            </div>
-            <p className="text-[10px] text-slate-400 text-center mt-3">
-              Senha inicial: <span className="font-mono font-bold text-slate-600">QMax@2026</span>
-            </p>
-          </div>
         </div>
       </div>
     </div>

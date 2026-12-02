@@ -191,7 +191,37 @@ def _ensure_schema_unlocked(conn):
         )
     """)
 
-    # 9. Opening matches v5
+    # 9. Company routine saved runs (3-day retention + extendable for ELYON/Associações/Condomínio/Maria do Bolo)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS company_routine_runs (
+            id VARCHAR(255) PRIMARY KEY,
+            user_id VARCHAR(255) NOT NULL,
+            company_key VARCHAR(64) NOT NULL,
+            title VARCHAR(255) NOT NULL,
+            summary_text TEXT,
+            payload_json TEXT NOT NULL,
+            created_at VARCHAR(100) NOT NULL,
+            updated_at VARCHAR(100) NOT NULL,
+            expires_at VARCHAR(100) NOT NULL,
+            extensions_count INT NOT NULL DEFAULT 0
+        )
+    """)
+
+    # 10. Accounting De-Para mapping rules per company routine
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS accounting_mapping_rules (
+            id VARCHAR(255) PRIMARY KEY,
+            user_id VARCHAR(255) NOT NULL,
+            company_key VARCHAR(64) NOT NULL,
+            keyword VARCHAR(255) NOT NULL,
+            debit_account VARCHAR(100),
+            credit_account VARCHAR(100),
+            standard_history VARCHAR(255),
+            created_at VARCHAR(100) NOT NULL
+        )
+    """)
+
+    # 11. Opening matches v5
     try:
         from app.engine.opening_storage_v5 import ensure_opening_storage
         ensure_opening_storage(conn)
@@ -238,6 +268,7 @@ def _ensure_schema_unlocked(conn):
             ("opening_compositions", "payload", ("longtext",), "ALTER TABLE opening_compositions MODIFY COLUMN payload LONGTEXT NOT NULL"),
             ("bank_reconciliations", "result_json", ("longtext",), "ALTER TABLE bank_reconciliations MODIFY COLUMN result_json LONGTEXT NOT NULL"),
             ("balance_sheet_maps", "payload_json", ("longtext",), "ALTER TABLE balance_sheet_maps MODIFY COLUMN payload_json LONGTEXT NOT NULL"),
+            ("company_routine_runs", "payload_json", ("longtext",), "ALTER TABLE company_routine_runs MODIFY COLUMN payload_json LONGTEXT NOT NULL"),
         ]
         for tname, cname, ok_types, sql in mysql_modify_cols:
             cur_type = existing_cols.get((tname, cname))

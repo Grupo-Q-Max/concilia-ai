@@ -18,10 +18,13 @@ import {
   X,
 } from "lucide-react";
 import {
+  AccountingMappingRule,
   MariaDoBoloProcessResult,
   exportMariaDoBoloExcel,
   processMariaDoBoloPdf,
+  saveCompanyRun,
 } from "@/lib/api";
+import CompanyExtrasBar from "./CompanyExtrasBar";
 
 const fmtMoney = (val: string | number | null | undefined) => {
   if (val === null || val === undefined) return "—";
@@ -44,6 +47,9 @@ export default function MariaDoBoloPanel() {
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const [result, setResult] = useState<MariaDoBoloProcessResult | null>(null);
+  const [activeRunId, setActiveRunId] = useState<string>("");
+  const [runsRefresh, setRunsRefresh] = useState(0);
+  const [mappingRules, setMappingRules] = useState<AccountingMappingRule[]>([]);
   const [subTab, setSubTab] = useState<"movimentacao" | "conferencia">("movimentacao");
   const [originFilter, setOriginFilter] = useState<"ALL" | "RECEBIMENTO" | "PAGAMENTO">("ALL");
   const [search, setSearch] = useState("");
@@ -59,6 +65,19 @@ export default function MariaDoBoloPanel() {
       setResult(res);
       setSubTab(res.has_extrato ? "conferencia" : "movimentacao");
       setExpandedDate(null);
+      try {
+        const saved = await saveCompanyRun({
+          id: activeRunId || undefined,
+          company_key: "MARIA_DO_BOLO",
+          title: `${res.pdf_filename}${res.periodo ? ` (${res.periodo})` : ""}`,
+          summary_text: `${res.summary.total_rows} lançamentos`,
+          payload: res,
+        });
+        setActiveRunId(saved.id);
+        setRunsRefresh((n) => n + 1);
+      } catch {
+        // non-blocking
+      }
       if (res.has_extrato && res.conferencia_summary) {
         setSuccessMsg(
           `Conferência concluída! ${res.summary.total_rows} lançamentos da Maria do Bolo conferidos contra ${res.conferencia_summary.extrato_rows_count} do extrato (${res.conferencia_summary.days_ok} dia(s) OK, ${res.conferencia_summary.days_divergent} divergente(s)).`
@@ -101,7 +120,8 @@ export default function MariaDoBoloPanel() {
     setExportBusy(true);
     setError(null);
     try {
-      const blob = await exportMariaDoBoloExcel(result);
+      const payloadWithRules = mappingRules.length > 0 ? { ...result, mapping_rules: mappingRules } : result;
+      const blob = await exportMariaDoBoloExcel(payloadWithRules as any);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -249,6 +269,22 @@ export default function MariaDoBoloPanel() {
 
   return (
     <div className="space-y-6">
+      <CompanyExtrasBar
+        companyKey="MARIA_DO_BOLO"
+        activeRunId={activeRunId}
+        refreshTrigger={runsRefresh}
+        onRulesChanged={setMappingRules}
+        onLoadSavedRun={(runId, payload) => {
+          setActiveRunId(runId);
+          setResult(payload);
+          setSubTab(payload?.has_extrato ? "conferencia" : "movimentacao");
+          setError(null);
+        }}
+        onClearActiveRun={() => {
+          setActiveRunId("");
+          setResult(null);
+        }}
+      />
       <input
         ref={pdfInputRef}
         type="file"

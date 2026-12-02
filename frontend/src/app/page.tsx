@@ -510,6 +510,39 @@ export default function Home() {
             {retentionNotice}
           </div>
         )}
+        {(() => {
+          const expiringSoon = jobs.filter((j) => (j.hours_remaining ?? 72) <= 24);
+          if (expiringSoon.length === 0) return null;
+          return (
+            <div className="w-full flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg px-3 py-1.5">
+              <span>
+                Atenção: <strong>{expiringSoon.length}</strong> documento(s) expira(m) em menos de 24h (
+                {expiringSoon.slice(0, 2).map((x) => x.filename).join(", ")}
+                {expiringSoon.length > 2 ? "..." : ""}).
+              </span>
+              <button
+                type="button"
+                disabled={extendingJob}
+                onClick={async () => {
+                  setExtendingJob(true);
+                  try {
+                    for (const j of expiringSoon) {
+                      const upd = await extendJobRetention(j.id, 3);
+                      setJobs((prev) => prev.map((it) => (it.id === j.id ? { ...it, ...upd } : it)));
+                    }
+                    setRetentionNotice(`Prazo prorrogado em +3 dias para ${expiringSoon.length} documento(s)!`);
+                    setTimeout(() => setRetentionNotice(null), 5000);
+                  } finally {
+                    setExtendingJob(false);
+                  }
+                }}
+                className="rounded-md bg-amber-600 hover:bg-amber-700 text-white px-2.5 py-1 text-[11px] font-extrabold transition"
+              >
+                Prorrogar todos (+3 dias)
+              </button>
+            </div>
+          );
+        })()}
       </div>
       )}
 

@@ -408,25 +408,39 @@ def export_maria_do_bolo_to_excel(result: Dict[str, Any], out_path: str) -> str:
     border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
     money_fmt = '#,##0.00;-#,##0.00;"-"'
 
-    # ==================== Sheet 1: Maria do Bolo (DATA | HISTÓRICO | VALOR | SALDO) ====================
+    # ==================== Sheet 1: Maria do Bolo (DATA | HISTÓRICO | VALOR | SALDO [+ CONTA DÉB / CRÉD]) ====================
     ws = wb.active
     ws.title = "Maria do Bolo"
 
-    ws.merge_cells("A1:D1")
+    mapping_rules: List[Dict[str, Any]] = result.get("mapping_rules") or []
+    has_rules = len(mapping_rules) > 0
+
+    def _match_rule(hist_text: str) -> Tuple[str, str]:
+        hl = str(hist_text or "").lower()
+        for rule in mapping_rules:
+            kw = str(rule.get("keyword") or "").strip().lower()
+            if kw and kw in hl:
+                return (str(rule.get("debit_account") or "").strip(), str(rule.get("credit_account") or "").strip())
+        return ("", "")
+
+    ws.merge_cells("A1:F1" if has_rules else "A1:D1")
     ws["A1"] = f"MARIA DO BOLO — {result.get('conta') or result.get('loja', '')} ({result.get('periodo', '')})"
     ws["A1"].font = title_font
     ws["A1"].fill = navy_fill
     ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
     ws.row_dimensions[1].height = 26
 
-    headers = ["DATA", "HISTÓRICO", "VALOR", "SALDO"]
+    headers = ["DATA", "HISTÓRICO", "VALOR", "SALDO"] + (["CONTA DÉBITO", "CONTA CRÉDITO"] if has_rules else [])
     ws.row_dimensions[2].height = 22
     for col_i, h in enumerate(headers, 1):
         c = ws.cell(row=2, column=col_i, value=h)
         c.font = hdr_font
         c.fill = navy_fill
         c.border = border
-        c.alignment = Alignment(horizontal="center" if col_i == 1 else ("right" if col_i >= 3 else "left"), vertical="center")
+        c.alignment = Alignment(
+            horizontal="center" if col_i in (1, 5, 6) else ("right" if col_i in (3, 4) else "left"),
+            vertical="center",
+        )
 
     r_idx = 3
     if result.get("saldo_inicial") is not None:
@@ -444,18 +458,24 @@ def export_maria_do_bolo_to_excel(result: Dict[str, Any], out_path: str) -> str:
         c_s.border = border
         c_s.number_format = money_fmt
         c_s.alignment = Alignment(horizontal="right")
+        if has_rules:
+            for ci in (5, 6):
+                cx = ws.cell(row=r_idx, column=ci, value="")
+                cx.fill = sub_fill
+                cx.border = border
         r_idx += 1
 
     rows = result.get("rows") or []
     for item in rows:
         amt = float(item.get("amount", 0.0))
         saldo = item.get("saldo")
+        hist_str = item.get("history", "")
         c1 = ws.cell(row=r_idx, column=1, value=item.get("date_br") or item.get("date"))
         c1.font = reg_font
         c1.alignment = Alignment(horizontal="center")
         c1.border = border
 
-        c2 = ws.cell(row=r_idx, column=2, value=item.get("history", ""))
+        c2 = ws.cell(row=r_idx, column=2, value=hist_str)
         c2.font = reg_font
         c2.border = border
 
@@ -470,6 +490,14 @@ def export_maria_do_bolo_to_excel(result: Dict[str, Any], out_path: str) -> str:
         c4.number_format = money_fmt
         c4.alignment = Alignment(horizontal="right")
         c4.border = border
+
+        if has_rules:
+            d_acc, c_acc = _match_rule(hist_str)
+            for ci, val_acc in ((5, d_acc), (6, c_acc)):
+                ca = ws.cell(row=r_idx, column=ci, value=val_acc)
+                ca.font = reg_font
+                ca.alignment = Alignment(horizontal="center")
+                ca.border = border
         r_idx += 1
 
     # Totals row
@@ -501,8 +529,14 @@ def export_maria_do_bolo_to_excel(result: Dict[str, Any], out_path: str) -> str:
     c_tot_s.number_format = money_fmt
     c_tot_s.alignment = Alignment(horizontal="right")
     c_tot_s.border = border
+    if has_rules:
+        for ci in (5, 6):
+            cx = ws.cell(row=r_idx, column=ci, value="")
+            cx.fill = total_fill
+            cx.border = border
 
-    for col_i, w in enumerate([14, 72, 18, 18], 1):
+    col_widths = [14, 72, 18, 18] + ([18, 18] if has_rules else [])
+    for col_i, w in enumerate(col_widths, 1):
         ws.column_dimensions[get_column_letter(col_i)].width = w
 
     # ==================== Sheet 2: Conferência (when extrato attached) ====================

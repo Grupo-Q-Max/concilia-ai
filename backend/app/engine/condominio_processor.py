@@ -749,8 +749,24 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
 
     # ==================== Sheet 2: Lançamento ====================
     ws_lanc = wb.create_sheet(title=_safe_sheet_name("Lançamento", used_sheets))
-    ws_lanc.merge_cells("A1:F1")
-    ws_lanc["A1"] = "LANÇAMENTOS — ENCONTRADOS, RENDIMENTOS DO EXTRATO E NÃO ENCONTRADOS PARA IDENTIFICAÇÃO"
+    mapping_rules: List[Dict[str, Any]] = result.get("mapping_rules") or []
+
+    def _apply_rule(hist_text: str) -> Tuple[str, str, str]:
+        h_norm = _norm_text(hist_text)
+        for rule in mapping_rules:
+            kw = _norm_text(rule.get("keyword") or "")
+            if kw and kw in h_norm:
+                return (
+                    str(rule.get("debit_account") or "").strip(),
+                    str(rule.get("credit_account") or "").strip(),
+                    str(rule.get("standard_history") or "").strip(),
+                )
+        return ("", "", "")
+
+    has_rules = len(mapping_rules) > 0
+    last_col_letter = "H" if has_rules else "F"
+    ws_lanc.merge_cells(f"A1:{last_col_letter}1")
+    ws_lanc["A1"] = "LANÇAMENTOS — ENCONTRADOS, APLIC. AUT. DO EXTRATO E NÃO ENCONTRADOS PARA IDENTIFICAÇÃO"
     ws_lanc["A1"].font = title_font
     ws_lanc["A1"].fill = navy_fill
     ws_lanc["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
@@ -764,18 +780,19 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
         "Situação",
         "Detalhe / Identificação",
     ]
+    if has_rules:
+        lanc_headers.extend(["Conta Débito", "Conta Crédito"])
     ws_lanc.row_dimensions[3].height = 22
     for col_i, h in enumerate(lanc_headers, 1):
         c = ws_lanc.cell(row=3, column=col_i, value=h)
         c.font = hdr_font
         c.fill = navy_fill
         c.border = border
-        c.alignment = Alignment(horizontal="center" if col_i in (2, 5) else ("right" if col_i == 4 else "left"))
+        c.alignment = Alignment(horizontal="center" if col_i in (2, 5, 7, 8) else ("right" if col_i == 4 else "left"))
 
     lr = 4
     for condo in result.get("condominios", []):
         cname = condo["name"]
-        # Collect all movements for this condominium in chronological order
         entries: List[Tuple[str, str, str, float, str, str, PatternFill, Font]] = []
 
         for item in condo.get("encontrados", []):
@@ -807,7 +824,6 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
                 )
             )
 
-        # Unapproved proposals and not-found items go as NÃO ENCONTRADO - IDENTIFICAR
         for item in condo.get("propostas", []):
             entries.append(
                 (
@@ -823,35 +839,55 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
             )
 
         for item in condo.get("nao_encontrados", []):
-            entries.append(
-                (
-                    item.get("date", ""),
-                    item.get("date_br", ""),
-                    item.get("extrato_history", ""),
-                    float(item.get("amount", 0.0)),
-                    "NÃO ENCONTRADO - IDENTIFICAR",
-                    item.get("observation") or "Consta apenas no extrato bancário",
-                    red_row_fill,
-                    red_font,
+            user_ident = str(item.get("user_identification") or "").strip()
+            if user_ident:
+                entries.append(
+                    (
+                        item.get("date", ""),
+                        item.get("date_br", ""),
+                        f"{item.get('extrato_history', '')} — {user_ident}",
+                        float(item.get("amount", 0.0)),
+                        "IDENTIFICADO",
+                        user_ident,
+                        blue_row_fill,
+                        blue_font,
+                    )
                 )
-            )
+            else:
+                entries.append(
+                    (
+                        item.get("date", ""),
+                        item.get("date_br", ""),
+                        item.get("extrato_history", ""),
+                        float(item.get("amount", 0.0)),
+                        "NÃO ENCONTRADO - IDENTIFICAR",
+                        item.get("observation") or "Consta apenas no extrato bancário",
+                        red_row_fill,
+                        red_font,
+                    )
+                )
 
         entries.sort(key=lambda e: e[0])
         for _dt, dt_br, hist, amt, sit, det, rfill, sfont in entries:
-            vals = [cname, dt_br, hist, amt, sit, det]
+            deb_acc, cred_acc, std_hist = _apply_rule(hist) if has_rules else ("", "", "")
+            final_hist = std_hist or hist
+            vals: List[Any] = [cname, dt_br, final_hist, amt, sit, det]
+            if has_rules:
+                vals.extend([deb_acc, cred_acc])
             for col_i, v in enumerate(vals, 1):
                 c = ws_lanc.cell(row=lr, column=col_i, value=v)
                 c.fill = rfill
                 c.border = border
                 c.font = bold_font if col_i == 1 else (sfont if col_i == 5 else reg_font)
-                if col_i in (2, 5):
+                if col_i in (2, 5, 7, 8):
                     c.alignment = Alignment(horizontal="center")
                 elif col_i == 4:
                     c.number_format = money_fmt
                     c.alignment = Alignment(horizontal="right")
             lr += 1
 
-    for col_i, w in enumerate([20, 14, 58, 16, 28, 48], 1):
+    lanc_widths = [20, 14, 58, 16, 28, 48] + ([18, 18] if has_rules else [])
+    for col_i, w in enumerate(lanc_widths, 1):
         ws_lanc.column_dimensions[get_column_letter(col_i)].width = w
 
     # ==================== Per-Condominium Sheets ====================

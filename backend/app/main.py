@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse
 
 from app.database import init_db
 from app.api.routes import router
+from app.api.companies_extras_routes import router as companies_extras_router
 
 # CONCILIA_V5_LOCAL_SECURITY_30A5A
 from app.local_security_v5 import (
@@ -85,8 +86,9 @@ def health_check():
             "startup_error": _startup_db_error
         }
 
-# Include REST API router
+# Include REST API routers
 app.include_router(router)
+app.include_router(companies_extras_router)
 
 # Locate frontend static build directory
 # Check in bundled PyInstaller sys._MEIPASS or standard relative paths

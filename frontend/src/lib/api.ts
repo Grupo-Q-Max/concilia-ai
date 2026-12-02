@@ -1369,6 +1369,7 @@ export interface CondominioNaoEncontradoRow {
   amount: number;
   reason: string;
   observation: string;
+  user_identification?: string;
 }
 
 export interface CondominioPropostaItem {
@@ -2020,6 +2021,102 @@ export async function updateUser(
     } catch { }
     throw new Error(detail || "Erro ao atualizar usuário.");
   }
+  return res.json();
+}
+
+export interface CompanyRoutineRunSummary {
+  id: string;
+  company_key: string;
+  title: string;
+  summary_text: string;
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
+  extensions_count: number;
+  hours_remaining: number;
+  days_remaining: number;
+}
+
+export interface AccountingMappingRule {
+  id: string;
+  company_key: string;
+  keyword: string;
+  debit_account: string;
+  credit_account: string;
+  standard_history?: string;
+  created_at?: string;
+}
+
+export async function listCompanyRuns(companyKey?: string): Promise<CompanyRoutineRunSummary[]> {
+  const q = companyKey ? `?company_key=${encodeURIComponent(companyKey)}` : "";
+  const res = await authFetch(`${API_BASE}/bank/companies/runs${q}`);
+  if (!res.ok) return [];
+  return res.json();
+}
+
+export async function getCompanyRun(runId: string): Promise<CompanyRoutineRunSummary & { payload: any }> {
+  const res = await authFetch(`${API_BASE}/bank/companies/runs/${runId}`);
+  if (!res.ok) throw new Error("Erro ao abrir sessão salva.");
+  return res.json();
+}
+
+export async function saveCompanyRun(body: {
+  id?: string;
+  company_key: string;
+  title: string;
+  summary_text?: string;
+  payload: any;
+}): Promise<CompanyRoutineRunSummary> {
+  const res = await authFetch(`${API_BASE}/bank/companies/runs`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error("Erro ao salvar sessão.");
+  return res.json();
+}
+
+export async function extendCompanyRun(runId: string, days: number = 3): Promise<CompanyRoutineRunSummary & { extended_days: number }> {
+  const res = await authFetch(`${API_BASE}/bank/companies/runs/${runId}/extend`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ days }),
+  });
+  if (!res.ok) throw new Error("Erro ao prorrogar prazo da sessão.");
+  return res.json();
+}
+
+export async function deleteCompanyRun(runId: string): Promise<{ success: boolean }> {
+  const res = await authFetch(`${API_BASE}/bank/companies/runs/${runId}`, { method: "DELETE" });
+  if (!res.ok) throw new Error("Erro ao excluir sessão salva.");
+  return res.json();
+}
+
+export async function listMappingRules(companyKey: string): Promise<AccountingMappingRule[]> {
+  const res = await authFetch(`${API_BASE}/bank/companies/mapping-rules?company_key=${encodeURIComponent(companyKey)}`);
+  if (!res.ok) return [];
+  return res.json();
+}
+
+export async function createMappingRule(body: {
+  company_key: string;
+  keyword: string;
+  debit_account: string;
+  credit_account: string;
+  standard_history?: string;
+}): Promise<AccountingMappingRule> {
+  const res = await authFetch(`${API_BASE}/bank/companies/mapping-rules`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error("Erro ao salvar regra De-Para.");
+  return res.json();
+}
+
+export async function deleteMappingRule(ruleId: string): Promise<{ success: boolean }> {
+  const res = await authFetch(`${API_BASE}/bank/companies/mapping-rules/${ruleId}`, { method: "DELETE" });
+  if (!res.ok) throw new Error("Erro ao excluir regra De-Para.");
   return res.json();
 }
 
