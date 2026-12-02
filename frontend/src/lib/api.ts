@@ -1293,6 +1293,103 @@ export async function exportAssociacoesExcel(result: AssociacoesProcessResult): 
   return res.blob();
 }
 
+export interface CondominioEncontradoRow {
+  date: string;
+  date_br: string;
+  extrato_history: string;
+  amount: number;
+  match_type: string;
+  consolidated_date: string;
+  consolidated_date_br: string;
+  consolidated_history: string;
+  consolidated_items_count: number;
+}
+
+export interface CondominioNaoEncontradoRow {
+  date: string;
+  date_br: string;
+  extrato_history: string;
+  amount: number;
+  reason: string;
+  observation: string;
+}
+
+export interface CondominioItemResult {
+  name: string;
+  filename: string;
+  summary: {
+    total_extrato: number;
+    encontrados_count: number;
+    nao_encontrados_count: number;
+    valor_total_extrato: number;
+    valor_encontrados: number;
+    valor_nao_encontrados: number;
+    pct_encontrados: number;
+  };
+  encontrados: CondominioEncontradoRow[];
+  nao_encontrados: CondominioNaoEncontradoRow[];
+}
+
+export interface CondominioProcessResult {
+  consolidated_filename: string;
+  consolidated_total_rows: number;
+  summary: {
+    total_condominios: number;
+    total_extrato_rows: number;
+    total_encontrados: number;
+    total_nao_encontrados: number;
+    valor_encontrados: number;
+    valor_nao_encontrados: number;
+    pct_encontrados: number;
+  };
+  condominios: CondominioItemResult[];
+}
+
+export async function processCondominioReconciliation(
+  consolidatedFile: File,
+  condoItems: { file: File; name: string }[]
+): Promise<CondominioProcessResult> {
+  const form = new FormData();
+  form.append("consolidated_file", consolidatedFile);
+  condoItems.forEach((item) => {
+    form.append("extrato_files", item.file);
+  });
+  form.append("condo_names", JSON.stringify(condoItems.map((item) => item.name.trim())));
+
+  const res = await authFetch(`${API_BASE}/bank/companies/condominio/process`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao processar conciliação de Condomínio (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function exportCondominioExcel(result: CondominioProcessResult): Promise<Blob> {
+  const res = await authFetch(`${API_BASE}/bank/companies/condominio/export-excel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(result),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao exportar planilha de Condomínio (HTTP ${res.status}).`);
+  }
+  return res.blob();
+}
+
 // =============================================================================
 // MAPA DE CONCILIAÇÃO CONTÁBIL (BALANCETE Q-MAX)
 // =============================================================================

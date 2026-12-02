@@ -38,9 +38,10 @@ import {
   processAssociacoesBankFiles,
   exportAssociacoesExcel
 } from "@/lib/api";
+import CondominioReconciliationPanel from "./CondominioReconciliationPanel";
 
 interface CompanyAutomationItem {
-  id: "ELYON" | "ASSOCIACOES_CONDOMINIO";
+  id: "ELYON" | "ASSOCIACOES_CONDOMINIO" | "CONDOMINIO";
   name: string;
   shortName: string;
   badge: string;
@@ -61,6 +62,13 @@ const COMPANY_AUTOMATIONS: CompanyAutomationItem[] = [
     shortName: "Associações",
     badge: "Consolidar + Transformar",
     description: "Consolida vários extratos Excel/CSV e transforma históricos em PAGAMENTO (-) e RECEBIMENTO (+).",
+  },
+  {
+    id: "CONDOMINIO",
+    name: "CONDOMÍNIO",
+    shortName: "Condomínio",
+    badge: "Consolidado × Extratos",
+    description: "Cruza o Relatório Consolidado com os extratos de cada condomínio, separa por abas o que encontrou e aponta os ausentes.",
   },
 ];
 
@@ -2175,6 +2183,21 @@ export default function BankReconciliationView({
                   </p>
                 </div>
               </div>
+              <div className="inline-flex rounded-xl bg-slate-100 p-1 text-xs font-bold shrink-0">
+                <button
+                  type="button"
+                  className="rounded-lg bg-white px-3 py-1.5 text-teal-700 shadow-xs"
+                >
+                  Consolidar &amp; Transformar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedCompany("CONDOMINIO")}
+                  className="rounded-lg px-3 py-1.5 text-slate-600 hover:text-indigo-700 transition"
+                >
+                  Condomínio (Consolidado × Extratos)
+                </button>
+              </div>
             </div>
 
             {/* Regra da Macro */}
@@ -2722,6 +2745,13 @@ export default function BankReconciliationView({
             </div>
           )}
         </div>
+      )}
+
+      {/* TAB 4C: EMPRESAS ESPECÍFICAS — CONDOMÍNIO (CONSOLIDADO × EXTRATOS POR CONDOMÍNIO) */}
+      {tab === "company" && selectedCompany === "CONDOMINIO" && (
+        <CondominioReconciliationPanel
+          onSwitchToAssociacoes={() => setSelectedCompany("ASSOCIACOES_CONDOMINIO")}
+        />
       )}
     </div>
   );

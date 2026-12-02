@@ -4092,6 +4092,113 @@ async def bank_company_associacoes_export_excel_endpoint(
         raise HTTPException(500, f"Erro ao exportar planilha de Associações e Condomínio: {str(exc)}")
 
 
+@router.post("/bank/companies/condominio/process")
+async def bank_company_condominio_process_endpoint(
+    consolidated_file: UploadFile = File(...),
+    extrato_files: List[UploadFile] = File(...),
+    condo_names: Optional[str] = Form(None),
+):
+    """
+    Executa a rotina CONDOMÍNIO:
+    - Recebe 1 Relatório Consolidado (.xls, .xlsx, .xlsm, .csv)
+    - Recebe múltiplos extratos individuais (1 por condomínio: .pdf, .xlsx, .xls, .xlsm, .csv)
+    - Procura cada movimentação de cada extrato no relatório consolidado,
+      separando por condomínio (aba) o que foi encontrado e apontando o que consta
+      no extrato mas não foi encontrado no consolidado.
+    """
+    import json
+    import tempfile
+    from app.engine.condominio_processor import process_condominio_reconciliation
+
+    allowed_cons_exts = (".xlsx", ".xls", ".xlsm", ".csv")
+    allowed_ext_exts = (".xlsx", ".xls", ".xlsm", ".csv", ".pdf")
+
+    parsed_names: List[Optional[str]] = []
+    if condo_names:
+        try:
+            raw = json.loads(condo_names)
+            if isinstance(raw, list):
+                parsed_names = [str(x).strip() if x is not None else None for x in raw]
+        except Exception:
+            parsed_names = []
+
+    tmp_cons: Optional[str] = None
+    tmp_extratos: List[Tuple[str, str, Optional[str]]] = []
+    try:
+        if not consolidated_file or not consolidated_file.filename:
+            raise HTTPException(400, "Envie o arquivo de Relatório Consolidado.")
+        cons_suf = Path(consolidated_file.filename).suffix.lower()
+        if cons_suf not in allowed_cons_exts:
+            raise HTTPException(
+                400,
+                f"Relatório Consolidado '{consolidated_file.filename}' com formato não suportado. "
+                "Envie Excel (.xlsx, .xls, .xlsm) ou CSV."
+            )
+        with tempfile.NamedTemporaryFile(delete=False, suffix=cons_suf) as tf_cons:
+            tf_cons.write(await consolidated_file.read())
+            tmp_cons = tf_cons.name
+
+        for idx, uf in enumerate(extrato_files):
+            if not uf or not uf.filename:
+                continue
+            ext_suf = Path(uf.filename).suffix.lower()
+            if ext_suf not in allowed_ext_exts:
+                raise HTTPException(
+                    400,
+                    f"Extrato '{uf.filename}' com formato não suportado. Envie PDF, Excel (.xlsx, .xls, .xlsm) ou CSV."
+                )
+            with tempfile.NamedTemporaryFile(delete=False, suffix=ext_suf) as tf_ext:
+                tf_ext.write(await uf.read())
+                cname = parsed_names[idx] if idx < len(parsed_names) else None
+                tmp_extratos.append((tf_ext.name, uf.filename, cname))
+
+        if not tmp_extratos:
+            raise HTTPException(400, "Anexe ao menos um extrato bancário de condomínio.")
+
+        return process_condominio_reconciliation(
+            tmp_cons,
+            consolidated_file.filename,
+            tmp_extratos,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(400, f"Erro ao processar conciliação de Condomínio: {str(exc)}")
+    finally:
+        if tmp_cons:
+            try:
+                os.remove(tmp_cons)
+            except OSError:
+                pass
+        for tp, _, _ in tmp_extratos:
+            try:
+                os.remove(tp)
+            except OSError:
+                pass
+
+
+@router.post("/bank/companies/condominio/export-excel")
+async def bank_company_condominio_export_excel_endpoint(
+    payload: Dict[str, Any]
+):
+    """Exporta o resultado da conciliação de Condomínio em Excel com abas separadas por condomínio (.xlsx)."""
+    from app.engine.condominio_processor import export_condominio_to_excel
+
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    out_filename = f"Condominios_Conciliacao_{uuid.uuid4().hex[:6]}.xlsx"
+    out_path = EXPORT_DIR / out_filename
+
+    try:
+        export_condominio_to_excel(payload, str(out_path))
+        return FileResponse(
+            path=str(out_path),
+            filename=out_filename,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"Erro ao exportar planilha de Condomínio: {str(exc)}")
+
+
 # ==============================================================================
 # MÓDULO MAPA DE CONCILIAÇÃO CONTÁBIL (BALANCETE Q-MAX)
 # ==============================================================================
