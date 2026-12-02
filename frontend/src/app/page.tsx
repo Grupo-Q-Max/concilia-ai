@@ -102,6 +102,8 @@ export default function Home() {
         const stillExists = list.some((j: any) => j.id === activeJobId);
         if (!activeJobId || !stillExists) {
           setActiveJobId(list[0].id);
+        } else {
+          setLoading(false);
         }
       } else {
         setActiveJobId(null);

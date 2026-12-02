@@ -10,6 +10,10 @@ on:
       - 'main'
   workflow_dispatch:
 
+concurrency:
+  group: deploy-conciliaai
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -58,6 +62,10 @@ jobs:
             .
             !antenv/
             !frontend/node_modules/
+            !frontend/.next/
+            !.git/
+            !backend/data/
+            !Resultados_*/
 
       # 🚫 Opting Out of Oryx Build
       # If you prefer to disable the Oryx build process during deployment, follow these steps:

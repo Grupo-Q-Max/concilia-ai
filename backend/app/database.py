@@ -21,12 +21,23 @@ from app.config import (
     DB_NAME
 )
 
+import threading
+
 _schema_initialized = False
+_schema_lock = threading.Lock()
 
 def ensure_schema(conn, force: bool = False):
     global _schema_initialized
     if _schema_initialized and not force:
         return
+    with _schema_lock:
+        if _schema_initialized and not force:
+            return
+        _ensure_schema_unlocked(conn)
+        _schema_initialized = True
+
+
+def _ensure_schema_unlocked(conn):
 
     # 1. Users table
     conn.execute("""
@@ -187,51 +198,108 @@ def ensure_schema(conn, force: bool = False):
     except Exception:
         pass
 
-    # Safe migration for existing DB
-    for migration in [
-        "ALTER TABLE jobs ADD COLUMN account_type VARCHAR(50) DEFAULT 'PAYABLE'",
-        "ALTER TABLE jobs ADD COLUMN user_id VARCHAR(255)",
-        "ALTER TABLE jobs ADD COLUMN expires_at VARCHAR(100)",
-        "ALTER TABLE jobs ADD COLUMN extensions_count INT NOT NULL DEFAULT 0",
-        "ALTER TABLE bank_reconciliations ADD COLUMN user_id VARCHAR(255)",
-        "ALTER TABLE bank_reconciliations ADD COLUMN expires_at VARCHAR(100)",
-        "ALTER TABLE bank_reconciliations ADD COLUMN extensions_count INT NOT NULL DEFAULT 0"
-    ]:
-        try:
-            conn.execute(migration)
-        except Exception:
-            pass
+    is_mysql_conn = conn.__class__.__name__ == "MySQLConnection"
 
-    # Upgrade JSON/large text columns to LONGTEXT/TEXT on MySQL to support large files (>64KB) and long histories
-    if conn.__class__.__name__ == "MySQLConnection":
-        for alter_sql in [
-            "ALTER TABLE jobs MODIFY COLUMN metadata_json LONGTEXT",
-            "ALTER TABLE opening_compositions MODIFY COLUMN payload LONGTEXT NOT NULL",
-            "ALTER TABLE bank_reconciliations MODIFY COLUMN result_json LONGTEXT NOT NULL",
-            "ALTER TABLE balance_sheet_maps MODIFY COLUMN payload_json LONGTEXT NOT NULL",
-            "ALTER TABLE transactions MODIFY COLUMN extracted_supplier TEXT",
-            "ALTER TABLE transactions MODIFY COLUMN cleaned_supplier TEXT",
-            "ALTER TABLE transactions MODIFY COLUMN category TEXT",
-            "ALTER TABLE reconciliations MODIFY COLUMN supplier TEXT"
+    if is_mysql_conn:
+        # Fast, lock-free schema introspection on MySQL so we NEVER run redundant ALTER TABLE
+        existing_cols = {}
+        try:
+            for r in conn.execute(
+                "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE()"
+            ).fetchall():
+                tname = str(r["TABLE_NAME"] if isinstance(r, dict) else r[0]).lower()
+                cname = str(r["COLUMN_NAME"] if isinstance(r, dict) else r[1]).lower()
+                dtype = str(r["DATA_TYPE"] if isinstance(r, dict) else r[2]).lower()
+                existing_cols[(tname, cname)] = dtype
+        except Exception:
+            existing_cols = {}
+
+        # Safe column additions only when actually missing
+        mysql_add_cols = [
+            ("jobs", "account_type", "ALTER TABLE jobs ADD COLUMN account_type VARCHAR(50) DEFAULT 'PAYABLE'"),
+            ("jobs", "user_id", "ALTER TABLE jobs ADD COLUMN user_id VARCHAR(255)"),
+            ("jobs", "expires_at", "ALTER TABLE jobs ADD COLUMN expires_at VARCHAR(100)"),
+            ("jobs", "extensions_count", "ALTER TABLE jobs ADD COLUMN extensions_count INT NOT NULL DEFAULT 0"),
+            ("bank_reconciliations", "user_id", "ALTER TABLE bank_reconciliations ADD COLUMN user_id VARCHAR(255)"),
+            ("bank_reconciliations", "expires_at", "ALTER TABLE bank_reconciliations ADD COLUMN expires_at VARCHAR(100)"),
+            ("bank_reconciliations", "extensions_count", "ALTER TABLE bank_reconciliations ADD COLUMN extensions_count INT NOT NULL DEFAULT 0"),
+        ]
+        for tname, cname, sql in mysql_add_cols:
+            if (tname, cname) not in existing_cols:
+                try:
+                    conn.execute(sql)
+                except Exception:
+                    pass
+
+        # Upgrade large text columns ONLY when not already text/longtext (prevents full table copy on every startup!)
+        mysql_modify_cols = [
+            ("jobs", "metadata_json", ("longtext",), "ALTER TABLE jobs MODIFY COLUMN metadata_json LONGTEXT"),
+            ("opening_compositions", "payload", ("longtext",), "ALTER TABLE opening_compositions MODIFY COLUMN payload LONGTEXT NOT NULL"),
+            ("bank_reconciliations", "result_json", ("longtext",), "ALTER TABLE bank_reconciliations MODIFY COLUMN result_json LONGTEXT NOT NULL"),
+            ("balance_sheet_maps", "payload_json", ("longtext",), "ALTER TABLE balance_sheet_maps MODIFY COLUMN payload_json LONGTEXT NOT NULL"),
+            ("transactions", "extracted_supplier", ("text", "mediumtext", "longtext"), "ALTER TABLE transactions MODIFY COLUMN extracted_supplier TEXT"),
+            ("transactions", "cleaned_supplier", ("text", "mediumtext", "longtext"), "ALTER TABLE transactions MODIFY COLUMN cleaned_supplier TEXT"),
+            ("transactions", "category", ("text", "mediumtext", "longtext"), "ALTER TABLE transactions MODIFY COLUMN category TEXT"),
+            ("reconciliations", "supplier", ("text", "mediumtext", "longtext"), "ALTER TABLE reconciliations MODIFY COLUMN supplier TEXT"),
+        ]
+        for tname, cname, ok_types, sql in mysql_modify_cols:
+            cur_type = existing_cols.get((tname, cname))
+            if cur_type and cur_type not in ok_types:
+                try:
+                    conn.execute(sql)
+                except Exception:
+                    pass
+
+        existing_indexes = set()
+        try:
+            for r in conn.execute(
+                "SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE()"
+            ).fetchall():
+                existing_indexes.add(str(r["INDEX_NAME"] if isinstance(r, dict) else r[0]).lower())
+        except Exception:
+            existing_indexes = set()
+
+        for idx_name, idx_sql in [
+            ("idx_jobs_user_created", "CREATE INDEX idx_jobs_user_created ON jobs(user_id, created_at)"),
+            ("idx_bank_rec_user", "CREATE INDEX idx_bank_rec_user ON bank_reconciliations(user_id, created_at)"),
+            ("idx_bs_maps_user_expires", "CREATE INDEX idx_bs_maps_user_expires ON balance_sheet_maps(user_id, expires_at)"),
+            ("idx_trans_job_status", "CREATE INDEX idx_trans_job_status ON transactions(job_id, status)"),
+            ("idx_trans_job_date", "CREATE INDEX idx_trans_job_date ON transactions(job_id, trans_date)"),
+            ("idx_rec_job_status", "CREATE INDEX idx_rec_job_status ON reconciliations(job_id, status)"),
+        ]:
+            if idx_name not in existing_indexes:
+                try:
+                    conn.execute(idx_sql)
+                except Exception:
+                    pass
+    else:
+        # SQLite / PostgreSQL safe migrations
+        for migration in [
+            "ALTER TABLE jobs ADD COLUMN account_type VARCHAR(50) DEFAULT 'PAYABLE'",
+            "ALTER TABLE jobs ADD COLUMN user_id VARCHAR(255)",
+            "ALTER TABLE jobs ADD COLUMN expires_at VARCHAR(100)",
+            "ALTER TABLE jobs ADD COLUMN extensions_count INT NOT NULL DEFAULT 0",
+            "ALTER TABLE bank_reconciliations ADD COLUMN user_id VARCHAR(255)",
+            "ALTER TABLE bank_reconciliations ADD COLUMN expires_at VARCHAR(100)",
+            "ALTER TABLE bank_reconciliations ADD COLUMN extensions_count INT NOT NULL DEFAULT 0"
         ]:
             try:
-                conn.execute(alter_sql)
+                conn.execute(migration)
             except Exception:
                 pass
 
-    # Performance Indexes
-    for idx_sql in [
-        "CREATE INDEX idx_jobs_user_created ON jobs(user_id, created_at)",
-        "CREATE INDEX idx_bank_rec_user ON bank_reconciliations(user_id, created_at)",
-        "CREATE INDEX idx_bs_maps_user_expires ON balance_sheet_maps(user_id, expires_at)",
-        "CREATE INDEX idx_trans_job_status ON transactions(job_id, status)",
-        "CREATE INDEX idx_trans_job_date ON transactions(job_id, trans_date)",
-        "CREATE INDEX idx_rec_job_status ON reconciliations(job_id, status)"
-    ]:
-        try:
-            conn.execute(idx_sql)
-        except Exception:
-            pass
+        for idx_sql in [
+            "CREATE INDEX idx_jobs_user_created ON jobs(user_id, created_at)",
+            "CREATE INDEX idx_bank_rec_user ON bank_reconciliations(user_id, created_at)",
+            "CREATE INDEX idx_bs_maps_user_expires ON balance_sheet_maps(user_id, expires_at)",
+            "CREATE INDEX idx_trans_job_status ON transactions(job_id, status)",
+            "CREATE INDEX idx_trans_job_date ON transactions(job_id, trans_date)",
+            "CREATE INDEX idx_rec_job_status ON reconciliations(job_id, status)"
+        ]:
+            try:
+                conn.execute(idx_sql)
+            except Exception:
+                pass
 
     # Ensure default admin accounts exist
     try:
@@ -246,10 +314,7 @@ def ensure_schema(conn, force: bool = False):
         except Exception:
             pass
 
-    _schema_initialized = True
 
-
-import threading
 _mysql_pool = None
 _pool_lock = threading.Lock()
 

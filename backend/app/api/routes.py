@@ -1445,19 +1445,39 @@ def list_jobs(authorization: Optional[str] = Header(None)):
     conn = get_connection()
     try:
         try:
-            with conn:
-                conn.execute(
-                    "UPDATE jobs SET expires_at = ? WHERE (expires_at IS NULL OR expires_at = '')",
-                    (default_exp_iso,),
-                )
-                conn.execute(
-                    "DELETE FROM jobs WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
-                    (now_iso,),
-                )
+            # Fast read-only check before issuing any write lock on MySQL
+            has_null = conn.execute(
+                "SELECT 1 FROM jobs WHERE expires_at IS NULL OR expires_at = '' LIMIT 1"
+            ).fetchone()
+            if has_null:
+                with conn:
+                    conn.execute(
+                        "UPDATE jobs SET expires_at = ? WHERE (expires_at IS NULL OR expires_at = '')",
+                        (default_exp_iso,),
+                    )
+            has_expired = conn.execute(
+                "SELECT 1 FROM jobs WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ? LIMIT 1",
+                (now_iso,),
+            ).fetchone()
+            if has_expired:
+                with conn:
+                    conn.execute(
+                        "DELETE FROM jobs WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
+                        (now_iso,),
+                    )
         except Exception:
             pass
         rows = conn.execute(
-            "SELECT * FROM jobs WHERE user_id = ? AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?) ORDER BY created_at DESC",
+            """
+            SELECT id, filename, created_at, company_name, cnpj, period, account_code,
+                   initial_balance, final_reported_balance, total_credits, total_debits,
+                   period_net_movement, status, account_type, math_validation_status,
+                   user_id, expires_at, extensions_count
+            FROM jobs
+            WHERE user_id = ? AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)
+            ORDER BY created_at DESC
+            LIMIT 50
+            """,
             (user["id"], now_iso),
         ).fetchall()
         return [_enrich_retention_fields(dict(r), now_dt) for r in rows]
@@ -3948,15 +3968,25 @@ def list_bank_reconciliations(authorization: Optional[str] = Header(None)):
     conn = get_connection()
     try:
         try:
-            with conn:
-                conn.execute(
-                    "UPDATE bank_reconciliations SET expires_at = ? WHERE (expires_at IS NULL OR expires_at = '')",
-                    (default_exp_iso,),
-                )
-                conn.execute(
-                    "DELETE FROM bank_reconciliations WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
-                    (now_iso,),
-                )
+            has_null = conn.execute(
+                "SELECT 1 FROM bank_reconciliations WHERE expires_at IS NULL OR expires_at = '' LIMIT 1"
+            ).fetchone()
+            if has_null:
+                with conn:
+                    conn.execute(
+                        "UPDATE bank_reconciliations SET expires_at = ? WHERE (expires_at IS NULL OR expires_at = '')",
+                        (default_exp_iso,),
+                    )
+            has_expired = conn.execute(
+                "SELECT 1 FROM bank_reconciliations WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ? LIMIT 1",
+                (now_iso,),
+            ).fetchone()
+            if has_expired:
+                with conn:
+                    conn.execute(
+                        "DELETE FROM bank_reconciliations WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
+                        (now_iso,),
+                    )
         except Exception:
             pass
         rows = conn.execute("""
