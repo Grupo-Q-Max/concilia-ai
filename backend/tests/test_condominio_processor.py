@@ -28,9 +28,9 @@ def _make_consolidated_xlsx(path: str) -> None:
     # Grouped Boleto 1063188 for Philadelphia (sums to 29693.39 -> near-miss vs 26693.39)
     ws.append(["Boleto: 1063188 / Taxa Condominio - Philadelphia - Unid B-101", "04/09/2026", 19693.39, 0])
     ws.append(["Boleto: 1063188 / Taxa Condominio - Philadelphia - Unid B-102", "04/09/2026", 10000.00, 0])
-    # Two separate items on 07/09 that combine to -500.00 (tested as multi-entry proposal)
-    ws.append(["Manutencao Elevador Parte 1 - Atlanta", "07/09/2026", 0, 300.00])
-    ws.append(["Manutencao Elevador Parte 2 - Atlanta", "07/09/2026", 0, 200.00])
+    # Two separate items on DIFFERENT distant dates (02/09 and 28/09) that combine to -500.00
+    ws.append(["Manutencao Elevador Parte 1 - Atlanta", "02/09/2026", 0, 300.00])
+    ws.append(["Manutencao Elevador Parte 2 - Atlanta", "28/09/2026", 0, 200.00])
     wb.save(path)
 
 
@@ -72,6 +72,7 @@ class TestCondominioProcessor(unittest.TestCase):
                     ("11/09/2026", "Rend Pago Aplic Aut Mais", 0.72),
                     ("09/09/2026", "Apl Aplic Aut Mais", -24718.91),
                     ("11/09/2026", "Res Aplic Aut Mais", 4664.69),
+                    ("15/09/2026", "Tar/Custas Cobrança", -12.50),
                 ],
             )
             _make_extrato_xlsx(
@@ -94,17 +95,25 @@ class TestCondominioProcessor(unittest.TestCase):
             )
 
             self.assertEqual(res["summary"]["total_condominios"], 2)
-            self.assertEqual(res["summary"]["total_extrato_rows"], 10)
+            self.assertEqual(res["summary"]["total_extrato_rows"], 11)
             self.assertEqual(res["summary"]["total_encontrados"], 3)
-            self.assertEqual(res["summary"]["total_propostas"], 2)  # Boleto 1063187 + 2-item -500.00 combo
-            self.assertEqual(res["summary"]["total_rendimentos"], 3)  # Rend Pago + Apl + Res Aplic Aut Mais
+            self.assertEqual(res["summary"]["total_propostas"], 2)  # Boleto 1063187 + cross-date 2-item -500.00 combo
+            self.assertEqual(res["summary"]["total_rendimentos"], 4)  # Rend Pago + Apl + Res + Tar/Custas
             self.assertEqual(res["summary"]["total_nao_encontrados"], 2)
 
             phil = res["condominios"][0]
             self.assertEqual(phil["name"], "Philadelphia")
-            self.assertEqual(len(phil["rendimentos"]), 3)
+            self.assertEqual(len(phil["rendimentos"]), 4)
             rend_hists = {r["extrato_history"] for r in phil["rendimentos"]}
-            self.assertEqual(rend_hists, {"Rend Pago Aplic Aut Mais", "Apl Aplic Aut Mais", "Res Aplic Aut Mais"})
+            self.assertEqual(
+                rend_hists,
+                {
+                    "Rend Pago Aplic Aut Mais",
+                    "Apl Aplic Aut Mais",
+                    "Res Aplic Aut Mais",
+                    "PAGAMENTO Tar/Custas Cobrança",
+                },
+            )
             self.assertEqual(len(phil["nao_encontrados"]), 1)
             self.assertIn("1063188", phil["nao_encontrados"][0]["observation"])
 
@@ -126,6 +135,7 @@ class TestCondominioProcessor(unittest.TestCase):
             self.assertIn("Rend Pago Aplic Aut Mais", lanc_hists)
             self.assertIn("Apl Aplic Aut Mais", lanc_hists)
             self.assertIn("Res Aplic Aut Mais", lanc_hists)
+            self.assertIn("PAGAMENTO Tar/Custas Cobrança", lanc_hists)
 
     def test_api_condominio_endpoints(self):
         from fastapi.testclient import TestClient

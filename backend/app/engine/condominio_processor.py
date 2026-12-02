@@ -54,8 +54,21 @@ def _norm_text(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip().lower()
 
 
+def _is_tarifa_bancaria(history: str) -> bool:
+    """Identifies bank fee lines (e.g. 'Tar/Custas Cobrança', 'TAR C/C SISPAG', 'TAR TED')."""
+    n = _norm_text(history)
+    return (
+        "tar/custas" in n
+        or "tar custas" in n
+        or "custas cobranca" in n
+        or n.startswith("tar ")
+        or n.startswith("tarifa")
+        or "tarifa banc" in n
+    )
+
+
 def _is_rendimento_aplic(history: str) -> bool:
-    """Identifies automatic bank investment yields and sweeps ('Rend Pago / Res / Apl Aplic Aut Mais')."""
+    """Identifies automatic bank investment yields/sweeps or bank fees carried directly to Lançamento."""
     n = _norm_text(history)
     return (
         "rend pago aplic" in n
@@ -64,16 +77,27 @@ def _is_rendimento_aplic(history: str) -> bool:
         or "rendimento aplic aut" in n
         or "res aplic aut" in n
         or "apl aplic aut" in n
+        or _is_tarifa_bancaria(history)
     )
 
 
 def _aplic_aut_label(history: str) -> str:
     n = _norm_text(history)
+    if _is_tarifa_bancaria(history):
+        return "TARIFA BANCÁRIA (EXTRATO)"
     if "res aplic aut" in n:
         return "RESGATE APLIC AUT (EXTRATO)"
     if "apl aplic aut" in n:
         return "APLICAÇÃO APLIC AUT (EXTRATO)"
     return "RENDIMENTO (EXTRATO)"
+
+
+def _format_auto_extrato_history(history: str) -> str:
+    h = str(history or "").strip()
+    if _is_tarifa_bancaria(h):
+        if not h.upper().startswith("PAGAMENTO "):
+            return f"PAGAMENTO {h}"
+    return h
 
 
 def _parse_iso_date(d: str) -> Optional[datetime]:
@@ -169,7 +193,7 @@ def _find_subset_combination(
     if len(candidates) < 2:
         return None
     # Limit pool to avoid combinatorial blowup
-    pool = candidates[:80]
+    pool = candidates[:120]
     by_val: Dict[int, List[int]] = defaultdict(list)
     for pos, (idx, c) in enumerate(pool):
         by_val[c].append(pos)
@@ -182,17 +206,21 @@ def _find_subset_combination(
                 if j > i:
                     return [idx1, pool[j][0]]
 
-    # 3-sum (only when pool is modest)
-    if max_items >= 3 and len(pool) <= 45:
-        for i in range(len(pool)):
-            idx1, c1 = pool[i]
-            for j in range(i + 1, len(pool)):
-                idx2, c2 = pool[j]
+    # 3-sum (bounded to top 50 candidates for fast execution)
+    if max_items >= 3:
+        pool3 = pool[:50]
+        by_val3: Dict[int, List[int]] = defaultdict(list)
+        for pos, (_idx, c) in enumerate(pool3):
+            by_val3[c].append(pos)
+        for i in range(len(pool3)):
+            idx1, c1 = pool3[i]
+            for j in range(i + 1, len(pool3)):
+                idx2, c2 = pool3[j]
                 rem = target_cents - c1 - c2
                 for delta in (0, 1, -1):
-                    for k in by_val.get(rem + delta, []):
+                    for k in by_val3.get(rem + delta, []):
                         if k > j:
-                            return [idx1, idx2, pool[k][0]]
+                            return [idx1, idx2, pool3[k][0]]
     return None
 
 
@@ -270,13 +298,13 @@ def process_condominio_reconciliation(
             tx_cents = int(round(tx_amt * 100))
             tx_hist = tx["history"]
 
-            # --- Special Rule: "Rend Pago / Res / Apl Aplic Aut Mais" (not in report -> Lançamento) ---
+            # --- Special Rule: "Rend Pago / Res / Apl Aplic Aut Mais" & "Tar/Custas Cobrança" -> Lançamento ---
             if _is_rendimento_aplic(tx_hist):
                 rendimentos.append(
                     {
                         "date": tx["date"],
                         "date_br": tx["date_br"],
-                        "extrato_history": tx_hist,
+                        "extrato_history": _format_auto_extrato_history(tx_hist),
                         "amount": tx_amt,
                         "status": _aplic_aut_label(tx_hist),
                     }
@@ -344,21 +372,18 @@ def process_condominio_reconciliation(
                 )
                 continue
 
-            # --- Tier 3A (PROPOSAL): Grouped Boleto on DIFFERENT Date (±15 days) ---
+            # --- Tier 3A (PROPOSAL): Grouped Boleto on ANY Different Date ---
             diff_day_boletos: List[Tuple[int, int, Dict[str, Any]]] = []
-            if tx_dt is not None:
-                for g in boleto_groups.values():
-                    if g["dt"] is None or g["date"] == tx["date"]:
-                        continue
-                    if abs(g["sum"] - tx_amt) > 0.015:
-                        continue
-                    day_diff = abs((tx_dt - g["dt"]).days)
-                    if day_diff > 15:
-                        continue
-                    if any(i in claimed_indices or i in proposed_indices for i in g["indices"]):
-                        continue
-                    kw_score = sum(50 for tok in tokens if tok in g["norm_text"])
-                    diff_day_boletos.append((kw_score, -day_diff, g))
+            for g in boleto_groups.values():
+                if g["date"] == tx["date"]:
+                    continue
+                if abs(g["sum"] - tx_amt) > 0.015:
+                    continue
+                if any(i in claimed_indices or i in proposed_indices for i in g["indices"]):
+                    continue
+                day_diff = abs((tx_dt - g["dt"]).days) if (tx_dt is not None and g["dt"] is not None) else 999
+                kw_score = sum(50 for tok in tokens if tok in g["norm_text"])
+                diff_day_boletos.append((kw_score, -day_diff, g))
 
             if diff_day_boletos:
                 diff_day_boletos.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -390,22 +415,17 @@ def process_condominio_reconciliation(
                 )
                 continue
 
-            # --- Tier 3B (PROPOSAL): 1:1 Exact Amount on DIFFERENT Date (±10 days) ---
+            # --- Tier 3B (PROPOSAL): 1:1 Exact Amount on ANY Different Date ---
             diff_day_single: List[Tuple[int, int, int]] = []
-            if tx_dt is not None:
-                for idx, r in enumerate(cons_rows):
-                    if idx in claimed_indices or idx in proposed_indices:
-                        continue
-                    if abs(cons_amounts[idx] - tx_amt) > 0.015:
-                        continue
-                    c_dt = cons_dates[idx]
-                    if c_dt is None:
-                        continue
-                    day_diff = abs((tx_dt - c_dt).days)
-                    if day_diff > 10:
-                        continue
-                    sc = _history_score(r["history"], tx_hist, tokens)
-                    diff_day_single.append((sc, -day_diff, idx))
+            for idx, r in enumerate(cons_rows):
+                if idx in claimed_indices or idx in proposed_indices:
+                    continue
+                if abs(cons_amounts[idx] - tx_amt) > 0.015:
+                    continue
+                c_dt = cons_dates[idx]
+                day_diff = abs((tx_dt - c_dt).days) if (tx_dt is not None and c_dt is not None) else 999
+                sc = _history_score(r["history"], tx_hist, tokens)
+                diff_day_single.append((sc, -day_diff, idx))
 
             if diff_day_single:
                 diff_day_single.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -436,28 +456,25 @@ def process_condominio_reconciliation(
                 )
                 continue
 
-            # --- Tier 3C (PROPOSAL): Multi-entry combination (2–3 rows) on different/same date (±10 days) ---
+            # --- Tier 3C (PROPOSAL): Multi-entry combination (2–3 rows) across ALL dates ---
             combo_found: Optional[List[int]] = None
-            if tx_dt is not None and abs(tx_amt) >= 1.0:
-                same_sign_cands: List[Tuple[int, int, int]] = []  # (score, idx, cents)
+            if abs(tx_amt) >= 1.0:
+                same_sign_cands: List[Tuple[int, int, int, int]] = []  # (score, -day_diff, idx, cents)
                 for idx, r in enumerate(cons_rows):
                     if idx in claimed_indices or idx in proposed_indices:
-                        continue
-                    c_dt = cons_dates[idx]
-                    if c_dt is None:
-                        continue
-                    if abs((tx_dt - c_dt).days) > 10:
                         continue
                     c_val = cons_cents[idx]
                     # Only combine same-sign items strictly smaller in magnitude than target
                     if (tx_cents > 0 and 0 < c_val < tx_cents) or (tx_cents < 0 and tx_cents < c_val < 0):
+                        c_dt = cons_dates[idx]
+                        day_diff = abs((tx_dt - c_dt).days) if (tx_dt is not None and c_dt is not None) else 999
                         sc = _history_score(r["history"], tx_hist, tokens)
-                        same_sign_cands.append((sc, idx, c_val))
-                # Prioritize candidates mentioning the condo first
-                same_sign_cands.sort(key=lambda x: x[0], reverse=True)
+                        same_sign_cands.append((sc, -day_diff, idx, c_val))
+                # Prioritize candidates mentioning the condo first, then closest dates
+                same_sign_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
                 combo_found = _find_subset_combination(
                     tx_cents,
-                    [(idx, c_val) for _, idx, c_val in same_sign_cands],
+                    [(idx, c_val) for _, _, idx, c_val in same_sign_cands],
                     max_items=3,
                 )
 
