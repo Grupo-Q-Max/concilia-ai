@@ -1269,7 +1269,10 @@ async def upload_and_process_ledger(
         summary = reconcile_result["summary"]
         
         # 4. Save into Database
+        from datetime import timedelta as _td
         user_id = auth_user["id"]
+        now_utc_dt = _utc_now()
+        job_expires_iso = _fmt_utc_iso(now_utc_dt + _td(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS))
 
         conn = get_connection()
         with conn:
@@ -1277,8 +1280,9 @@ async def upload_and_process_ledger(
             INSERT INTO jobs (
                 id, filename, file_path, created_at, company_name, cnpj, period, account_code,
                 initial_balance, final_reported_balance, total_credits, total_debits,
-                period_net_movement, status, account_type, math_validation_status, math_explanation, metadata_json, user_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                period_net_movement, status, account_type, math_validation_status, math_explanation, metadata_json, user_id,
+                expires_at, extensions_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 job_id,
                 filename,
@@ -1305,7 +1309,9 @@ async def upload_and_process_ledger(
                     },
                     ensure_ascii=False
                 ),
-                user_id
+                user_id,
+                job_expires_iso,
+                0
             ))
             
             for t in transactions:
@@ -1406,17 +1412,95 @@ async def upload_and_process_ledger(
         if not committed:
             saved_path.unlink(missing_ok=True)
 
+def _enrich_retention_fields(row_dict: Dict[str, Any], now_dt: datetime) -> Dict[str, Any]:
+    from datetime import timedelta as _td
+    exp_raw = row_dict.get("expires_at") or ""
+    if exp_raw:
+        exp_dt = _parse_utc_iso(exp_raw)
+    else:
+        exp_dt = now_dt + _td(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS)
+        exp_raw = _fmt_utc_iso(exp_dt)
+    rem_sec = max(0.0, (exp_dt - now_dt).total_seconds())
+    row_dict["expires_at"] = exp_raw
+    row_dict["extensions_count"] = int(row_dict.get("extensions_count") or 0)
+    row_dict["hours_remaining"] = round(rem_sec / 3600.0, 1)
+    row_dict["days_remaining"] = int(rem_sec // 86400)
+    return row_dict
+
+
 @router.get("/jobs")
 def list_jobs(authorization: Optional[str] = Header(None)):
     from app.auth import get_current_user
+    from datetime import timedelta as _td
     user = get_current_user(authorization)
+    now_dt = _utc_now()
+    now_iso = _fmt_utc_iso(now_dt)
+    default_exp_iso = _fmt_utc_iso(now_dt + _td(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS))
     conn = get_connection()
     try:
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE jobs SET expires_at = ? WHERE (expires_at IS NULL OR expires_at = '')",
+                    (default_exp_iso,),
+                )
+                conn.execute(
+                    "DELETE FROM jobs WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
+                    (now_iso,),
+                )
+        except Exception:
+            pass
         rows = conn.execute(
-            "SELECT * FROM jobs WHERE user_id = ? ORDER BY created_at DESC",
-            (user["id"],)
+            "SELECT * FROM jobs WHERE user_id = ? AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?) ORDER BY created_at DESC",
+            (user["id"], now_iso),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [_enrich_retention_fields(dict(r), now_dt) for r in rows]
+    finally:
+        conn.close()
+
+
+@router.post("/jobs/{job_id}/extend")
+def extend_job_retention_endpoint(
+    job_id: str,
+    body: Optional[Dict[str, Any]] = None,
+    authorization: Optional[str] = Header(None),
+):
+    """Prorroga o prazo de retenção de um Razão salvo (padrão +3 dias)."""
+    from app.auth import get_current_user, assert_job_owner
+    from datetime import timedelta as _td
+    auth_u = get_current_user(authorization)
+    now_dt = _utc_now()
+
+    req_days = DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS
+    if body and body.get("days") is not None:
+        try:
+            req_days = max(1, min(30, int(body.get("days"))))
+        except (ValueError, TypeError):
+            req_days = DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS
+
+    conn = get_connection()
+    try:
+        assert_job_owner(conn, job_id, auth_u)
+        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Arquivo de razão não encontrado ou já expirado.")
+        cur_exp_raw = row["expires_at"] if "expires_at" in row.keys() else None
+        cur_exp = _parse_utc_iso(cur_exp_raw) if cur_exp_raw else now_dt
+        base_dt = cur_exp if cur_exp > now_dt else now_dt
+        new_exp_iso = _fmt_utc_iso(base_dt + _td(days=req_days))
+        cur_ext = int(row["extensions_count"] or 0) if "extensions_count" in row.keys() else 0
+        new_ext = cur_ext + 1
+
+        with conn:
+            conn.execute(
+                "UPDATE jobs SET expires_at = ?, extensions_count = ? WHERE id = ? AND user_id = ?",
+                (new_exp_iso, new_ext, job_id, auth_u["id"]),
+            )
+        updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return {
+            **_enrich_retention_fields(dict(updated), now_dt),
+            "extended_days": req_days,
+        }
     finally:
         conn.close()
 
@@ -3807,12 +3891,16 @@ async def bank_reconcile_endpoint(
             or "CONCILIADO"
         )
 
+        from datetime import timedelta as _td
+        bank_expires_iso = _fmt_utc_iso(_utc_now() + _td(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS))
+
         with conn:
             conn.execute("""
                 INSERT INTO bank_reconciliations (
                     id, job_id, user_id, company_name, bank_name, account_code, period,
-                    statement_filename, ledger_filename, status, result_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    statement_filename, ledger_filename, status, result_json, created_at,
+                    expires_at, extensions_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 reconcile_id,
                 job_id,
@@ -3825,7 +3913,9 @@ async def bank_reconcile_endpoint(
                 led_filename or "razao.xlsx",
                 status_str,
                 json.dumps(result, default=str, ensure_ascii=False),
-                now_iso
+                now_iso,
+                bank_expires_iso,
+                0
             ))
 
         return result
@@ -3844,18 +3934,112 @@ async def bank_reconcile_endpoint(
 @router.get("/bank/reconciliations")
 def list_bank_reconciliations(authorization: Optional[str] = Header(None)):
     from app.auth import get_current_user
+    from datetime import timedelta as _td
+    auth_u = get_current_user(authorization)
+    now_dt = _utc_now()
+    now_iso = _fmt_utc_iso(now_dt)
+    default_exp_iso = _fmt_utc_iso(now_dt + _td(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS))
+    conn = get_connection()
+    try:
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE bank_reconciliations SET expires_at = ? WHERE (expires_at IS NULL OR expires_at = '')",
+                    (default_exp_iso,),
+                )
+                conn.execute(
+                    "DELETE FROM bank_reconciliations WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
+                    (now_iso,),
+                )
+        except Exception:
+            pass
+        rows = conn.execute("""
+            SELECT id, job_id, user_id, company_name, bank_name, account_code, period,
+                   statement_filename, ledger_filename, status, created_at,
+                   expires_at, extensions_count
+            FROM bank_reconciliations
+            WHERE user_id = ? AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)
+            ORDER BY created_at DESC
+            LIMIT 50
+        """, (auth_u["id"], now_iso)).fetchall()
+        return [_enrich_retention_fields(dict(r), now_dt) for r in rows]
+    finally:
+        conn.close()
+
+
+@router.post("/bank/reconciliations/{reconcile_id}/extend")
+def extend_bank_reconciliation_endpoint(
+    reconcile_id: str,
+    body: Optional[Dict[str, Any]] = None,
+    authorization: Optional[str] = Header(None),
+):
+    """Prorroga o prazo de retenção de uma Conciliação Bancária salva (padrão +3 dias)."""
+    from app.auth import get_current_user
+    from datetime import timedelta as _td
+    auth_u = get_current_user(authorization)
+    now_dt = _utc_now()
+
+    req_days = DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS
+    if body and body.get("days") is not None:
+        try:
+            req_days = max(1, min(30, int(body.get("days"))))
+        except (ValueError, TypeError):
+            req_days = DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS
+
+    conn = get_connection()
+    try:
+        row = conn.execute("SELECT * FROM bank_reconciliations WHERE id = ?", (reconcile_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Conciliação bancária não encontrada ou já expirada.")
+        if row["user_id"] != auth_u["id"]:
+            raise HTTPException(403, "Acesso negado: esta conciliação pertence a outro usuário.")
+        cur_exp_raw = row["expires_at"] if "expires_at" in row.keys() else None
+        cur_exp = _parse_utc_iso(cur_exp_raw) if cur_exp_raw else now_dt
+        base_dt = cur_exp if cur_exp > now_dt else now_dt
+        new_exp_iso = _fmt_utc_iso(base_dt + _td(days=req_days))
+        cur_ext = int(row["extensions_count"] or 0) if "extensions_count" in row.keys() else 0
+        new_ext = cur_ext + 1
+
+        with conn:
+            conn.execute(
+                "UPDATE bank_reconciliations SET expires_at = ?, extensions_count = ? WHERE id = ? AND user_id = ?",
+                (new_exp_iso, new_ext, reconcile_id, auth_u["id"]),
+            )
+        updated = conn.execute(
+            """
+            SELECT id, job_id, user_id, company_name, bank_name, account_code, period,
+                   statement_filename, ledger_filename, status, created_at,
+                   expires_at, extensions_count
+            FROM bank_reconciliations WHERE id = ?
+            """,
+            (reconcile_id,),
+        ).fetchone()
+        return {
+            **_enrich_retention_fields(dict(updated), now_dt),
+            "extended_days": req_days,
+        }
+    finally:
+        conn.close()
+
+
+@router.delete("/bank/reconciliations/{reconcile_id}")
+def delete_bank_reconciliation_endpoint(
+    reconcile_id: str,
+    authorization: Optional[str] = Header(None),
+):
+    """Remove uma Conciliação Bancária salva do usuário."""
+    from app.auth import get_current_user
     auth_u = get_current_user(authorization)
     conn = get_connection()
     try:
-        rows = conn.execute("""
-            SELECT id, job_id, user_id, company_name, bank_name, account_code, period,
-                   statement_filename, ledger_filename, status, created_at
-            FROM bank_reconciliations
-            WHERE user_id = ?
-            ORDER BY created_at DESC
-            LIMIT 50
-        """, (auth_u["id"],)).fetchall()
-        return [dict(r) for r in rows]
+        row = conn.execute("SELECT id, user_id FROM bank_reconciliations WHERE id = ?", (reconcile_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Conciliação bancária não encontrada.")
+        if row["user_id"] != auth_u["id"]:
+            raise HTTPException(403, "Acesso negado: esta conciliação pertence a outro usuário.")
+        with conn:
+            conn.execute("DELETE FROM bank_reconciliations WHERE id = ? AND user_id = ?", (reconcile_id, auth_u["id"]))
+        return {"success": True, "deleted_id": reconcile_id}
     finally:
         conn.close()
 

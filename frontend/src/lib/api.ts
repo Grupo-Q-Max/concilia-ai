@@ -23,6 +23,11 @@ export interface JobData {
   math_validation_status: string;
   math_explanation?: any;
   summary: any;
+  created_at?: string;
+  expires_at?: string;
+  extensions_count?: number;
+  hours_remaining?: number;
+  days_remaining?: number;
 }
 
 export interface Transaction {
@@ -1071,6 +1076,58 @@ export async function runBankReconciliation(params: {
 export async function listBankReconciliations(): Promise<any[]> {
   const res = await authFetch(`${API_BASE}/bank/reconciliations`);
   if (!res.ok) throw new Error("Erro ao listar conciliações bancárias.");
+  return res.json();
+}
+
+export async function extendJobRetention(jobId: string, days: number = 3): Promise<any> {
+  const res = await authFetch(`${API_BASE}/jobs/${jobId}/extend`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ days }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao prorrogar prazo do razão (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function extendBankReconciliationRetention(reconcileId: string, days: number = 3): Promise<any> {
+  const res = await authFetch(`${API_BASE}/bank/reconciliations/${reconcileId}/extend`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ days }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao prorrogar prazo da conciliação bancária (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function deleteBankReconciliation(reconcileId: string): Promise<{ success: boolean; deleted_id: string }> {
+  const res = await authFetch(`${API_BASE}/bank/reconciliations/${reconcileId}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch {}
+    throw new Error(detail || `Erro ao excluir conciliação bancária (HTTP ${res.status}).`);
+  }
   return res.json();
 }
 

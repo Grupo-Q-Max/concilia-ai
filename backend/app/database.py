@@ -62,7 +62,9 @@ def ensure_schema(conn, force: bool = False):
             math_validation_status VARCHAR(50) DEFAULT 'VALID',
             math_explanation TEXT,
             metadata_json TEXT,
-            user_id VARCHAR(255)
+            user_id VARCHAR(255),
+            expires_at VARCHAR(100),
+            extensions_count INT NOT NULL DEFAULT 0
         )
     """)
 
@@ -151,7 +153,9 @@ def ensure_schema(conn, force: bool = False):
             ledger_file_path TEXT,
             status VARCHAR(50) NOT NULL DEFAULT 'CONCILIADO',
             result_json TEXT NOT NULL,
-            created_at VARCHAR(100) NOT NULL
+            created_at VARCHAR(100) NOT NULL,
+            expires_at VARCHAR(100),
+            extensions_count INT NOT NULL DEFAULT 0
         )
     """)
 
@@ -187,7 +191,11 @@ def ensure_schema(conn, force: bool = False):
     for migration in [
         "ALTER TABLE jobs ADD COLUMN account_type VARCHAR(50) DEFAULT 'PAYABLE'",
         "ALTER TABLE jobs ADD COLUMN user_id VARCHAR(255)",
-        "ALTER TABLE bank_reconciliations ADD COLUMN user_id VARCHAR(255)"
+        "ALTER TABLE jobs ADD COLUMN expires_at VARCHAR(100)",
+        "ALTER TABLE jobs ADD COLUMN extensions_count INT NOT NULL DEFAULT 0",
+        "ALTER TABLE bank_reconciliations ADD COLUMN user_id VARCHAR(255)",
+        "ALTER TABLE bank_reconciliations ADD COLUMN expires_at VARCHAR(100)",
+        "ALTER TABLE bank_reconciliations ADD COLUMN extensions_count INT NOT NULL DEFAULT 0"
     ]:
         try:
             conn.execute(migration)

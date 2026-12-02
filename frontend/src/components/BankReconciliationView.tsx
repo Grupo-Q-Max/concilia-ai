@@ -21,7 +21,9 @@ import {
   ChevronDown,
   Layers,
   RotateCcw,
-  X
+  X,
+  Clock,
+  CalendarPlus
 } from "lucide-react";
 import {
   BankReconciliationReport,
@@ -33,6 +35,8 @@ import {
   downloadBankReconciliationExcel,
   listBankReconciliations,
   getBankReconciliation,
+  extendBankReconciliationRetention,
+  deleteBankReconciliation,
   processElyonBankFiles,
   exportElyonExcel,
   processAssociacoesBankFiles,
@@ -305,19 +309,47 @@ export default function BankReconciliationView({
   const [convertFiles, setConvertFiles] = useState<File[]>([]);
   const [convertBusy, setConvertBusy] = useState(false);
 
-  // History state
+  // History state (3-day retention + extendable)
   const [historyList, setHistoryList] = useState<any[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [activeHistoryId, setActiveHistoryId] = useState<string>("");
+  const [extendingHistory, setExtendingHistory] = useState(false);
+  const [deletingHistory, setDeletingHistory] = useState(false);
 
   // Movements filter & search
   const [searchMov, setSearchMov] = useState("");
   const [filterRes, setFilterRes] = useState<"ALL" | "OK" | "OK*" | "PENDENTE">("ALL");
 
   useEffect(() => {
+    void loadHistory();
+  }, []);
+
+  useEffect(() => {
     if (tab === "history") {
       void loadHistory();
     }
   }, [tab]);
+
+  const formatExpiryFull = (iso?: string): string => {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleString("pt-BR", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  };
+
+  const formatRemainingShort = (item: { days_remaining?: number; hours_remaining?: number }): string => {
+    const hrs = Math.max(0, Number(item?.hours_remaining) || 0);
+    const days = Math.max(0, Number(item?.days_remaining) || 0);
+    if (hrs <= 0) return "Expira em breve";
+    if (days >= 1) return `Expira em ${days}d (${Math.round(hrs)}h)`;
+    return `Expira em ${Math.max(1, Math.round(hrs))}h`;
+  };
 
   const loadHistory = async () => {
     setLoadingHistory(true);
@@ -330,6 +362,62 @@ export default function BankReconciliationView({
       setLoadingHistory(false);
     }
   };
+
+  const handleSelectSavedBankRec = async (id: string) => {
+    setActiveHistoryId(id);
+    if (!id) {
+      setReport(null);
+      return;
+    }
+    setLoading(true);
+    setError("");
+    try {
+      const data = await getBankReconciliation(id);
+      setReport(data);
+      setTab("reconcile");
+    } catch (err: any) {
+      setError(err?.message || "Erro ao carregar conciliação salva.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleExtendSelectedBankRec = async (days: number = 3) => {
+    if (!activeHistoryId) return;
+    setExtendingHistory(true);
+    setError("");
+    try {
+      const updated = await extendBankReconciliationRetention(activeHistoryId, days);
+      setHistoryList((prev) => prev.map((h) => (h.id === activeHistoryId ? { ...h, ...updated } : h)));
+      setSuccessMsg(
+        `Prazo prorrogado em +${updated.extended_days || days} dias! Conciliação salva até ${formatExpiryFull(updated.expires_at)}.`
+      );
+    } catch (err: any) {
+      setError(err?.message || "Erro ao prorrogar o prazo da conciliação bancária.");
+    } finally {
+      setExtendingHistory(false);
+    }
+  };
+
+  const handleDeleteSelectedBankRec = async () => {
+    if (!activeHistoryId) return;
+    if (!window.confirm("Tem certeza que deseja excluir esta conciliação bancária salva?")) return;
+    setDeletingHistory(true);
+    setError("");
+    try {
+      await deleteBankReconciliation(activeHistoryId);
+      setHistoryList((prev) => prev.filter((h) => h.id !== activeHistoryId));
+      setActiveHistoryId("");
+      setReport(null);
+      setSuccessMsg("Conciliação bancária excluída com sucesso.");
+    } catch (err: any) {
+      setError(err?.message || "Erro ao excluir conciliação bancária.");
+    } finally {
+      setDeletingHistory(false);
+    }
+  };
+
+  const activeSavedBankRec = historyList.find((h) => h.id === activeHistoryId) || null;
 
   const handleRunReconciliation = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -355,7 +443,12 @@ export default function BankReconciliationView({
         companyName: companyName || activeJobCompanyName || "EMPRESA"
       });
       setReport(res);
-      setSuccessMsg("Conferência bancária concluída com sucesso!");
+      const savedId = (res as any)?.id || (res as any)?.reconcile_id;
+      if (savedId) {
+        setActiveHistoryId(String(savedId));
+      }
+      void loadHistory();
+      setSuccessMsg("Conferência bancária concluída com sucesso! Salva automaticamente por 3 dias.");
     } catch (err: any) {
       setError(err.message || "Erro ao processar conciliação bancária.");
     } finally {
@@ -664,6 +757,91 @@ export default function BankReconciliationView({
 
   return (
     <div className="space-y-6">
+      {/* BARRA DE CONCILIAÇÕES BANCÁRIAS SALVAS (RETENÇÃO DE 3 DIAS + PRORROGAÇÃO) */}
+      <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 shadow-sm flex flex-wrap items-center gap-2.5">
+        <label
+          htmlFor="bank-rec-selector"
+          className="text-xs font-bold text-slate-700 whitespace-nowrap flex items-center space-x-1.5"
+        >
+          <Clock className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+          <span>Arquivo selecionado</span>
+        </label>
+
+        <select
+          id="bank-rec-selector"
+          value={activeHistoryId}
+          disabled={loading || loadingHistory || deletingHistory}
+          onChange={(e) => void handleSelectSavedBankRec(e.target.value)}
+          className="flex-1 min-w-[220px] max-w-2xl border border-slate-300 rounded-lg px-3 py-1.5 text-xs sm:text-sm bg-slate-50 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+        >
+          <option value="">
+            {loadingHistory
+              ? "Carregando conciliações salvas..."
+              : historyList.length === 0
+              ? "Nenhuma conciliação salva (retidas automaticamente por 3 dias)"
+              : "+ Nova conciliação (anexar outro extrato/razão)"}
+          </option>
+          {historyList.map((h) => (
+            <option key={h.id} value={h.id}>
+              {h.company_name || "Empresa"} — {h.statement_filename || "Extrato"} ({h.bank_name || "Banco"}) •{" "}
+              {h.created_at ? new Date(h.created_at).toLocaleString("pt-BR") : ""} • {formatRemainingShort(h)}
+            </option>
+          ))}
+        </select>
+
+        <span className="text-xs text-slate-500 whitespace-nowrap">
+          {historyList.length} arquivo(s)
+        </span>
+
+        {activeSavedBankRec && (
+          <span
+            title={`Salvo até ${formatExpiryFull(activeSavedBankRec.expires_at)}${
+              (activeSavedBankRec.extensions_count || 0) > 0
+                ? ` • Prorrogado ${activeSavedBankRec.extensions_count}x`
+                : ""
+            }`}
+            className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-bold whitespace-nowrap ${
+              (activeSavedBankRec.hours_remaining ?? 72) <= 24
+                ? "bg-amber-100 text-amber-800 border border-amber-300"
+                : "bg-blue-50 text-blue-700 border border-blue-200"
+            }`}
+          >
+            <Clock className="w-3 h-3 shrink-0" />
+            <span>{formatRemainingShort(activeSavedBankRec)}</span>
+          </span>
+        )}
+
+        <div className="flex items-center gap-2 ml-auto">
+          <button
+            type="button"
+            disabled={!activeHistoryId || extendingHistory || loading || deletingHistory}
+            onClick={() => void handleExtendSelectedBankRec(3)}
+            title={
+              activeSavedBankRec
+                ? `Expira em ${formatExpiryFull(activeSavedBankRec.expires_at)}. Clique para prorrogar +3 dias.`
+                : "Selecione uma conciliação salva para prorrogar o prazo"
+            }
+            className="inline-flex items-center space-x-1.5 border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg px-3 py-1.5 text-xs font-bold disabled:opacity-40 whitespace-nowrap transition"
+          >
+            {extendingHistory ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : (
+              <CalendarPlus className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>Prorrogar prazo (+3 dias)</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!activeHistoryId || deletingHistory || loading}
+            onClick={() => void handleDeleteSelectedBankRec()}
+            className="border border-red-200 text-red-700 hover:bg-red-50 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40 whitespace-nowrap transition"
+          >
+            {deletingHistory ? "Excluindo..." : "Excluir selecionado"}
+          </button>
+        </div>
+      </div>
+
       {/* Top Banner */}
       <div className="rounded-2xl border border-blue-100 bg-gradient-to-r from-blue-900 to-indigo-900 p-6 text-white shadow-md">
         <div className="flex flex-wrap items-center justify-between gap-4">

@@ -26,8 +26,29 @@ import { UploadModal } from "@/components/UploadModal";
 import { SettingsModal } from "@/components/SettingsModal";
 import LoginView from "@/components/LoginView";
 import { UserManagementModal } from "@/components/UserManagementModal";
-import { api, deleteHistory, getStoredAuthUser, getStoredAuthToken, clearStoredAuth, getMe, AuthUser } from "@/lib/api";
-import { Loader2, AlertCircle, FileSpreadsheet, History as HistoryIcon } from "lucide-react";
+import { api, deleteHistory, extendJobRetention, getStoredAuthUser, getStoredAuthToken, clearStoredAuth, getMe, AuthUser } from "@/lib/api";
+import { Loader2, AlertCircle, FileSpreadsheet, History as HistoryIcon, Clock, CalendarPlus } from "lucide-react";
+
+function formatExpiryFull(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("pt-BR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatRemainingShort(item: { days_remaining?: number; hours_remaining?: number }): string {
+  const hrs = Math.max(0, Number(item?.hours_remaining) || 0);
+  const days = Math.max(0, Number(item?.days_remaining) || 0);
+  if (hrs <= 0) return "Expira em breve";
+  if (days >= 1) return `Expira em ${days}d (${Math.round(hrs)}h)`;
+  return `Expira em ${Math.max(1, Math.round(hrs))}h`;
+}
 
 export default function Home() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
@@ -49,6 +70,8 @@ export default function Home() {
   const [supplierSummary, setSupplierSummary] = useState<any[]>([]);
   
   const [loading, setLoading] = useState(true);
+  const [extendingJob, setExtendingJob] = useState(false);
+  const [retentionNotice, setRetentionNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Modals & responsive navigation
@@ -376,8 +399,9 @@ export default function Home() {
 
       {!isIndependentTab && (
       <div className="bg-white border-b border-slate-200 px-4 sm:px-6 py-2.5 flex flex-wrap items-center gap-2.5">
-        <label htmlFor="document-selector" className="text-xs font-bold text-slate-700 whitespace-nowrap">
-          Documento selecionado
+        <label htmlFor="document-selector" className="text-xs font-bold text-slate-700 whitespace-nowrap flex items-center gap-1.5">
+          <Clock className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+          <span>Documento selecionado</span>
         </label>
         <select
           id="document-selector"
@@ -400,17 +424,70 @@ export default function Home() {
           }}
           className="flex-1 min-w-[200px] max-w-2xl border border-slate-300 rounded-lg px-3 py-1.5 text-xs sm:text-sm bg-slate-50"
         >
-          <option value="" disabled>Nenhum documento selecionado</option>
+          <option value="" disabled>
+            {jobs.length === 0
+              ? "Nenhum documento salvo (retidos automaticamente por 3 dias)"
+              : "Nenhum documento selecionado"}
+          </option>
           {jobs.map((j) => (
             <option key={j.id} value={j.id}>
-              {j.filename} - {j.company_name} - {j.period} - {new Date(j.created_at).toLocaleString("pt-BR")}
+              {j.filename} — {j.company_name} ({j.period || "s/ período"}) • {new Date(j.created_at).toLocaleString("pt-BR")} • {formatRemainingShort(j)}
             </option>
           ))}
         </select>
         <span className="text-xs text-slate-500 whitespace-nowrap">
           {jobs.length} documento(s)
         </span>
-        <div className="flex items-center gap-2 ml-auto sm:ml-0">
+        {(() => {
+          const activeJobObj = jobs.find((j) => j.id === activeJobId);
+          if (!activeJobObj) return null;
+          return (
+            <span
+              title={`Salvo até ${formatExpiryFull(activeJobObj.expires_at)}${
+                (activeJobObj.extensions_count || 0) > 0
+                  ? ` • Prorrogado ${activeJobObj.extensions_count}x`
+                  : ""
+              }`}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold whitespace-nowrap ${
+                (activeJobObj.hours_remaining ?? 72) <= 24
+                  ? "bg-amber-100 text-amber-800 border border-amber-300"
+                  : "bg-blue-50 text-blue-700 border border-blue-200"
+              }`}
+            >
+              <Clock className="w-3 h-3 shrink-0" />
+              <span>{formatRemainingShort(activeJobObj)}</span>
+            </span>
+          );
+        })()}
+        <div className="flex items-center gap-2 ml-auto">
+          <button
+            type="button"
+            disabled={loading || deleting || extendingJob || !activeJobId}
+            onClick={async () => {
+              if (!activeJobId) return;
+              setExtendingJob(true);
+              setRetentionNotice(null);
+              try {
+                const updated = await extendJobRetention(activeJobId, 3);
+                setJobs((prev) => prev.map((j) => (j.id === activeJobId ? { ...j, ...updated } : j)));
+                setRetentionNotice(`Prazo prorrogado em +3 dias! Salvo até ${formatExpiryFull(updated.expires_at)}.`);
+                setTimeout(() => setRetentionNotice(null), 5000);
+              } catch (err: any) {
+                setError(err?.message || "Erro ao prorrogar o prazo do documento.");
+              } finally {
+                setExtendingJob(false);
+              }
+            }}
+            title="Prorrogar prazo de retenção deste documento em +3 dias"
+            className="inline-flex items-center gap-1.5 border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg px-3 py-1.5 text-xs font-bold disabled:opacity-40 whitespace-nowrap transition"
+          >
+            {extendingJob ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : (
+              <CalendarPlus className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>Prorrogar prazo (+3 dias)</span>
+          </button>
           <button
             disabled={loading || deleting || !activeJobId}
             onClick={() => removeHistory(activeJobId || undefined)}
@@ -426,6 +503,11 @@ export default function Home() {
             Limpar histórico
           </button>
         </div>
+        {retentionNotice && (
+          <div className="w-full text-xs font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5">
+            {retentionNotice}
+          </div>
+        )}
       </div>
       )}
 
