@@ -102,6 +102,83 @@ def categorize_bank_transaction(history: str, amount: Decimal) -> str:
         return "PAGAMENTO_FORNECEDOR"
 
 
+_RAPID_OCR_ENGINE = None
+
+
+def _ocr_pdf_to_lines(pdf_path: str, dpi: int = 250) -> List[str]:
+    """
+    Renders PDF pages via pypdfium2 and extracts table-aligned text lines using RapidOCR (ONNX).
+    Handles vector-outlined PDFs (e.g. Itaú BBA) and scanned image PDFs without external OS binaries.
+    """
+    global _RAPID_OCR_ENGINE
+    try:
+        import numpy as np
+        import pypdfium2 as pdfium
+        from rapidocr_onnxruntime import RapidOCR
+    except Exception:
+        return []
+
+    if _RAPID_OCR_ENGINE is None:
+        _RAPID_OCR_ENGINE = RapidOCR()
+
+    out_lines: List[str] = []
+    scale = dpi / 72.0
+    doc = pdfium.PdfDocument(pdf_path)
+    try:
+        for page_idx in range(len(doc)):
+            page = doc[page_idx]
+            try:
+                bitmap = page.render(scale=scale)
+                pil_img = bitmap.to_pil()
+                img_np = np.array(pil_img)
+            finally:
+                page.close()
+
+            result, _ = _RAPID_OCR_ENGINE(img_np)
+            if not result:
+                continue
+
+            # Collect (y_center, x_left, height, text) for each OCR box
+            boxes: List[Tuple[float, float, float, str]] = []
+            for item in result:
+                pts, text = item[0], str(item[1] or "").strip()
+                if not text:
+                    continue
+                ys = [p[1] for p in pts]
+                xs = [p[0] for p in pts]
+                y_mid = (min(ys) + max(ys)) / 2.0
+                h = max(10.0, max(ys) - min(ys))
+                boxes.append((y_mid, min(xs), h, text))
+
+            if not boxes:
+                continue
+
+            # Sort top-to-bottom, then cluster into visual rows
+            boxes.sort(key=lambda b: (b[0], b[1]))
+            rows: List[List[Tuple[float, float, float, str]]] = []
+            for box in boxes:
+                if not rows:
+                    rows.append([box])
+                    continue
+                cur_row = rows[-1]
+                avg_y = sum(b[0] for b in cur_row) / len(cur_row)
+                avg_h = sum(b[2] for b in cur_row) / len(cur_row)
+                if abs(box[0] - avg_y) <= max(10.0, avg_h * 0.65):
+                    cur_row.append(box)
+                else:
+                    rows.append([box])
+
+            for row in rows:
+                row.sort(key=lambda b: b[1])
+                line_text = " ".join(b[3] for b in row).strip()
+                if line_text:
+                    out_lines.append(line_text)
+    finally:
+        doc.close()
+
+    return out_lines
+
+
 def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
     """
     Parses a Brazilian bank statement in PDF format using pdfplumber and layout analysis.
@@ -148,8 +225,15 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
 
     full_text = "\n".join(text_pages)
     if len(full_text.strip()) < 30:
+        # Fallback automático com OCR para PDFs com fonte em curvas vetoriais (ex.: Itaú BBA) ou escaneados
+        ocr_lines = _ocr_pdf_to_lines(pdf_path)
+        if ocr_lines:
+            lines = ocr_lines
+            full_text = "\n".join(ocr_lines)
+
+    if len(full_text.strip()) < 30:
         raise ValueError(
-            "Este PDF parece ser uma imagem escaneada (sem texto selecionável). "
+            "Este PDF parece ser uma imagem escaneada ilegível (sem texto selecionável). "
             "Solicite o extrato PDF original gerado pelo Internet Banking ou envie em Excel/CSV."
         )
 

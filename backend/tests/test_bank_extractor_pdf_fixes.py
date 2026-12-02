@@ -69,7 +69,9 @@ class BankExtractorPdfFixesTests(unittest.TestCase):
         fake_pdf.__exit__.return_value = None
         fake_pdf.pages = [fake_page]
 
-        with patch("pdfplumber.open", return_value=fake_pdf):
+        with patch("pdfplumber.open", return_value=fake_pdf), patch(
+            "app.engine.bank_extractor._ocr_pdf_to_lines", return_value=[]
+        ):
             with self.assertRaises(ValueError) as ctx:
                 extract_transactions_from_pdf("scanned.pdf")
         self.assertIn("imagem escaneada", str(ctx.exception).lower())
