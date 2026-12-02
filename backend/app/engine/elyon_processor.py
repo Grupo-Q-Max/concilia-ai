@@ -253,7 +253,9 @@ def _read_all_sheets(file_path: str) -> Dict[str, List[List[Any]]]:
     if ext in (".xls", ".xlsx", ".xlsm", ".htm", ".html") and _sniff_is_html(file_path):
         return _read_html_tables(file_path)
     if ext in (".xlsx", ".xlsm"):
-        wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
+        # read_only=False evita truncamento em arquivos .xlsx (ex.: Itaú Empresas) que gravam
+        # tag <dimension ref="A1:F13"/> incorreta no XML interno da planilha.
+        wb = openpyxl.load_workbook(file_path, data_only=True, read_only=False)
         out: Dict[str, List[List[Any]]] = {}
         try:
             for name in wb.sheetnames:
@@ -419,6 +421,22 @@ _EXTRATO_SKIP_PREFIXES = (
     "subtotal",
 )
 
+_EXTRATO_STOP_SECTIONS = (
+    "ultimos lancamentos",
+    "lancamentos futuros",
+    "saldos por periodo",
+)
+
+
+def _is_extrato_stop_row(row: List[Any]) -> bool:
+    """Detects secondary sections appended after the monthly statement (e.g. Bradesco 'Últimos Lançamentos')."""
+    for cell in row[:3]:
+        if isinstance(cell, str) and cell.strip():
+            t = _norm_key(cell)
+            if any(t == s or t.startswith(s) for s in _EXTRATO_STOP_SECTIONS):
+                return True
+    return False
+
 
 def _is_extrato_non_tx_row(row: List[Any], hist_col: int = -1) -> bool:
     """Returns True for balance summary / total / internal auto-application rows that must not be summed."""
@@ -435,9 +453,14 @@ def _is_extrato_non_tx_row(row: List[Any], hist_col: int = -1) -> bool:
             continue
         if t == "saldo" or any(t.startswith(p) for p in _EXTRATO_SKIP_PREFIXES):
             return True
-        if ("aplic aut" in t or "res/apl aplic" in t or "resg aut" in t) and not any(
-            k in t for k in ("rend", "juros", "irrf", "iof")
-        ):
+        if (
+            "aplic aut" in t
+            or "res/apl aplic" in t
+            or "resg aut" in t
+            or "bb rende facil" in t
+            or "aplicacao contamax" in t
+            or "resgate contamax" in t
+        ) and not any(k in t for k in ("rend", "juros", "irrf", "iof")) or t.startswith("bb rende facil"):
             return True
     return False
 
@@ -495,7 +518,11 @@ def _extract_extrato_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         for idx in range(start_idx, len(rows)):
             row = rows[idx]
-            if not row or len(row) <= max(c_date, c_val):
+            if not row:
+                continue
+            if out and _is_extrato_stop_row(row):
+                break
+            if len(row) <= max(c_date, c_val):
                 continue
             if _is_extrato_non_tx_row(row, c_hist):
                 continue
@@ -517,7 +544,11 @@ def _extract_extrato_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         for idx in range(start_idx, len(rows)):
             row = rows[idx]
-            if not row or len(row) <= c_date:
+            if not row:
+                continue
+            if out and _is_extrato_stop_row(row):
+                break
+            if len(row) <= c_date:
                 continue
             if _is_extrato_non_tx_row(row, c_hist):
                 continue
@@ -568,6 +599,7 @@ def _extract_extrato_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
                 and any(k in c for k in ("lancamento", "historic", "descri", "moviment", "detalhe", "operacao"))
                 and "valor" not in c
                 and "saldo" not in c
+                and not c.startswith(("cod", "codigo", "num", "nr"))
             ),
             -1,
         )
@@ -575,7 +607,7 @@ def _extract_extrato_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
             (
                 i
                 for i, c in enumerate(norm_cells)
-                if c in ("d/c", "dc", "c/d", "sinal", "natureza", "tipo")
+                if c in ("d/c", "dc", "c/d", "sinal", "natureza", "tipo", "inf.", "inf", "indicador")
             ),
             -1,
         )
@@ -647,8 +679,149 @@ def _extract_extrato_rows(rows: List[List[Any]]) -> List[Dict[str, Any]]:
     return []
 
 
+_PT_MONTHS = {
+    "janeiro": 1, "fevereiro": 2, "marco": 3, "abril": 4, "maio": 5, "junho": 6,
+    "julho": 7, "agosto": 8, "setembro": 9, "outubro": 10, "novembro": 11, "dezembro": 12,
+}
+
+
+def _extract_santander_consolidado_pdf(pdf_path: str) -> Optional[List[Dict[str, Any]]]:
+    """
+    Dedicated parser for Santander PJ 'EXTRATO CONSOLIDADO INTELIGENTE' PDFs:
+    - Reads only the 'Conta Corrente -> Movimentação' section (stops at 'Saldos por Período' / 'Investimentos').
+    - Carries forward the DD/MM date across multiple transactions on the same day.
+    - Handles trailing '-' for debits, strips daily ending balance column, and skips internal ContaMax sweeps.
+    Returns None if the PDF is not in this Santander layout.
+    """
+    import pdfplumber
+
+    full_lines: List[str] = []
+    with pdfplumber.open(pdf_path) as pdf:
+        for page in pdf.pages:
+            txt = page.extract_text() or ""
+            full_lines.extend(txt.splitlines())
+
+    full_norm = _norm_key("\n".join(full_lines[:40]))
+    if "extrato consolidado inteligente" not in full_norm and not any(
+        "data" in _norm_key(l) and "movimentos" in _norm_key(l) and "saldo" in _norm_key(l)
+        for l in full_lines[:120]
+    ):
+        return None
+
+    # Detect reference year (e.g. "outubro/2026" or "01/10/2026")
+    ref_year = dt.date.today().year
+    for line in full_lines[:60]:
+        nk = _norm_key(line)
+        m_my = re.search(r"\b(" + "|".join(_PT_MONTHS.keys()) + r")\s*/\s*(\d{4})\b", nk)
+        if m_my:
+            ref_year = int(m_my.group(2))
+            break
+        m_yr = re.search(r"\b\d{2}/\d{2}/(\d{4})\b", line)
+        if m_yr:
+            ref_year = int(m_yr.group(1))
+            break
+
+    in_section = False
+    current_date: Optional[dt.date] = None
+    out: List[Dict[str, Any]] = []
+    # Matches Brazilian currency tokens at the end of the line (e.g. 13,50- or 30.000,00 or 0,00)
+    money_re = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d{3})*,\d{2})(-)?(?=\s|$)")
+
+    for raw_line in full_lines:
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            continue
+        nk = _norm_key(line)
+
+        if not in_section:
+            if "data" in nk and "descricao" in nk and "movimentos" in nk:
+                in_section = True
+            continue
+
+        # End of Conta Corrente Movimentação section
+        if (
+            nk.startswith("saldos por periodo")
+            or nk.startswith("creditos contratados")
+            or nk.startswith("investimentos")
+            or nk.startswith("contamax empresarial")
+            or nk.startswith("pacote de servicos")
+            or nk.startswith("voce e seu dinheiro")
+        ):
+            break
+
+        # Skip page headers/footers and repeated column titles inside the section
+        if (
+            nk.startswith("extrato consolidado inteligente")
+            or nk.startswith("extrato_pj_")
+            or nk.startswith("balp_")
+            or nk.startswith("pagina:")
+            or nk in ("creditos debitos", "movimentacao", "conta corrente")
+            or ("data" in nk and "descricao" in nk and "movimentos" in nk)
+            or re.match(r"^(" + "|".join(_PT_MONTHS.keys()) + r")/\d{4}$", nk)
+            or nk.startswith("saldo em ")
+        ):
+            continue
+
+        # Optional leading DD/MM (only printed on the first transaction of each day)
+        rest = line
+        m_day = re.match(r"^(\d{2})/(\d{2})(?:/(\d{2,4}))?\s+(.*)$", line)
+        if m_day:
+            d_i, mo_i = int(m_day.group(1)), int(m_day.group(2))
+            yr_i = int(m_day.group(3)) if m_day.group(3) else ref_year
+            if yr_i < 100:
+                yr_i += 2000
+            try:
+                current_date = dt.date(yr_i, mo_i, d_i)
+                rest = m_day.group(4).strip()
+            except ValueError:
+                pass
+
+        if current_date is None:
+            continue
+
+        # Extract money amounts (if 2 amounts appear at the right, the 1st is the movement and the 2nd is the daily balance)
+        matches = list(money_re.finditer(rest))
+        if not matches:
+            continue
+
+        # Check description before the first matched monetary amount
+        desc_part = _norm_key(rest[: matches[0].start()])
+        if not desc_part:
+            continue
+        if (
+            desc_part.startswith("saldo")
+            or "aplicacao contamax" in desc_part
+            or "resgate contamax" in desc_part
+        ):
+            continue
+
+        m_val = matches[0]
+        amt_str = m_val.group(1).replace(".", "").replace(",", ".")
+        is_neg = m_val.group(2) == "-"
+        try:
+            amt_dec = Decimal(amt_str)
+            if is_neg:
+                amt_dec = -amt_dec
+            amt_q = amt_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        except InvalidOperation:
+            continue
+
+        out.append({
+            "date": current_date.isoformat(),
+            "date_br": current_date.strftime("%d/%m/%Y"),
+            "amount": float(amt_q),
+            "amount_dec": amt_q,
+        })
+
+    return out
+
+
 def _extract_extrato_from_pdf(pdf_path: str) -> List[Dict[str, Any]]:
-    """Parses a bank statement PDF via app.engine.bank_extractor.parse_bank_statement_file."""
+    """Parses a bank statement PDF (Santander Consolidado Inteligente or generic bank_extractor)."""
+    santander_entries = _extract_santander_consolidado_pdf(pdf_path)
+    if santander_entries is not None:
+        return santander_entries
+
     from app.engine.bank_extractor import parse_bank_statement_file
 
     parsed = parse_bank_statement_file(pdf_path)
