@@ -1,0 +1,133 @@
+from copy import deepcopy
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+import openpyxl
+from fastapi.testclient import TestClient
+from pypdf import PdfReader
+
+from app.engine.audit_documents import audit_document
+
+
+HEADER = ["Código", "Classificação", "Descrição da conta", "Saldo Anterior", "Débito", "Crédito", "Saldo Atual"]
+BALANCED = [
+    [1, "1", "Ativo", 130, 30, 10, 150],
+    [2, "1.1", "Banco", 130, 30, 10, 150],
+    [3, "2", "Passivo", -130, 0, 0, -130],
+    [4, "2.1", "Obrigações", -60, 0, 0, -60],
+    [5, "2.2", "Patrimônio Líquido", -70, 0, 0, -70],
+    [6, "3", "Despesas", 0, 10, 0, 10],
+    [7, "3.1", "Aluguel", 0, 10, 0, 10],
+    [8, "4", "Receitas", 0, 0, 30, -30],
+    [9, "4.1", "Prestação de serviços", 0, 0, 30, -30],
+]
+
+
+def write_workbook(path: Path, sheet: str, rows: list[list]) -> None:
+    workbook = openpyxl.Workbook()
+    workbook.active.title = sheet
+    for row in rows:
+        workbook.active.append(row)
+    workbook.save(path)
+    workbook.close()
+
+
+class AuditDocumentsTest(TestCase):
+    def test_balanced_trial_balance_includes_open_result_once(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "balancete.xlsx"
+            chart = Path(directory) / "plano.xlsx"
+            write_workbook(path, "Balancete", [HEADER, *BALANCED])
+            write_workbook(chart, "Plano", [HEADER[:2], *(row[:2] for row in BALANCED)])
+
+            report = audit_document(path, chart)["reports"][0]
+
+        self.assertEqual(report["audit"]["severity"], "ok")
+        self.assertEqual(report["audit"]["findings"], [])
+        checks = {item["id"]: item for item in report["audit"]["checks"]}
+        self.assertIn("Passivo R$ 60,00 · PL R$ 70,00 · Resultado em aberto R$ 20,00", checks["equacao"]["detail"])
+        self.assertEqual(checks["partidas"]["detail"], "Débitos R$ 40,00 · Créditos R$ 40,00")
+
+    def test_balance_sheet_uses_explicit_nature_for_the_equation(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "balanco.xlsx"
+            write_workbook(path, "Balanço patrimonial", [
+                ["Classificação", "Descrição da conta", "Saldo"],
+                ["1", "Ativo", "150,00D"],
+                ["2", "Passivo", "130,00C"],
+                ["3", "Patrimônio Líquido", "20,00C"],
+            ])
+            report = audit_document(path)["reports"][0]
+
+        self.assertEqual(report["kind"], "balanco")
+        checks = {item["id"]: item for item in report["audit"]["checks"]}
+        self.assertEqual(checks["equacao"]["severity"], "ok")
+        self.assertEqual(checks["partidas"]["severity"], "atencao")
+        self.assertEqual([row["nature"] for row in report["rows"]], ["D", "C", "C"])
+
+    def test_financial_mismatches_are_critical(self):
+        rows = deepcopy(BALANCED)
+        rows[0][-1] = 151
+        rows[1][4] = 35
+        rows[1][-1] = 153
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "balancete.xlsx"
+            write_workbook(path, "Balancete", [HEADER, *rows])
+            audit = audit_document(path)["reports"][0]["audit"]
+
+        self.assertEqual(audit["severity"], "critico")
+        critical_rules = {finding["rule_id"] for finding in audit["findings"] if finding["severity"] == "critico"}
+        self.assertEqual(critical_rules, {"partidas", "niveis", "evolucao", "equacao"})
+
+    def test_flags_duplicate_wrong_group_unclassified_and_unknown_reference_codes(self):
+        rows = [*BALANCED,
+                [2, "1.2", "Banco duplicado", 0, 0, 0, 0],
+                [22, "1.3", "Banco", 0, 0, 0, 0],
+                [23, "1.4", "Despesas com transporte", 0, 0, 10, -10],
+                [24, "", "Conta sem classificação", 0, 0, 0, 0],
+                [25, "1.5.1", "Conta sem pai", 0, 0, 0, 0]]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "balancete.xlsx"
+            chart = Path(directory) / "plano.xlsx"
+            write_workbook(path, "Balancete", [HEADER, *rows])
+            write_workbook(chart, "Plano", [HEADER[:2], *(row[:2] for row in BALANCED), [23, "3.2"]])
+            audit = audit_document(path, chart)["reports"][0]["audit"]
+
+        findings = {item["detail"] for item in audit["findings"]}
+        self.assertIn("O código 2 aparece 2 vezes.", findings)
+        self.assertIn("Mesmo nome cadastrado também no(s) código(s) 22.", findings)
+        self.assertIn("A descrição indica Despesas dentro do grupo Ativo.", findings)
+        self.assertIn("Saldo credor em grupo de saldo devedor.", findings)
+        self.assertIn("Conta sem classificação contábil válida.", findings)
+        self.assertIn("A classificação pai 1.5 não consta no documento.", findings)
+        self.assertIn("O código 25 não consta no plano de contas de referência.", findings)
+        self.assertIn("O plano associa o código à classificação 3.2.", findings)
+
+    def test_upload_and_pdf_export(self):
+        from app.main import app
+
+        client = TestClient(app)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "balancete.xlsx"
+            rows = deepcopy(BALANCED)
+            rows[0][-1] = 151
+            write_workbook(path, "Balancete", [HEADER, *rows])
+            files = {"file": (path.name, path.read_bytes())}
+            self.assertEqual(client.post("/api/audit/documents", files=files).status_code, 401)
+            with patch("app.auth.get_current_user", return_value={"id": "test"}):
+                response = client.post("/api/audit/documents", files=files)
+                self.assertEqual(response.status_code, 200)
+                report = response.json()["reports"][0]
+                pdf = client.post("/api/audit/report-pdf", json={
+                    "filename": path.name, "title": report["title"],
+                    "checks": report["audit"]["checks"], "findings": report["audit"]["findings"],
+                })
+        self.assertEqual(pdf.status_code, 200)
+        self.assertEqual(pdf.headers["content-type"], "application/pdf")
+        text = " ".join(page.extract_text() for page in PdfReader(BytesIO(pdf.content)).pages)
+        self.assertIn("Relatório de auditoria contábil", text)
+        self.assertIn("Sugestão:", text)
+        self.assertIn("Equação patrimonial", text)

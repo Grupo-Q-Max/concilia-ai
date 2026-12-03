@@ -12,6 +12,7 @@ import {
   Scale,
   Landmark,
   FileSpreadsheet,
+  ClipboardCheck,
   X,
   ChevronDown,
   ChevronRight,
@@ -27,7 +28,12 @@ export type NavTab =
   | "suppliers"
   | "bank"
   | "balancete"
+  | "auditoria"
   | "history";
+
+export function isIndependentModule(tab?: NavTab) {
+  return tab === "bank" || tab === "balancete" || tab === "auditoria";
+}
 
 interface SidebarProps {
   currentTab: NavTab;
@@ -54,7 +60,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [collapsed, setCollapsed] = React.useState(false);
   const [conciliadorOpen, setConciliadorOpen] = React.useState(false);
   const isReceivable = accountType === "RECEIVABLE";
-  const isConciliadorTab = currentTab !== "bank" && currentTab !== "balancete";
+  const isConciliadorTab = !isIndependentModule(currentTab);
 
   useEffect(() => {
     try {
@@ -133,6 +139,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   // Opções separadas de Conciliação Bancária & Extratos
   const bankItems = [{ id: "bank", label: "Conciliação Bancária", icon: Landmark }];
+  const accountingItems = [
+    { id: "balancete" as const, label: "Mapa de Conciliação", icon: FileSpreadsheet, badge: "Novo" },
+    { id: "auditoria" as const, label: "Auditoria", icon: ClipboardCheck },
+  ];
 
   return (
     <>
@@ -294,28 +304,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <p className="px-3 text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">
               Fechamento Contábil
             </p>
-            <button
-              title="Mapa de Conciliação Contábil (Balancete)"
-              aria-current={currentTab === "balancete" ? "page" : undefined}
-              onClick={() => handleSelect("balancete")}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-                currentTab === "balancete"
-                  ? "bg-navy-900 text-white shadow-sm"
-                  : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-              }`}
-            >
-              <div className="flex items-center space-x-3 min-w-0">
-                <FileSpreadsheet
-                  className={`w-4 h-4 shrink-0 ${
-                    currentTab === "balancete" ? "text-blue-400" : "text-slate-500"
-                  }`}
-                />
-                <span className="nav-label truncate">Mapa de Conciliação</span>
-              </div>
-              <span className="nav-count text-[10px] px-1.5 py-0.5 rounded font-bold bg-blue-100 text-blue-800 shrink-0">
-                Novo
-              </span>
-            </button>
+            {accountingItems.map(({ id, label, icon: Icon, badge }) => (
+              <button
+                key={id}
+                title={label}
+                aria-current={currentTab === id ? "page" : undefined}
+                onClick={() => handleSelect(id)}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+                  currentTab === id ? "bg-navy-900 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                }`}
+              >
+                <div className="flex items-center space-x-3 min-w-0">
+                  <Icon className={`w-4 h-4 shrink-0 ${currentTab === id ? "text-blue-400" : "text-slate-500"}`} />
+                  <span className="nav-label truncate">{label}</span>
+                </div>
+                {badge && <span className="nav-count text-[10px] px-1.5 py-0.5 rounded font-bold bg-blue-100 text-blue-800 shrink-0">{badge}</span>}
+              </button>
+            ))}
           </div>
         </div>
 

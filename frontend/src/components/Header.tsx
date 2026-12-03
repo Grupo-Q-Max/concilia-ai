@@ -14,9 +14,10 @@ import {
   Menu,
   X,
   Landmark,
+  ClipboardCheck,
 } from "lucide-react";
 import { Appearance } from "./Appearance";
-import { NavTab } from "./Sidebar";
+import { isIndependentModule, NavTab } from "./Sidebar";
 import { api, AuthUser, OnlineUser } from "@/lib/api";
 
 interface HeaderProps {
@@ -49,8 +50,7 @@ export const Header: React.FC<HeaderProps> = ({
   onLogout,
 }) => {
   const isBankModule = activeTab === "bank";
-  const isBalanceteModule = activeTab === "balancete";
-  const isIndependentModule = isBankModule || isBalanceteModule;
+  const standalone = isIndependentModule(activeTab);
 
   return (
     <header className="bg-navy-900 text-white border-b border-navy-800 sticky top-0 z-30 shadow-md">
@@ -87,12 +87,17 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
 
           {/* Contextual Center Pill (never causes 2-line wrap on 1280px laptops) */}
-          {isIndependentModule ? (
+          {standalone ? (
             <div className="hidden md:flex items-center space-x-2 text-xs text-slate-200 bg-white/5 px-3.5 py-1.5 rounded-lg border border-white/10">
               {isBankModule ? (
                 <>
                   <Landmark className="w-3.5 h-3.5 text-blue-400" />
                   <span className="font-semibold">Módulo Bancário & Extratos</span>
+                </>
+              ) : activeTab === "auditoria" ? (
+                <>
+                  <ClipboardCheck className="w-3.5 h-3.5 text-blue-400" />
+                  <span className="font-semibold">Auditoria Contábil</span>
                 </>
               ) : (
                 <>
@@ -131,7 +136,7 @@ export const Header: React.FC<HeaderProps> = ({
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <Appearance />
 
-            {!isIndependentModule && job ? (
+            {!standalone && job ? (
               <>
                 <a
                   href={api.getExcelExportUrl(job.id)}
@@ -163,7 +168,7 @@ export const Header: React.FC<HeaderProps> = ({
               <span className="hidden md:inline">Configurações</span>
             </button>
 
-            {!isIndependentModule && (
+            {!standalone && (
               <button
                 onClick={onOpenUpload}
                 className="inline-flex items-center space-x-1.5 px-3 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition shadow hover:shadow-md whitespace-nowrap"

@@ -13,7 +13,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import List, Dict, Any, Optional, Tuple
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, BackgroundTasks, Query, Header
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from app.config import UPLOAD_DIR, EXPORT_DIR, load_settings, save_settings
 from app.database import get_connection
@@ -21,7 +21,7 @@ from app.engine.parser import parse_accounting_ledger
 from app.engine.balance_validator import audit_accounting_balance
 from app.engine.reconciler import run_reconciliation
 from app.engine.exporter import export_reconciliation_excel, export_reconciliation_pdf
-from app.schemas import JobSummaryResponse, ManualMatchRequest
+from app.schemas import AuditReportRequest, JobSummaryResponse, ManualMatchRequest
 
 from app.engine.composition import composition, money
 
@@ -4502,6 +4502,63 @@ async def bank_company_maria_do_bolo_export_excel_endpoint(
         )
     except Exception as exc:
         raise HTTPException(500, f"Erro ao exportar planilha da Maria do Bolo: {str(exc)}")
+
+
+# ==============================================================================
+# MÓDULO AUDITORIA
+# ==============================================================================
+
+@router.post("/audit/documents")
+def audit_document_endpoint(
+    file: UploadFile = File(...),
+    chart: Optional[UploadFile] = File(None),
+    authorization: Optional[str] = Header(None),
+):
+    from tempfile import TemporaryDirectory
+
+    from app.auth import get_current_user
+    from app.engine.audit_documents import AUDIT_EXTENSIONS, AuditDocumentError, audit_document
+    from app.operations_security_v5 import validate_uploaded_file_v5
+
+    get_current_user(authorization)
+    if Path(file.filename or "").suffix.lower() not in AUDIT_EXTENSIONS:
+        raise HTTPException(400, "Envie um arquivo PDF ou Excel (.xls ou .xlsx).")
+    upload = validate_uploaded_file_v5(file, allowed=AUDIT_EXTENSIONS)
+    chart_upload = validate_uploaded_file_v5(chart, allowed={".xls", ".xlsx"}) if chart else None
+    if upload["suffix"] == ".pdf":
+        header = file.file.read(1024)
+        file.file.seek(0)
+        if not header.lstrip().startswith(b"%PDF-"):
+            raise HTTPException(400, "Formato PDF inválido.")
+
+    with TemporaryDirectory(prefix="concilia-auditoria-") as directory:
+        path = Path(directory) / f"documento{upload['suffix']}"
+        with path.open("wb") as target:
+            shutil.copyfileobj(file.file, target)
+        chart_path = None
+        if chart_upload:
+            chart_path = Path(directory) / f"plano{chart_upload['suffix']}"
+            with chart_path.open("wb") as target:
+                shutil.copyfileobj(chart.file, target)
+        try:
+            return audit_document(path, chart_path)
+        except AuditDocumentError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(422, "Não foi possível ler o arquivo. Verifique se ele abre e está no formato original.") from exc
+
+
+@router.post("/audit/report-pdf")
+def audit_report_pdf_endpoint(payload: AuditReportRequest, authorization: Optional[str] = Header(None)):
+    from app.auth import get_current_user
+    from app.engine.audit_report import render_audit_report
+
+    get_current_user(authorization)
+    return Response(
+        render_audit_report(payload),
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="Relatorio_Auditoria.pdf"'},
+    )
 
 
 # ==============================================================================

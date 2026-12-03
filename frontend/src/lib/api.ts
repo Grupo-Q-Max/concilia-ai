@@ -1645,6 +1645,63 @@ export interface BalanceSheetFicha {
   documents: FichaDocument[];
 }
 
+export interface AuditReportLine {
+  description: string;
+  balance: number | null;
+  source: string;
+}
+
+export interface AuditBalanceLine extends AuditReportLine {
+  code: string;
+  classification: string;
+  group: string | null;
+  nature: "D" | "C" | null;
+  expected_nature: "D" | "C" | null;
+  status: "regular" | "divergente" | "zerado" | "indefinido";
+  reason: string | null;
+}
+
+export type AuditSeverity = "critico" | "atencao" | "ok";
+
+export interface AuditValidation {
+  severity: AuditSeverity;
+  checks: { id: string; rule: string; severity: AuditSeverity; detail: string | null }[];
+  findings: {
+    rule_id: string;
+    rule: string;
+    severity: Exclude<AuditSeverity, "ok">;
+    account: string;
+    source: string;
+    amount: number | null;
+    detail: string;
+    suggestion: string;
+  }[];
+}
+
+export type AccountingAuditReport =
+  | { kind: "balancete" | "balanco"; title: string; rows: AuditBalanceLine[]; audit: AuditValidation }
+  | { kind: "dre"; title: string; rows: (AuditReportLine & { total: number | null })[] };
+
+export async function uploadAuditDocument(file: File, chart: File | null): Promise<{ reports: AccountingAuditReport[] }> {
+  const form = new FormData();
+  form.append("file", file);
+  if (chart) form.append("chart", chart);
+  const response = await authFetch(`${API_BASE}/audit/documents`, { method: "POST", body: form });
+  return readSafeResponseV5(response, "Auditoria do documento");
+}
+
+export async function downloadAuditPdf(filename: string, title: string, audit: AuditValidation): Promise<Blob> {
+  const response = await authFetch(`${API_BASE}/audit/report-pdf`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ filename, title, checks: audit.checks, findings: audit.findings }),
+  });
+  if (!response.ok) {
+    await readSafeResponseV5(response, "Exportação do relatório de auditoria");
+  }
+  return response.blob();
+}
+
 export async function uploadBalanceSheet(file: File): Promise<{
   metadata: BalanceSheetMetadata;
   accounts: BalanceSheetAccount[];

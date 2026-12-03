@@ -3,7 +3,8 @@ CONCILIA AI - Pydantic Schemas for API
 """
 from pydantic import BaseModel, Field
 from pydantic import StrictBool
-from typing import List, Dict, Any, Optional
+from decimal import Decimal
+from typing import List, Dict, Any, Literal, Optional
 
 class JobSummaryResponse(BaseModel):
     id: str
@@ -23,6 +24,29 @@ class JobSummaryResponse(BaseModel):
     math_validation_status: str
     math_explanation: Optional[Dict[str, Any]] = None
     summary: Dict[str, Any]
+
+
+class AuditRuleResult(BaseModel):
+    rule: str
+    severity: Literal["critico", "atencao", "ok"]
+    detail: str | None = None
+
+
+class AuditFinding(BaseModel):
+    severity: Literal["critico", "atencao"]
+    rule: str
+    account: str
+    source: str
+    amount: Decimal | None = None
+    detail: str
+    suggestion: str
+
+
+class AuditReportRequest(BaseModel):
+    filename: str
+    title: str = ""
+    checks: list[AuditRuleResult]
+    findings: list[AuditFinding]
 
 class TransactionResponse(BaseModel):
     id: str

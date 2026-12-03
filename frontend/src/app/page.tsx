@@ -10,10 +10,11 @@ import {
 
 import BankReconciliationView from "@/components/BankReconciliationView";
 import BalanceSheetReconciliationView from "@/components/BalanceSheetReconciliationView";
+import AuditDocumentsView from "@/components/AuditDocumentsView";
 import SmartSuggestions from "@/components/SmartSuggestions";
 import React, { useState, useEffect } from "react";
 import { Header } from "@/components/Header";
-import { Sidebar, NavTab } from "@/components/Sidebar";
+import { isIndependentModule, Sidebar, NavTab } from "@/components/Sidebar";
 import { Dashboard } from "@/components/Dashboard";
 import { ReconciledTable } from "@/components/ReconciledTable";
 import { OpenInvoicesTable } from "@/components/OpenInvoicesTable";
@@ -108,6 +109,7 @@ export default function Home() {
       composition: "Razão • Composição",
       bank: "Conciliação Bancária",
       balancete: "Mapa de Conciliação",
+      auditoria: "Auditoria Contábil",
     };
     const label = tabLabels[currentTab] || "Painel";
     let stopped = false;
@@ -397,7 +399,7 @@ export default function Home() {
     suppliers: supplierSummary.length,
   };
 
-  const isIndependentTab = currentTab === "bank" || currentTab === "balancete";
+  const isIndependentTab = isIndependentModule(currentTab);
 
   if (!authChecked) {
     return (
@@ -608,6 +610,7 @@ export default function Home() {
             />
           )}
           {currentTab === "balancete" && <BalanceSheetReconciliationView />}
+          {currentTab === "auditoria" && <AuditDocumentsView />}
 
           {!isIndependentTab && !loading && !error && activeJobId && jobSummary?.job?.id === activeJobId && (
             <div className="flex justify-end mb-4">
