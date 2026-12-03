@@ -1,11 +1,12 @@
 import re
 import unicodedata
 import warnings
+from collections import defaultdict
 from decimal import Decimal
 from datetime import datetime, date
 import pandas as pd
 from app.engine.parser import universal_read_spreadsheet, parse_currency
-from app.engine.extractor import extract_transaction_info, extract_fallback_number
+from app.engine.extractor import clean_supplier_name, extract_transaction_info, extract_fallback_number
 
 
 def norm(v):
@@ -61,7 +62,10 @@ def detect_column_mapping(norm_cells):
     has_date = any(c in ('data', 'emissao', 'dt', 'data emissao', 'dt emissao', 'vencimento') for c in norm_cells)
     has_hist = any(c in ('historico', 'descricao', 'hist', 'detalhe', 'complemento') for c in norm_cells)
     has_doc_or_nf = any(c in ('nota', 'nf', 'numero', 'nota fiscal', 'titulo', 'documento', 'doc', 'fornecedor') for c in norm_cells)
-    has_amount = any(c in ('valor', 'debito', 'credito', 'saldo', 'total', 'debito/valor', 'saldo anterior', 'valor nominal', 'formula') for c in norm_cells)
+    has_amount = any(c in ('valor', 'debito', 'credito', 'saldo', 'total', 'debito/valor', 'saldo anterior',
+                           'valor nominal', 'formula', 'saldo em aberto', 'valor em aberto', 'creditos a pagar',
+                           'debitos a receber', 'pagamento', 'pagamentos', 'recebimento', 'recebimentos',
+                           'pagamentos ou recebimentos') for c in norm_cells)
 
     if (has_date and has_hist) or (has_date and has_doc_or_nf) or (has_date and has_amount) or (has_hist and has_amount) or (has_doc_or_nf and has_amount):
         m = {'type': 'table'}
@@ -74,10 +78,16 @@ def detect_column_mapping(norm_cells):
                 m['history'] = idx
             elif c in ('nota', 'nf', 'numero', 'nota fiscal', 'titulo') and 'nf' not in m:
                 m['nf'] = idx
-            elif c in ('debito', 'deb', 'debitos') and 'debit' not in m:
+            elif re.search(r'\b(?:nf|nota fiscal)\b', c) and re.search(r'\b(?:fornecedor(?:es)?|cliente(?:s)?)\b', c) and 'nf_supplier' not in m:
+                m['nf_supplier'] = idx
+            elif c in ('debito', 'deb', 'debitos', 'debitos a receber') and 'debit' not in m:
                 m['debit'] = idx
-            elif c in ('credito', 'cred', 'creditos') and 'credit' not in m:
+            elif c in ('credito', 'cred', 'creditos', 'creditos a pagar') and 'credit' not in m:
                 m['credit'] = idx
+            elif c in ('pagamento', 'pagamentos', 'recebimento', 'recebimentos', 'pagamentos ou recebimentos') and 'settlement' not in m:
+                m['settlement'] = idx
+            elif c in ('saldo em aberto', 'valor em aberto') and 'open_amount' not in m:
+                m['open_amount'] = idx
             elif c in ('valor', 'debito/valor', 'saldo', 'saldo anterior', 'valor nominal', 'formula') and 'value' not in m:
                 m['value'] = idx
             elif c in ('fornecedor', 'razao social', 'nome') and 'supplier' not in m:
@@ -168,6 +178,33 @@ def infer_headerless_mapping(df):
     return None
 
 
+def _net_opening_movements(rows):
+    groups = defaultdict(list)
+    for index, row in enumerate(rows):
+        nf = row["extracted_nf"]
+        if re.fullmatch(r"\d+(?:\.0+)?", nf):
+            nf = str(int(nf.partition(".")[0]))
+        supplier = clean_supplier_name(row["extracted_supplier"])
+        if nf and nf not in ("S/N", "0") and supplier:
+            groups[(nf, supplier)].append(index)
+
+    replacements = {}
+    consumed = set()
+    for indices in groups.values():
+        if len(indices) < 2:
+            continue
+        items = [rows[i] for i in indices]
+        opened = sum(Decimal(item["open_amount"]) for item in items)
+        settled = sum(Decimal(item["settlement_amount"]) for item in items)
+        if not opened or not settled:
+            continue
+        title = next(item for item in items if Decimal(item["open_amount"]))
+        replacements[indices[0]] = {**title, "open_amount": str(opened), "settlement_amount": str(settled),
+                                    "value": str(sum(Decimal(item["value"]) for item in items))}
+        consumed.update(indices[1:])
+    return [replacements.get(i, row) for i, row in enumerate(rows) if i not in consumed]
+
+
 def read_opening(path, initial=None, column_mapping=None, header_row=None, account_type="PAYABLE"):
     dfs = []
     try:
@@ -191,6 +228,10 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
         dfs.append(('default', base_df))
 
     best_rows = []
+    explicit_opening = bool(column_mapping and "open_amount" in column_mapping)
+    opening_sign = 1 if account_type == "RECEIVABLE" else -1
+    if explicit_opening and "settlement" in column_mapping and str(column_mapping["open_amount"]) == str(column_mapping["settlement"]):
+        raise ValueError("Mapeie o saldo em aberto e os pagamentos ou recebimentos em colunas diferentes.")
 
     for sheet_name, df in dfs:
         rows = []
@@ -255,13 +296,16 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
                 raw_doc = cells[cmap['doc']] if cmap.get('doc') is not None and cmap['doc'] < len(cells) else ''
                 raw_nf = cells[cmap['nf']] if cmap.get('nf') is not None and cmap['nf'] < len(cells) else ''
                 raw_sup = cells[cmap['supplier']] if cmap.get('supplier') is not None and cmap['supplier'] < len(cells) else ''
+                raw_combined = cells[cmap['nf_supplier']] if cmap.get('nf_supplier') is not None and cmap['nf_supplier'] < len(cells) else ''
                 raw_nat = norm(cells[cmap['nature']]) if cmap.get('nature') is not None and cmap['nature'] < len(cells) else ''
 
                 raw_val = cells[cmap['value']] if cmap.get('value') is not None and cmap['value'] < len(cells) else ''
                 raw_deb = cells[cmap['debit']] if cmap.get('debit') is not None and cmap['debit'] < len(cells) else ''
                 raw_cred = cells[cmap['credit']] if cmap.get('credit') is not None and cmap['credit'] < len(cells) else ''
+                raw_open = cells[cmap['open_amount']] if cmap.get('open_amount') is not None and cmap['open_amount'] < len(cells) else ''
+                raw_settlement = cells[cmap['settlement']] if cmap.get('settlement') is not None and cmap['settlement'] < len(cells) else ''
 
-                if not raw_hist and not raw_val and not raw_deb and not raw_cred:
+                if not any((raw_hist, raw_val, raw_deb, raw_cred, raw_open, raw_settlement)):
                     continue
 
                 d_norm = norm(raw_date)
@@ -276,7 +320,15 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
                 sign = 0
                 final_val = Decimal('0.00')
 
-                if raw_nat in ('c', 'credito'):
+                if explicit_opening:
+                    opened = abs(parse_currency(raw_open))
+                    settled = abs(parse_currency(raw_settlement))
+                    if not opened and not settled:
+                        continue
+                    signed_amount = opening_sign * (opened - settled)
+                    final_val = abs(signed_amount)
+                    sign = -1 if signed_amount < 0 or (not signed_amount and opening_sign < 0) else 1
+                elif raw_nat in ('c', 'credito'):
                     sign = -1
                     final_val = val_cred if val_cred > 0 else (val_num if val_num > 0 else abs(val_num))
                 elif raw_nat in ('d', 'debito'):
@@ -312,21 +364,25 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
                 else:
                     continue
 
-                if final_val <= 0:
+                if final_val <= 0 and not explicit_opening:
                     continue
 
                 date_str = parse_date_safely(raw_date) or '2025-12-31'
 
-                info = extract_transaction_info(raw_hist, 'CREDIT' if sign == -1 else 'DEBIT')
+                identity_text = raw_combined or raw_hist
+                info = extract_transaction_info(identity_text, 'CREDIT' if sign == -1 else 'DEBIT')
 
                 nf_val = raw_nf if raw_nf and raw_nf.upper() != 'X' else (info.get('extracted_nf') or '')
                 if not nf_val or nf_val in ('S/N', '0'):
-                    fb = extract_fallback_number(raw_hist)
+                    fb = extract_fallback_number(identity_text)
                     if fb:
                         nf_val = fb
 
-                supplier_val = raw_sup if raw_sup else (info.get('extracted_supplier') or raw_hist)
+                supplier_val = raw_sup if raw_sup else (info.get('extracted_supplier') or identity_text)
                 supplier_cleaned = re.sub(r'^(?:ENTRADA|AQUISICAO|DEVOLUCAO|PGTO|PAGAMENTO)\s+(?:CONFORME\s+)?(?:NOTA\s+FISCAL|NF)?\s*', '', supplier_val, flags=re.I).strip()
+                if not raw_sup and (raw_combined or explicit_opening) and nf_val:
+                    reference = rf"(?:NOTA\s+FISCAL|N\.?F\.?-?E?)?\s*[:#]?\s*\b{re.escape(nf_val)}\b"
+                    supplier_cleaned = re.sub(rf"^{reference}|{reference}\s*$", "", supplier_cleaned, flags=re.I).strip(" -–|:/")
                 if not raw_sup:
                     if not supplier_cleaned or supplier_cleaned == nf_val or supplier_cleaned.isdigit() or norm(supplier_cleaned) in ('', 'sn', '0', 's/n'):
                         supplier_val = raw_hist
@@ -335,14 +391,17 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
                 else:
                     supplier_val = supplier_cleaned or raw_sup
 
-                rows.append({
+                item = {
                     'extracted_supplier': str(supplier_val),
                     'extracted_nf': str(nf_val),
                     'trans_date': date_str,
                     'history': str(raw_hist),
                     'document_number': str(raw_doc or raw_nf or ''),
                     'value': str(sign * final_val)
-                })
+                }
+                if explicit_opening:
+                    item.update(open_amount=str(opened), settlement_amount=str(settled))
+                rows.append(item)
 
         if len(rows) > len(best_rows):
             best_rows = rows
@@ -350,7 +409,7 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
     if not best_rows:
         raise ValueError('Nenhum lancamento valido encontrado na planilha complementar.')
 
-    return best_rows
+    return _net_opening_movements(best_rows) if explicit_opening else best_rows
 
 
 def inspect_opening_spreadsheet(path, custom_header_row=None):
@@ -392,7 +451,8 @@ def inspect_opening_spreadsheet(path, custom_header_row=None):
         detected = infer_headerless_mapping(base_df) or {}
 
     mapping = {}
-    for key in ('date', 'value', 'history', 'doc', 'nf', 'supplier', 'debit', 'credit', 'nature', 'amount'):
+    for key in ('date', 'value', 'history', 'doc', 'nf', 'supplier', 'debit', 'credit', 'nature', 'amount',
+                'open_amount', 'settlement', 'nf_supplier'):
         if key in detected and detected[key] is not None:
             mapping[key] = detected[key]
 
@@ -417,9 +477,20 @@ def validate_opening_spreadsheet(path, header_row, column_mapping, job_initial_b
     if not rows:
         raise ValueError('Nenhum lançamento válido encontrado com o mapeamento informado.')
 
-    total_amount = sum(abs(Decimal(r['value'])) for r in rows)
-    initial_dec = abs(Decimal(str(job_initial_balance or 0)))
-    difference = abs(initial_dec - total_amount)
+    initial_dec = Decimal(str(job_initial_balance or 0))
+    explicit_opening = bool(column_mapping and "open_amount" in column_mapping)
+    if explicit_opening:
+        total_amount = sum(Decimal(row['value']) for row in rows)
+        difference = abs(initial_dec - total_amount)
+        totals = {
+            "open_amount_total": str(sum(Decimal(row['open_amount']) for row in rows).quantize(Decimal('0.01'))),
+            "settlement_total": str(sum(Decimal(row['settlement_amount']) for row in rows).quantize(Decimal('0.01'))),
+        }
+    else:
+        total_amount = sum(abs(Decimal(row['value'])) for row in rows)
+        initial_dec = abs(initial_dec)
+        difference = abs(initial_dec - total_amount)
+        totals = {}
 
     return {
         'valid': True,
@@ -429,5 +500,6 @@ def validate_opening_spreadsheet(path, header_row, column_mapping, job_initial_b
         'difference': str(difference.quantize(Decimal('0.01'))),
         'sample': rows[:10],
         'header_row': header_row,
-        'mapping': column_mapping
+        'mapping': column_mapping,
+        **totals,
     }

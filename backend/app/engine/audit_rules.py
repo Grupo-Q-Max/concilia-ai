@@ -55,7 +55,7 @@ def validate_balance(
 
     classes = Counter(entry.classification for entry in entries if entry.classification)
     codes = Counter(entry.code for entry in entries if entry.code)
-    distinct_codes_by_name: dict[str, set[str]] = defaultdict(set)
+    accounts_by_name: dict[str, list[int]] = defaultdict(list)
     by_class = {entry.classification: i for i, entry in enumerate(entries) if entry.classification}
     children: dict[int, list[int]] = defaultdict(list)
     complete_tree = len(by_class) == len(entries)
@@ -63,8 +63,8 @@ def validate_balance(
 
     for i, (entry, row) in enumerate(zip(entries, rows)):
         cls = entry.classification
-        if entry.code:
-            distinct_codes_by_name[entry.normalized_name].add(entry.code)
+        if entry.code and entry.normalized_name:
+            accounts_by_name[entry.normalized_name].append(i)
         if not cls:
             add("grupo", "Conta sem classificação contábil válida.", row)
         if cls and not row["group"]:
@@ -110,11 +110,37 @@ def validate_balance(
                     add("evolucao", f"Saldo calculado {format_audit_amount(expected)} e saldo informado {format_audit_amount(entry.balance)}.",
                         row, critical=True, amount=difference)
 
-    for entry, row in zip(entries, rows):
-        equivalents = distinct_codes_by_name.get(entry.normalized_name, set()) - {entry.code}
-        if entry.code and equivalents:
-            codes_text = ", ".join(sorted(equivalents))
-            add("duplicidade", f"Mesmo nome cadastrado também no(s) código(s) {codes_text}.", row)
+    related_pairs = 0
+    for indices in accounts_by_name.values():
+        for i in indices:
+            entry = entries[i]
+            parents, descendants, unrelated = set(), set(), set()
+            for j in indices:
+                other = entries[j]
+                if other.code == entry.code:
+                    continue
+                if other.classification and entry.classification.startswith(other.classification + "."):
+                    parents.add(other.code)
+                elif entry.classification and other.classification.startswith(entry.classification + "."):
+                    descendants.add(other.code)
+                else:
+                    unrelated.add(other.code)
+            row = rows[i]
+            if unrelated:
+                codes_text = ", ".join(sorted(unrelated))
+                add("duplicidade", f"Mesmo nome cadastrado também no(s) código(s) {codes_text}.", row)
+            notes_for_account = []
+            if parents:
+                role = "Subconta sintética" if i in children else "Conta analítica"
+                notes_for_account.append(f"{role} com o mesmo nome da sintética {', '.join(sorted(parents))}.")
+            if descendants:
+                related_pairs += len(descendants)
+                notes_for_account.append(f"Conta sintética com o mesmo nome das subcontas {', '.join(sorted(descendants))}.")
+            if notes_for_account:
+                row["hierarchy_note"] = " ".join(notes_for_account)
+    if related_pairs:
+        notes["duplicidade"] = (f"{related_pairs} par(es) de contas homônimas na mesma hierarquia. "
+                                "Essa nomenclatura é esperada entre contas sintéticas e suas subcontas.")
 
     if chart is None:
         add("plano", "A existência dos códigos exige o plano de contas de referência.",
@@ -151,6 +177,7 @@ def validate_balance(
     else:
         add("partidas", "Faltam movimentos ou uma hierarquia completa para somar os débitos e créditos sem duplicação.")
 
+    totals = []
     roots = [i for i, entry in enumerate(entries) if "." not in entry.classification]
     groups = {rows[i]["group"] for i in roots}
     if (complete_tree and "Ativo" in groups and groups & {"Passivo", "Patrimônio Líquido"}
@@ -166,6 +193,14 @@ def validate_balance(
             equity = -_total(signed[i] for i in roots if rows[i]["group"] == "Patrimônio Líquido") - embedded_equity
             open_result = -_total(signed[i] for i in roots if rows[i]["group"] in _RESULT_GROUPS)
             expected_assets = liabilities + equity + open_result
+            totals = [
+                {"label": "Ativo", "value": assets},
+                {"label": "Passivo", "value": liabilities},
+                {"label": "Patrimônio Líquido", "value": equity},
+                {"label": "Resultado em aberto", "value": open_result},
+                {"label": "Passivo + PL + resultado", "value": expected_assets},
+                {"label": "Diferença patrimonial", "value": assets - expected_assets},
+            ]
             notes["equacao"] = (f"Ativo {format_audit_amount(assets)} · Passivo {format_audit_amount(liabilities)} "
                                  f"· PL {format_audit_amount(equity)} · Resultado em aberto {format_audit_amount(open_result)} "
                                  f"· Soma {format_audit_amount(expected_assets)}")
@@ -174,7 +209,7 @@ def validate_balance(
     else:
         add("equacao", "Faltam grupos, classificações ou saldos com natureza identificada para conferir a equação.")
 
-    return build_audit_result(RULES, findings, notes)
+    return {**build_audit_result(RULES, findings, notes), "totals": totals}
 
 
 def build_audit_result(rules: dict[str, tuple[str, str]], findings: list[dict], notes: dict[str, str]) -> dict:

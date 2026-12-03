@@ -11,7 +11,7 @@ Fluxo:
    - Movimentações de Aplic Aut Mais e tarifas bancárias vão direto para a aba "Lançamento".
    - 1º (Automático): Vínculo exato 1:1 (mesma data + mesmo valor) ou Boleto agrupado na mesma data.
    - 2º (Propostas para Aprovação): Busca em todas as datas do consolidado por boletos agrupados,
-     pares 1:1 em data diferente e combinações de 2–3 lançamentos.
+     pares 1:1 em data diferente e combinações de vários lançamentos.
    - Demais lançamentos: apontados como NÃO ENCONTRADOS no consolidado para identificação.
 4. Exporta planilha Excel formatada com:
    - Aba "Resumo"
@@ -27,6 +27,7 @@ import re
 import unicodedata
 from collections import defaultdict
 from datetime import datetime
+from math import gcd
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import openpyxl
@@ -42,6 +43,8 @@ from app.engine.elyon_processor import (
 
 
 _BOLETO_RE = re.compile(r"boleto:\s*(\d+)", re.IGNORECASE)
+_CUSTAS_RE = re.compile(r"\btar\.?\s*[/.-]?\s*custas\b|\bcustas cobranca\b")
+_CUSTAS_HISTORY = "PAGAMENTO Tar/Custas Cobrança"
 
 
 def _norm_text(s: str) -> str:
@@ -55,9 +58,7 @@ def _is_tarifa_bancaria(history: str) -> bool:
     """Identifies bank fee lines (e.g. 'Tar/Custas Cobrança', 'TAR C/C SISPAG', 'TAR TED')."""
     n = _norm_text(history)
     return (
-        "tar/custas" in n
-        or "tar custas" in n
-        or "custas cobranca" in n
+        bool(_CUSTAS_RE.search(n))
         or n.startswith("tar ")
         or n.startswith("tarifa")
         or "tarifa banc" in n
@@ -91,8 +92,8 @@ def _aplic_aut_label(history: str) -> str:
 
 def _format_auto_extrato_history(history: str) -> str:
     h = str(history or "").strip()
-    if "custas cobranca" in _norm_text(h):
-        return "PAGAMENTO Tar/Custas Cobrança"
+    if _CUSTAS_RE.search(_norm_text(h)):
+        return _CUSTAS_HISTORY
     if _is_tarifa_bancaria(h) and not h.upper().startswith("PAGAMENTO "):
         return f"PAGAMENTO {h}"
     return h
@@ -223,6 +224,79 @@ def _find_subset_combination(
             if k is not None:
                 return [idx1, idx2, pool[k][0]]
     return None
+
+
+def _find_larger_combination(
+    target_cents: int, candidates: List[Tuple[int, int]],
+) -> Tuple[Optional[List[int]], bool]:
+    """Search ranked same-sign entries, returning whether the sparse search reached its work limit."""
+    if len(candidates) < 4:
+        return None, False
+    # Compress the search when amounts share a unit (for example, whole reais).
+    divisor = gcd(*(cents for _, cents in candidates))
+    target = abs(target_cents)
+    wanted = tuple(amount // divisor for amount in (target, target - 1, target + 1) if amount % divisor == 0)
+    if not wanted:
+        return None, False
+    values = [(idx, abs(cents) // divisor) for idx, cents in candidates]
+    combined = sum(value for _, value in values)
+    if combined in wanted:
+        return [idx for idx, _ in values], False
+    if combined < min(wanted):
+        return None, False
+
+    ceiling = max(wanted)
+    if ceiling > 8_000_000:
+        # A dense set at this scale would allocate working memory in proportion to the amount.
+        paths = {0: None}
+        steps_left = 300_000
+        for index, value in values:
+            for subtotal in tuple(paths):
+                steps_left -= 1
+                if steps_left < 0:
+                    return None, True
+                total = subtotal + value
+                if total > ceiling or total in paths:
+                    continue
+                paths[total] = (subtotal, index)
+                if total in wanted:
+                    selected = []
+                    while total:
+                        total, item = paths[total]
+                        selected.append(item)
+                    return selected[::-1], False
+        return None, False
+
+    mask = (1 << (ceiling + 1)) - 1
+    reachable = 1
+    for end, (_, value) in enumerate(values, 1):
+        reachable |= (reachable << value) & mask
+        found = next((amount for amount in wanted if (reachable >> amount) & 1), None)
+        if found is not None:
+            break
+    else:
+        return None, False
+
+    # Reconstruct against prefix states without keeping one large bitset per row.
+    selected: List[int] = []
+
+    def trace(start: int, finish: int, prefix: int, remaining: int) -> int:
+        if (prefix >> remaining) & 1:
+            return remaining
+        if finish - start == 1:
+            index, value = values[start]
+            selected.append(index)
+            return remaining - value
+        middle = (start + finish) // 2
+        midpoint = prefix
+        local_mask = (1 << (remaining + 1)) - 1
+        for pos in range(start, middle):
+            midpoint |= (midpoint << values[pos][1]) & local_mask
+        remaining = trace(middle, finish, midpoint, remaining)
+        return trace(start, middle, prefix, remaining)
+
+    trace(0, end, 1, found)
+    return selected[::-1], False
 
 
 def process_condominio_reconciliation(
@@ -483,7 +557,7 @@ def process_condominio_reconciliation(
                 )
                 continue
 
-            # --- Tier 3C (PROPOSAL): Multi-entry combination (2–3 rows) across ALL dates ---
+            # --- Tier 3C (PROPOSAL): Multi-entry combination across ALL dates ---
             same_sign_cands: List[Tuple[int, int, int, int]] = []  # (score, -day_diff, idx, cents)
             for idx, r in enumerate(cons_rows):
                 if idx in claimed_indices or idx in proposed_indices:
@@ -497,10 +571,11 @@ def process_condominio_reconciliation(
                     same_sign_cands.append((sc, -day_diff, idx, c_val))
             # Prioritize candidates mentioning the condo first, then closest dates
             same_sign_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
-            combo_found = _find_subset_combination(
-                tx_cents,
-                [(idx, c_val) for _, _, idx, c_val in same_sign_cands],
-            )
+            candidates = [(idx, c_val) for _, _, idx, c_val in same_sign_cands]
+            combo_found = _find_subset_combination(tx_cents, candidates)
+            search_limited = False
+            if not combo_found:
+                combo_found, search_limited = _find_larger_combination(tx_cents, candidates)
 
             if combo_found:
                 for i in combo_found:
@@ -559,6 +634,8 @@ def process_condominio_reconciliation(
                         f"Boleto {ng['boleto']} ({ng['date_br']}, {len(ng['indices'])} itens) "
                         f"soma R$ {b_sum_fmt} (diferença de R$ {diff_fmt})"
                     )
+            if search_limited:
+                observation = " ".join(filter(None, (observation, "A busca de combinações atingiu o limite de processamento.")))
 
             nao_encontrados.append(
                 {
@@ -905,7 +982,7 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
         entries.sort(key=lambda e: e[0])
         for _dt, dt_br, hist, amt, sit, det, rfill, sfont in entries:
             deb_acc, cred_acc, std_hist = _apply_rule(hist) if has_rules else ("", "", "")
-            final_hist = std_hist or hist
+            final_hist = hist if hist == _CUSTAS_HISTORY else std_hist or hist
             vals: List[Any] = [cname, dt_br, final_hist, amt, sit, det]
             if has_rules:
                 vals.extend([deb_acc, cred_acc])

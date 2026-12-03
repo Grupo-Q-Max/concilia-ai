@@ -55,6 +55,36 @@ class TestCondominioProcessor(unittest.TestCase):
             "Atlanta",
         )
 
+    def test_four_parts_on_different_dates_and_collection_fee_with_mapping(self):
+        with tempfile.TemporaryDirectory() as folder:
+            consolidated = os.path.join(folder, "consolidado.xlsx")
+            statement = os.path.join(folder, "Atlanta.xlsx")
+            output = os.path.join(folder, "lancamentos.xlsx")
+            workbook = openpyxl.Workbook()
+            sheet = workbook.active
+            sheet.append(["Documento", "Data", "Valor Débito", "Valor Crédito"])
+            for date, amount in [("03/02/2026", 100), ("11/06/2026", 180), ("10/10/2026", 290), ("15/12/2026", 430)]:
+                sheet.append(["Obra Atlanta", date, 0, amount])
+            for i in range(130):
+                sheet.append([f"Obra Atlanta ajuste {i}", "12/09/2026", 0, 0.02])
+            workbook.save(consolidated)
+            _make_extrato_xlsx(statement, [("12/09/2026", "Obra", -1000), ("12/09/2026", "Tar. / Custas Cob.", -12.50)])
+
+            result = process_condominio_reconciliation(consolidated, "consolidado.xlsx", [(statement, "Atlanta.xlsx", None)])
+            condo = result["condominios"][0]
+            self.assertEqual(len(condo["propostas"]), 1)
+            self.assertEqual(condo["propostas"][0]["consolidated_date_br"], "03/02/2026, 11/06/2026, 10/10/2026, 15/12/2026")
+            self.assertEqual(condo["propostas"][0]["consolidated_items_count"], 4)
+            result["mapping_rules"] = [{"keyword": "tar/custas", "standard_history": "Outra descrição", "debit_account": "42"}]
+            export_condominio_to_excel(result, output)
+            exported = openpyxl.load_workbook(output, read_only=True)
+            try:
+                row = next(r for r in exported["Lançamento"].iter_rows(min_row=4, values_only=True) if r[3] == -12.50)
+                self.assertEqual(row[2], "PAGAMENTO Tar/Custas Cobrança")
+                self.assertEqual(row[6], "42")
+            finally:
+                exported.close()
+
     def test_reconcile_proposals_rendimentos_and_lancamento_sheet(self):
         with tempfile.TemporaryDirectory() as td:
             cons_path = os.path.join(td, "Relatorio_consolidado.xlsx")

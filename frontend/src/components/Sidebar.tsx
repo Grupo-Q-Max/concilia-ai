@@ -69,7 +69,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
     } catch {}
   }, []);
 
-  // Ao trocar para Módulo Bancário ou Mapa de Conciliação, recolhe automaticamente os subitens do Conciliador
   useEffect(() => {
     if (!isConciliadorTab) {
       setConciliadorOpen(false);
@@ -92,16 +91,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   const handleClickPrimaryConciliador = () => {
-    if (currentTab === "composition") {
-      setConciliadorOpen((prev) => !prev);
-    } else {
+    if (collapsed) {
+      toggleCollapsed();
       setConciliadorOpen(true);
-      onSelectTab("composition");
+    } else {
+      setConciliadorOpen((prev) => !prev);
     }
   };
 
-  // Sub-opções do Conciliador Contábil (abrem ao clicar em Composição Saldo Final)
   const conciliadorSubItems = [
+    { id: "composition", label: "Composição do Saldo Final", icon: Scale },
     { id: "dashboard", label: "Dashboard Financeiro", icon: LayoutDashboard },
     {
       id: "reconciled",
@@ -139,9 +138,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   // Opções separadas de Conciliação Bancária & Extratos
   const bankItems = [{ id: "bank", label: "Conciliação Bancária", icon: Landmark }];
-  const accountingItems = [
-    { id: "balancete" as const, label: "Mapa de Conciliação", icon: FileSpreadsheet, badge: "Novo" },
-    { id: "auditoria" as const, label: "Auditoria", icon: ClipboardCheck },
+  const accountingSections = [
+    { id: "balancete" as const, title: "Fechamento Contábil", label: "Mapa de Conciliação", icon: FileSpreadsheet, badge: "Novo" },
+    { id: "auditoria" as const, title: "Módulo Auditoria", label: "Auditoria", icon: ClipboardCheck },
   ];
 
   return (
@@ -190,15 +189,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
             Conciliador Contábil
           </p>
 
-          {/* Item único principal: Composição Saldo Final (expande os demais ao clicar) */}
           <button
             type="button"
-            title="Composição Saldo Final (clique para abrir/recolher as telas do Conciliador)"
-            aria-expanded={conciliadorOpen}
-            aria-current={currentTab === "composition" ? "page" : undefined}
+            title="Conciliador"
+            aria-expanded={conciliadorOpen && !collapsed}
+            aria-controls="conciliador-links"
             onClick={handleClickPrimaryConciliador}
             className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-              currentTab === "composition" || (isConciliadorTab && !conciliadorOpen)
+              isConciliadorTab && !conciliadorOpen
                 ? "bg-navy-900 text-white shadow-sm"
                 : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
             }`}
@@ -206,18 +204,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="flex items-center space-x-3 min-w-0">
               <Scale
                 className={`w-4 h-4 shrink-0 ${
-                  currentTab === "composition" || (isConciliadorTab && !conciliadorOpen)
+                  isConciliadorTab && !conciliadorOpen
                     ? "text-blue-400"
                     : "text-slate-500"
                 }`}
               />
-              <span className="nav-label truncate">Composição Saldo Final</span>
+              <span className="nav-label truncate">Conciliador</span>
             </div>
             <div className="nav-count flex items-center space-x-1.5 shrink-0">
               {compositionBadge > 0 && (
                 <span
                   className={`text-xs px-2 py-0.5 rounded-full font-mono font-bold ${
-                    currentTab === "composition" || (isConciliadorTab && !conciliadorOpen)
+                    isConciliadorTab && !conciliadorOpen
                       ? "bg-white/20 text-white"
                       : "bg-blue-100 text-blue-900"
                   }`}
@@ -233,9 +231,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           </button>
 
-          {/* Sub-itens expandidos do Conciliador Contábil */}
           {conciliadorOpen && !collapsed && (
-            <div className="ml-3 pl-2.5 border-l border-white/15 space-y-1 pt-1">
+            <div id="conciliador-links" className="ml-3 pl-2.5 border-l border-white/15 space-y-1 pt-1">
               {conciliadorSubItems.map((item) => {
                 const Icon = item.icon;
                 const isActive = currentTab === item.id;
@@ -299,14 +296,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
             })}
           </div>
 
-          {/* SEPARADOR: MÓDULO MAPA DE CONCILIAÇÃO & BALANCETE */}
-          <div className="pt-3 mt-3 border-t border-white/10">
-            <p className="px-3 text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">
-              Fechamento Contábil
-            </p>
-            {accountingItems.map(({ id, label, icon: Icon, badge }) => (
+          {accountingSections.map(({ id, title, label, icon: Icon, badge }) => (
+            <div key={id} className="pt-3 mt-3 border-t border-white/10">
+              <p className="px-3 text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-2">{title}</p>
               <button
-                key={id}
                 title={label}
                 aria-current={currentTab === id ? "page" : undefined}
                 onClick={() => handleSelect(id)}
@@ -320,8 +313,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 </div>
                 {badge && <span className="nav-count text-[10px] px-1.5 py-0.5 rounded font-bold bg-blue-100 text-blue-800 shrink-0">{badge}</span>}
               </button>
-            ))}
-          </div>
+            </div>
+          ))}
         </div>
 
         {/* Engine Status Footer */}

@@ -151,12 +151,48 @@ def _audit_balance(entries: list[BalanceEntry], title: str, kind: str, chart: di
         declared = _group(entry.description)
         is_deferral = re.search(r"\b(antecipad\w*|diferid\w*|a apropriar)\b", entry.normalized_name)
         declared_groups.append(declared[0] if declared and not is_deferral else None)
-    return {"kind": kind, "title": title, "rows": rows,
-            "audit": validate_balance(entries, rows, chart, declared_groups)}
+    audit = validate_balance(entries, rows, chart, declared_groups)
+    totals = audit.pop("totals")
+    return {"kind": kind, "title": title, "rows": rows, "audit": audit, "totals": totals}
 
 
 def _dre_line(description: str, balance: Any, total: Any, source: str) -> dict:
     return {"description": description, "balance": _amount(balance), "total": _amount(total), "source": source}
+
+
+def _dre_report(title: str, rows: list[dict]) -> dict:
+    # The Total column can repeat the subtotal of several preceding entries.
+    # Only identified statement lines are used as totalizers.
+    named_totals = (
+        ("Receita bruta", r"(?:total d[ae] )?receita (?:operacional )?bruta"),
+        ("Receita líquida", r"receita (?:operacional )?liquida"),
+        ("Custos", r"(?:total (?:de |dos ))?custos(?: dos (?:produtos|servicos|bens) vendidos)?"),
+        ("Resultado bruto", r"(?:lucro|prejuizo|resultado) bruto"),
+        ("Despesas operacionais", r"(?:total das )?despesas operacionais"),
+        ("Despesas financeiras", r"(?:total das )?despesas financeiras"),
+        ("Receitas financeiras", r"(?:total das )?receitas financeiras"),
+        ("Resultado operacional", r"(?:lucro|prejuizo|resultado) operacional"),
+        ("Resultado do exercício", r"(?:lucro|prejuizo|resultado)(?: liquido)? (?:do|no) (?:exercicio|periodo)|resultado liquido"),
+    )
+    names = [re.sub(r"^\([+\-=]\)\s*", "", _normalize(row["description"])) for row in rows]
+    totals = []
+    for label, pattern in named_totals:
+        matches = [index for index, name in enumerate(names) if re.fullmatch(pattern, name)]
+        values = {
+            rows[i]["total"] if rows[i]["total"] is not None else rows[i]["balance"]
+            for i in matches
+        } - {None}
+        if not values and len(matches) == 1 and label in {"Custos", "Despesas financeiras", "Receitas financeiras"}:
+            details = []
+            for row in rows[matches[0] + 1:]:
+                if row["balance"] is None:
+                    break
+                details.append(row["balance"])
+            if details:
+                values.add(sum(details, Decimal(0)))
+        if len(values) == 1:
+            totals.append({"label": label, "value": values.pop()})
+    return {"kind": "dre", "title": title, "rows": rows, "totals": totals}
 
 
 def _sheet_reports(path: Path, chart: dict[str, str] | None) -> list[dict]:
@@ -176,7 +212,7 @@ def _sheet_reports(path: Path, chart: dict[str, str] | None) -> list[dict]:
                 if "descricao" in headers and ("saldo" in headers or "total" in headers):
                     report_rows = _sheet_dre(rows, index, headers)
                     if any(item["balance"] is not None or item["total"] is not None for item in report_rows):
-                        reports.append({"kind": "dre", "title": name, "rows": report_rows})
+                        reports.append(_dre_report(name, report_rows))
                     break
                 continue
             columns, subheader = _detect_column_indices(row, rows[index + 1] if index + 1 < len(rows) else None)
@@ -270,7 +306,7 @@ def _pdf_reports(path: Path, chart: dict[str, str] | None) -> list[dict]:
     if any(entry.balance is not None for entry in balance_entries):
         reports.append(_audit_balance(balance_entries, "", "balanco" if is_balanco else "balancete", chart))
     if any(item["balance"] is not None or item["total"] is not None for item in dre_entries):
-        reports.append({"kind": "dre", "title": "", "rows": dre_entries})
+        reports.append(_dre_report("", dre_entries))
     if ledger.entries:
         reports.append(audit_ledger(ledger, "", chart))
     return reports

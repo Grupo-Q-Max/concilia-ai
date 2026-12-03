@@ -572,6 +572,8 @@ export interface OpeningValidationV5 {
   total_amount: string;
   job_initial_balance: string;
   difference: string;
+  open_amount_total?: string;
+  settlement_total?: string;
   sample: {
     trans_date: string;
     extracted_nf: string;
@@ -1659,6 +1661,7 @@ export interface AuditBalanceLine extends AuditReportLine {
   expected_nature: "D" | "C" | null;
   status: "regular" | "divergente" | "zerado" | "indefinido";
   reason: string | null;
+  hierarchy_note?: string;
 }
 
 export interface AuditLedgerLine extends AuditReportLine {
@@ -1690,10 +1693,15 @@ export interface AuditValidation {
   }[];
 }
 
+export interface AuditTotal {
+  label: string;
+  value: number;
+}
+
 export type AccountingAuditReport =
-  | { kind: "balancete" | "balanco"; title: string; rows: AuditBalanceLine[]; audit: AuditValidation }
+  | { kind: "balancete" | "balanco"; title: string; rows: AuditBalanceLine[]; audit: AuditValidation; totals?: AuditTotal[] }
   | { kind: "razao"; title: string; rows: AuditLedgerLine[]; audit: AuditValidation }
-  | { kind: "dre"; title: string; rows: (AuditReportLine & { total: number | null })[] };
+  | { kind: "dre"; title: string; rows: (AuditReportLine & { total: number | null })[]; totals?: AuditTotal[] };
 
 export async function uploadAuditDocument(file: File, chart: File | null): Promise<{ reports: AccountingAuditReport[] }> {
   const form = new FormData();

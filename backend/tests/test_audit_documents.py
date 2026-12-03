@@ -36,6 +36,39 @@ def write_workbook(path: Path, sheet: str, rows: list[list]) -> None:
 
 
 class AuditDocumentsTest(TestCase):
+    def test_homonymous_parent_and_child_are_explained_and_counted_once(self):
+        rows = deepcopy(BALANCED)
+        rows[0][2] = "Ativo"
+        rows[1][2] = "Ativo"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "balancete.xlsx"
+            write_workbook(path, "Balancete", [HEADER, *rows])
+            report = audit_document(path)["reports"][0]
+
+        self.assertEqual(report["rows"][0]["hierarchy_note"], "Conta sintética com o mesmo nome das subcontas 2.")
+        self.assertIn("Conta analítica", report["rows"][1]["hierarchy_note"])
+        self.assertFalse(any(f["rule_id"] == "duplicidade" for f in report["audit"]["findings"]))
+        totals = {item["label"]: item["value"] for item in report["totals"]}
+        self.assertEqual(totals["Ativo"], 150)
+        self.assertEqual(totals["Passivo + PL + resultado"], 150)
+
+    def test_dre_totalizers_use_stated_totals_and_sum_only_section_details(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "dre.xlsx"
+            write_workbook(path, "D.R.E.", [
+                ["Descrição", "Saldo", "Total"],
+                ["Custos", None, None],
+                ["Matéria-prima", -40, None],
+                ["Frete", -10, -50],
+                ["Receita líquida", None, 100],
+                ["Lucro bruto", None, 50],
+                ["Lucro do exercício", None, 50],
+            ])
+            totals = {item["label"]: item["value"] for item in audit_document(path)["reports"][0]["totals"]}
+
+        self.assertEqual(totals["Custos"], -50)
+        self.assertEqual(totals["Resultado do exercício"], 50)
+
     def test_balanced_trial_balance_includes_open_result_once(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "balancete.xlsx"

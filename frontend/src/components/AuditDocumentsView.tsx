@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { AuditBalanceLine, AccountingAuditReport, AuditSeverity, AuditValidation, downloadAuditPdf, uploadAuditDocument } from "@/lib/api";
+import { AuditBalanceLine, AccountingAuditReport, AuditSeverity, AuditTotal, AuditValidation, downloadAuditPdf, uploadAuditDocument } from "@/lib/api";
 import { ClipboardCheck, Download, FileText, Loader2, UploadCloud, X } from "lucide-react";
 
 type Attachment = {
@@ -31,6 +31,23 @@ const amountCell = "whitespace-nowrap px-4 py-3 text-right tabular-nums";
 
 function formatAmount(amount: number | null, absolute = false) {
   return amount === null ? "—" : currency.format(absolute ? Math.abs(amount) : amount);
+}
+
+function AuditTotals({ totals, title }: { totals?: AuditTotal[]; title: string }) {
+  if (!totals?.length) return null;
+  return (
+    <section className="rounded-xl border border-slate-200 p-4">
+      <h3 className="text-sm font-semibold text-slate-900">{title}</h3>
+      <dl className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6">
+        {totals.map(({ label, value }) => (
+          <div key={label} className="rounded-lg bg-slate-50 px-3 py-2.5">
+            <dt className="text-xs text-slate-600">{label}</dt>
+            <dd className="mt-1 text-sm font-semibold tabular-nums text-slate-900">{formatAmount(value)}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
+  );
 }
 
 function SeverityBadge({ severity }: { severity: AuditSeverity }) {
@@ -136,7 +153,7 @@ function ValidationReport({ filename, title, audit }: { filename: string; title:
 }
 
 function AuditReport({ filename, report }: { filename: string; report: AccountingAuditReport }) {
-  const [showAll, setShowAll] = useState(false);
+  const [accountFilter, setAccountFilter] = useState<"review" | "all" | "hierarchy">("review");
   const title = reportTitle[report.kind];
   if (report.kind === "razao") {
     return (
@@ -184,7 +201,9 @@ function AuditReport({ filename, report }: { filename: string; report: Accountin
   }
   if (report.kind === "dre") {
     return (
-      <section className="rounded-xl border border-slate-200">
+      <div className="space-y-3">
+        <AuditTotals totals={report.totals} title="Totais da DRE" />
+        <section className="rounded-xl border border-slate-200">
         <h3 className="border-b border-slate-200 px-4 py-3 text-sm font-semibold text-slate-900">{title}</h3>
         <div className="overflow-x-auto">
           <table className="w-full text-sm" aria-label={title}>
@@ -208,16 +227,19 @@ function AuditReport({ filename, report }: { filename: string; report: Accountin
             </tbody>
           </table>
         </div>
-      </section>
+        </section>
+      </div>
     );
   }
 
   const rows = report.rows;
   const needsReview = rows.filter((row) => row.status === "divergente" || row.status === "indefinido");
-  const visibleRows = showAll || !needsReview.length ? rows : needsReview;
+  const sameHierarchy = rows.filter((row) => row.hierarchy_note);
+  const visibleRows = accountFilter === "hierarchy" ? sameHierarchy : accountFilter === "review" && needsReview.length ? needsReview : rows;
 
   return (
     <div className="space-y-3">
+      <AuditTotals totals={report.totals} title={`Totais do ${title.toLowerCase()}`} />
       <ValidationReport filename={filename} title={report.title} audit={report.audit} />
       <details className="overflow-hidden rounded-xl border border-slate-200">
         <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-slate-900">{title} · {rows.length} contas</summary>
@@ -227,14 +249,19 @@ function AuditReport({ filename, report }: { filename: string; report: Accountin
             {needsReview.length} contas com natureza a revisar
           </p>
         </div>
-        {needsReview.length > 0 && (
-          <button
-            type="button"
-            onClick={() => setShowAll(!showAll)}
-            className="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-          >
-            {showAll ? "Ver contas a revisar" : "Ver todas as contas"}
-          </button>
+        {(needsReview.length > 0 || sameHierarchy.length > 0) && (
+          <label className="text-xs font-medium text-slate-700">
+            Exibir{" "}
+            <select
+              value={accountFilter === "review" && !needsReview.length ? "all" : accountFilter}
+              onChange={(event) => setAccountFilter(event.target.value as typeof accountFilter)}
+              className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+            >
+              {needsReview.length > 0 && <option value="review">Contas a revisar</option>}
+              <option value="all">Todas as contas</option>
+              {sameHierarchy.length > 0 && <option value="hierarchy">Mesmo nome na hierarquia</option>}
+            </select>
+          </label>
         )}
       </div>
       <div className="overflow-x-auto">
@@ -259,6 +286,7 @@ function AuditReport({ filename, report }: { filename: string; report: Accountin
                     <p className="mt-0.5 text-xs text-slate-500">
                       {[row.code !== row.classification ? row.code : "", row.classification, row.group].filter(Boolean).join(" · ")}
                     </p>
+                    {row.hierarchy_note && <p className="mt-1 text-xs text-slate-600">{row.hierarchy_note}</p>}
                   </td>
                   <td className={amountCell}>{formatAmount(row.balance, !!row.nature)}</td>
                   <td className="px-4 py-3">{row.nature ? natureLabel[row.nature] : "—"}</td>
@@ -282,11 +310,19 @@ function AuditReport({ filename, report }: { filename: string; report: Accountin
 export default function AuditDocumentsView() {
   const fileInput = useRef<HTMLInputElement>(null);
   const nextId = useRef(0);
+  const dragDepth = useRef(0);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [dragging, setDragging] = useState(false);
   const [chart, setChart] = useState<File | null>(null);
   const [processingId, setProcessingId] = useState<number | null>(null);
   const busy = processingId !== null;
   const pending = attachments.filter((entry) => !entry.reports);
+
+  const addFiles = (files: FileList | null) => {
+    if (!files || busy) return;
+    const added = Array.from(files, (file) => ({ id: nextId.current++, file }));
+    setAttachments((current) => [...current, ...added]);
+  };
 
   const updateChart = (file: File | null) => {
     setChart(file);
@@ -318,10 +354,33 @@ export default function AuditDocumentsView() {
       </div>
 
       <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-3 p-4 sm:p-5">
+        <div
+          className={`m-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-dashed p-4 sm:m-5 ${dragging ? "border-blue-500 bg-blue-50" : "border-slate-200"}`}
+          onDragEnter={(event) => {
+            if (!event.dataTransfer.types.includes("Files")) return;
+            event.preventDefault();
+            dragDepth.current += 1;
+            if (!busy) setDragging(true);
+          }}
+          onDragOver={(event) => {
+            if (!event.dataTransfer.types.includes("Files")) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = busy ? "none" : "copy";
+          }}
+          onDragLeave={() => {
+            dragDepth.current = Math.max(0, dragDepth.current - 1);
+            if (!dragDepth.current) setDragging(false);
+          }}
+          onDrop={(event) => {
+            event.preventDefault();
+            dragDepth.current = 0;
+            setDragging(false);
+            addFiles(event.dataTransfer.files);
+          }}
+        >
           <div>
             <h2 className="text-sm font-semibold text-slate-900">Arquivos para auditar</h2>
-            <p className="mt-0.5 text-xs text-slate-600">PDF com texto, Excel .xls ou .xlsx</p>
+            <p className="mt-0.5 text-xs text-slate-600">Arraste para cá arquivos PDF com texto ou planilhas .xls e .xlsx.</p>
           </div>
           <div className="flex flex-wrap gap-2">
             <input
@@ -333,8 +392,7 @@ export default function AuditDocumentsView() {
               aria-label="Selecionar arquivos para auditoria"
               disabled={busy}
               onChange={(event) => {
-                const added = Array.from(event.currentTarget.files || [], (file) => ({ id: nextId.current++, file }));
-                setAttachments((current) => [...current, ...added]);
+                addFiles(event.currentTarget.files);
                 event.currentTarget.value = "";
               }}
             />

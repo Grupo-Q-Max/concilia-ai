@@ -103,7 +103,7 @@ export default function OpeningReconciliation({
 
       const [result, tx] = await Promise.all([
         getOpeningSuggestionsV5(jobId),
-        api.getTransactions(jobId, {trans_type: "DEBIT"})
+        api.getTransactions(jobId, {trans_type: isReceivable ? "CREDIT" : "DEBIT"})
       ]);
 
       if (
@@ -134,7 +134,7 @@ export default function OpeningReconciliation({
 
     }
 
-  }, [jobId]);
+  }, [jobId, isReceivable]);
 
   useEffect(() => {
 
@@ -314,6 +314,8 @@ export default function OpeningReconciliation({
   };
 
   const rows = data?.opening_rows || [];
+  const hasImportedMovements = rows.some((row) => row.open_amount !== undefined);
+  const importedSettlementTotal = rows.reduce((sum, row) => sum + Number(row.settlement_amount || 0), 0);
 
   const creditorResidual = rows.reduce(
     (sum, r) => sum + Math.max(0, -Number(r.value || 0)),
@@ -528,6 +530,7 @@ export default function OpeningReconciliation({
               ["Saldo anterior original", nature(initialBalance)],
               ["Nao comprovado", nature(composition?.opening_difference)],
               ["Total baixado", fmt(data.approved_amount)],
+              ...(hasImportedMovements ? [[isReceivable ? "Recebimentos importados" : "Pagamentos importados", fmt(importedSettlementTotal)]] : []),
               ["Creditos residuais anteriores", fmt(creditorResidual)],
               ["Debitos residuais anteriores", fmt(debtorResidual)],
               ["Baixas registradas", String(data.approved_count)]
@@ -543,7 +546,7 @@ export default function OpeningReconciliation({
           <details className="border rounded-lg p-3">
 
             <summary className="cursor-pointer font-semibold">
-              Notas anteriores ({rows.length})
+              {hasImportedMovements ? "Lançamentos de exercícios anteriores" : "Notas anteriores"} ({rows.length})
             </summary>
 
             <div className="overflow-auto mt-3">
@@ -552,7 +555,11 @@ export default function OpeningReconciliation({
 
                 <thead>
                   <tr className="text-left">
-                    {["NF", `${counterpartyLabel} / Histórico`, "Original", "Baixado", "Residual", "Status"].map(h => (
+                    {[
+                      "NF", `${counterpartyLabel} / Histórico`,
+                      ...(hasImportedMovements ? ["Valor em aberto", isReceivable ? "Recebimentos importados" : "Pagamentos importados", "Saldo importado"] : ["Original"]),
+                      "Baixado", "Residual", "Status"
+                    ].map(h => (
                       <th key={h} className="p-2">{h}</th>
                     ))}
                   </tr>
@@ -564,10 +571,16 @@ export default function OpeningReconciliation({
                     <tr key={i} className="border-t">
                       <td className="p-2">{displayNf(r.extracted_nf, r.history)}</td>
                       <td className="p-2">{r.extracted_supplier || r.history}</td>
-                      <td className="p-2">{fmt(r.original)}</td>
+                      {hasImportedMovements ? (
+                        <>
+                          <td className="p-2">{fmt(r.open_amount)}</td>
+                          <td className="p-2">{fmt(r.settlement_amount)}</td>
+                          <td className="p-2">{nature((isReceivable ? 1 : -1) * (Number(r.open_amount || 0) - Number(r.settlement_amount || 0)))}</td>
+                        </>
+                      ) : <td className="p-2">{fmt(r.original)}</td>}
                       <td className="p-2">{fmt(r.matched_amount)}</td>
                       <td className="p-2">{nature(r.value)}</td>
-                      <td className="p-2">{r.status}</td>
+                      <td className="p-2">{Number(r.settlement_amount) > 0 && (isReceivable ? Number(r.value) < 0 : Number(r.value) > 0) ? "Baixa anterior" : r.status}</td>
                     </tr>
                   ))}
 

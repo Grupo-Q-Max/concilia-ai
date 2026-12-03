@@ -31,20 +31,25 @@ interface OpeningUploadModalProps {
   onSuccess: () => Promise<void> | void;
 }
 
-const getOpeningFields = (accountType?: string): {
-  key: "date" | "value" | "history" | "nf" | "supplier" | "nature";
+type OpeningField = {
+  key: "date" | "open_amount" | "settlement" | "history" | "nf_supplier" | "nf" | "supplier";
   label: string;
   required: boolean;
-  hint: string;
-}[] => {
+};
+
+const getOpeningFields = (accountType: string, separateIdentity: boolean): OpeningField[] => {
   const isReceivable = accountType === "RECEIVABLE";
   return [
-    { key: "date", label: "Data do título / emissão", required: true, hint: "Coluna com a data do título" },
-    { key: "value", label: "Valor / Saldo em aberto", required: true, hint: "Coluna com o valor a comprovar" },
-    { key: "history", label: "Histórico / Descrição", required: true, hint: "Coluna com o histórico ou descrição" },
-    { key: "nf", label: "Número da NF", required: false, hint: "Opcional: extraído da descrição se ausente" },
-    { key: "supplier", label: isReceivable ? "Cliente" : "Fornecedor", required: false, hint: "Opcional: extraído da descrição se ausente" },
-    { key: "nature", label: "Natureza (D / C)", required: false, hint: isReceivable ? "Opcional: padrão Débito/A receber" : "Opcional: padrão Crédito/A pagar" }
+    { key: "open_amount", label: `Valor / Saldo em aberto · ${isReceivable ? "Débitos a receber" : "Créditos a pagar"}`, required: true },
+    { key: "settlement", label: `Pagamentos ou recebimentos (${isReceivable ? "créditos" : "débitos"})`, required: false },
+    { key: "date", label: "Data do título / lançamento", required: true },
+    { key: "history", label: "Histórico / Descrição", required: true },
+    ...(separateIdentity ? [
+      { key: "nf" as const, label: "Número da NF", required: false },
+      { key: "supplier" as const, label: isReceivable ? "Cliente" : "Fornecedor", required: false },
+    ] : [
+      { key: "nf_supplier" as const, label: `Número da NF e ${isReceivable ? "cliente" : "fornecedor"}`, required: false },
+    ]),
   ];
 };
 
@@ -65,12 +70,13 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
 }) => {
   const isReceivable = accountType === "RECEIVABLE";
   const counterpartyLabel = isReceivable ? "Cliente" : "Fornecedor";
-  const openingFields = getOpeningFields(accountType);
   const [file, setFile] = useState<File | null>(null);
   const [step, setStep] = useState(0);
 
   const [preview, setPreview] = useState<OpeningPreviewV5 | null>(null);
   const [mapping, setMapping] = useState<Record<string, number>>({});
+  const [separateIdentity, setSeparateIdentity] = useState(false);
+  const openingFields = getOpeningFields(accountType, separateIdentity);
   const [headerRow, setHeaderRow] = useState<number>(0);
   const [validation, setValidation] = useState<OpeningValidationV5 | null>(null);
 
@@ -123,12 +129,19 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
       setPreview(res);
       setHeaderRow(res.header_row);
 
+      const detected = res.mapping;
       const preMapped: Record<string, number> = {};
-      for (const f of openingFields) {
-        if (typeof res.mapping[f.key] === "number") {
-          preMapped[f.key] = res.mapping[f.key];
+      const natureColumn = detected[isReceivable ? "debit" : "credit"];
+      const openAmount = natureColumn ?? detected.open_amount ?? detected.value ?? detected.amount;
+      const settlement = detected.settlement ?? (natureColumn === undefined ? undefined : detected[isReceivable ? "credit" : "debit"]);
+      const separate = detected.nf_supplier === undefined && (detected.nf !== undefined || detected.supplier !== undefined);
+      for (const field of getOpeningFields(accountType, separate)) {
+        const column = field.key === "open_amount" ? openAmount : field.key === "settlement" ? settlement : detected[field.key];
+        if (typeof column === "number" && (field.key !== "settlement" || column !== openAmount)) {
+          preMapped[field.key] = column;
         }
       }
+      setSeparateIdentity(separate);
       setMapping(preMapped);
       setStep(1);
     } catch (err: any) {
@@ -163,13 +176,25 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
 
   const isMappingValid = () => {
     if (typeof mapping.date !== "number") return false;
-    if (typeof mapping.value !== "number") return false;
+    if (typeof mapping.open_amount !== "number") return false;
     if (typeof mapping.history !== "number") return false;
 
     // Check for duplicates among assigned columns
-    const assigned = Object.values(mapping).filter(v => typeof v === "number");
+    const assigned = Object.entries(mapping)
+      .filter(([field, column]) => field !== "nf_supplier" || column !== mapping.history)
+      .map(([, column]) => column);
     const unique = new Set(assigned).size === assigned.length;
     return unique;
+  };
+
+  const toggleIdentityMapping = () => {
+    setMapping(current => {
+      const next = { ...current };
+      for (const field of separateIdentity ? ["nf", "supplier"] : ["nf_supplier"]) delete next[field];
+      return next;
+    });
+    setSeparateIdentity(!separateIdentity);
+    setValidation(null);
   };
 
   const handleValidate = async () => {
@@ -316,7 +341,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
                   {file ? file.name : "Clique para selecionar ou arraste a planilha de saldo anterior"}
                 </p>
                 <p className="text-xs text-slate-500 mt-1">
-                  Formatos aceitos: Excel (.xlsx, .xls) ou CSV com títulos a pagar de exercícios anteriores.
+                  Excel (.xlsx, .xls) ou CSV com títulos e baixas de exercícios anteriores.
                 </p>
               </label>
 
@@ -378,15 +403,18 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
 
               {/* Mapping Fields */}
               <div>
-                <p className="text-xs font-bold text-slate-700 mb-2">
-                  Mapeamento dos campos contábeis:
-                </p>
+                <p className="text-xs font-bold text-slate-700 mb-2">Mapeamento dos campos contábeis</p>
+                <div className="mb-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+                  <p className="text-xs font-semibold text-slate-700">Natureza da conta</p>
+                  <p className="mt-1 text-sm font-bold text-slate-900">{isReceivable ? "Débito · Débitos a receber" : "Crédito · Créditos a pagar"}</p>
+                  <p className="mt-0.5 text-xs text-slate-500">Definida pelo Razão selecionado.</p>
+                </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {openingFields.map(f => (
                     <label key={f.key} className="block text-xs font-medium text-slate-700">
                       <span className="flex items-center justify-between">
                         <span>
-                          {f.label} {f.required && <span className="text-rose-500 font-bold">*</span>}
+                          {f.label} {f.required && <span className="text-rose-500 font-bold" aria-hidden="true">*</span>}
                         </span>
                         <span className="text-[10px] text-slate-400 font-normal">
                           {f.required ? "Obrigatório" : "Opcional"}
@@ -403,7 +431,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
                         }`}
                       >
                         <option value="">
-                          {f.required ? "-- Selecione a coluna --" : "(Nenhuma / Extrair do Histórico)"}
+                          {f.required ? "-- Selecione a coluna --" : f.key === "settlement" ? "Sem coluna de baixas" : "Extrair do Histórico"}
                         </option>
                         {preview.columns.map(col => (
                           <option key={col.index} value={col.index}>
@@ -414,6 +442,10 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
                     </label>
                   ))}
                 </div>
+                <p className="mt-2 text-xs text-slate-500">Selecione as baixas que ainda precisam ser abatidas do valor informado.</p>
+                <button type="button" onClick={toggleIdentityMapping} disabled={!!busy} className="mt-2 text-xs font-semibold text-blue-700 hover:underline disabled:opacity-50">
+                  {separateIdentity ? "Usar uma coluna para NF e contraparte" : `Usar colunas separadas para NF e ${counterpartyLabel.toLowerCase()}`}
+                </button>
               </div>
 
               {/* Table Data Preview */}
@@ -466,13 +498,25 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
               </div>
 
               {/* Financial comparison cards */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-center">
-                  <p className="text-[11px] text-slate-500 font-medium">Títulos Lidos</p>
+                  <p className="text-[11px] text-slate-500 font-medium">Saldos identificados</p>
                   <p className="text-base font-bold text-slate-800 mt-1">{validation.count}</p>
                 </div>
+                {validation.open_amount_total !== undefined && (
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-center">
+                    <p className="text-[11px] text-slate-500 font-medium">{isReceivable ? "Débitos a receber" : "Créditos a pagar"}</p>
+                    <p className="text-base font-bold text-slate-800 mt-1">{money(validation.open_amount_total)}</p>
+                  </div>
+                )}
+                {validation.settlement_total !== undefined && (
+                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-center">
+                    <p className="text-[11px] text-slate-500 font-medium">{isReceivable ? "Recebimentos" : "Pagamentos"}</p>
+                    <p className="text-base font-bold text-slate-800 mt-1">{money(validation.settlement_total)}</p>
+                  </div>
+                )}
                 <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-center">
-                  <p className="text-[11px] text-slate-500 font-medium">Total da Planilha</p>
+                  <p className="text-[11px] text-slate-500 font-medium">Saldo líquido da planilha</p>
                   <p className="text-base font-bold text-blue-700 mt-1">
                     {money(validation.total_amount)}
                   </p>
@@ -507,7 +551,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
                         <th className="p-2.5">Data</th>
                         <th className="p-2.5">NF</th>
                         <th className="p-2.5">Histórico / {counterpartyLabel}</th>
-                        <th className="p-2.5 text-right">Valor Nominal</th>
+                        <th className="p-2.5 text-right">Saldo líquido</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -517,7 +561,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
                           <td className="p-2.5 font-bold text-blue-700">{row.extracted_nf || "S/N"}</td>
                           <td className="p-2.5 text-slate-700 truncate max-w-xs">{row.history}</td>
                           <td className="p-2.5 text-right font-bold text-slate-800">
-                            {money(Math.abs(Number(row.value)))}
+                            {money(row.value)}
                           </td>
                         </tr>
                       ))}

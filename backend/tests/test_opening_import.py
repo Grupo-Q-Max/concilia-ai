@@ -15,6 +15,26 @@ from app.engine.opening_import import (
 
 class TestOpeningImport(unittest.TestCase):
 
+    def test_open_balance_and_settlement_follow_account_nature(self):
+        for account_type, sign in (("PAYABLE", -1), ("RECEIVABLE", 1)):
+            with self.subTest(account_type=account_type), tempfile.TemporaryDirectory() as folder:
+                path = os.path.join(folder, "exercicios.xlsx")
+                pd.DataFrame([
+                    ["Data", "Histórico", "NF e Fornecedor", "Valor em aberto", "Pagamentos ou recebimentos"],
+                    ["2026-10-01", "Emissão", "NF 25 - Teste Ltda", 100, 0],
+                    ["2026-10-02", "Baixa", "25 Teste Ltda", 0, 40],
+                    ["2026-10-03", "Outro título", "NF 25 - Outro Ltda", 30, 0],
+                    ["2026-10-04", "Baixa avulsa", "NF 26 - Terceiro Ltda", 0, 25],
+                ]).to_excel(path, index=False, header=False)
+                mapping = inspect_opening_spreadsheet(path)["mapping"]
+                self.assertEqual(mapping["nf_supplier"], 2)
+                self.assertEqual(mapping["settlement"], 4)
+                preview = validate_opening_spreadsheet(path, 1, mapping, str(sign * 65), account_type)
+                self.assertEqual(preview["difference"], "0.00")
+                self.assertEqual(preview["open_amount_total"], "130.00")
+                self.assertEqual(preview["settlement_total"], "65.00")
+                self.assertEqual([Decimal(row["value"]) for row in preview["sample"]], [sign * 60, sign * 30, -sign * 25])
+
     def test_inspect_and_validate_opening(self):
         with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as f:
             temp_path = f.name
