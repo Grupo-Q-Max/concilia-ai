@@ -174,11 +174,15 @@ def validate_balance(
     else:
         add("equacao", "Faltam grupos, classificações ou saldos com natureza identificada para conferir a equação.")
 
+    return build_audit_result(RULES, findings, notes)
+
+
+def build_audit_result(rules: dict[str, tuple[str, str]], findings: list[dict], notes: dict[str, str]) -> dict:
     severity_by_rule = defaultdict(set)
     for finding in findings:
         severity_by_rule[finding["rule_id"]].add(finding["severity"])
     checks = []
-    for rule, (label, _) in RULES.items():
+    for rule, (label, _) in rules.items():
         severities = severity_by_rule[rule]
         severity = "critico" if "critico" in severities else ("atencao" if severities else "ok")
         checks.append({"id": rule, "rule": label, "severity": severity, "detail": notes.get(rule)})

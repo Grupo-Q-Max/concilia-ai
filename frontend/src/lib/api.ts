@@ -1661,6 +1661,18 @@ export interface AuditBalanceLine extends AuditReportLine {
   reason: string | null;
 }
 
+export interface AuditLedgerLine extends AuditReportLine {
+  code: string;
+  classification: string;
+  account: string;
+  date: string | null;
+  lot: string;
+  counterpart: string;
+  debit: number | null;
+  credit: number | null;
+  origin: "manual" | "sistema" | "indefinida";
+}
+
 export type AuditSeverity = "critico" | "atencao" | "ok";
 
 export interface AuditValidation {
@@ -1680,6 +1692,7 @@ export interface AuditValidation {
 
 export type AccountingAuditReport =
   | { kind: "balancete" | "balanco"; title: string; rows: AuditBalanceLine[]; audit: AuditValidation }
+  | { kind: "razao"; title: string; rows: AuditLedgerLine[]; audit: AuditValidation }
   | { kind: "dre"; title: string; rows: (AuditReportLine & { total: number | null })[] };
 
 export async function uploadAuditDocument(file: File, chart: File | null): Promise<{ reports: AccountingAuditReport[] }> {

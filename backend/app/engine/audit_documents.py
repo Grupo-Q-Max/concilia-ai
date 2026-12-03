@@ -1,7 +1,6 @@
 """Read accounting reports and check the closing balance nature of each account."""
 
 import re
-import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -10,15 +9,16 @@ from typing import Any
 import pdfplumber
 from pdfplumber.utils import extract_words
 
+from app.engine.audit_input import AuditDocumentError, cell_at as _cell, normalize as _normalize, read_amount as _amount
+from app.engine.audit_ledger import LedgerReader, read_ledger_pdf_page, read_ledger_sheet
+from app.engine.audit_ledger_rules import audit_ledger
 from app.engine.audit_rules import validate_balance
 from app.engine.balance_sheet_parser import (
     _apply_dc_indicator,
     _clean_code,
     _detect_column_indices,
-    _looks_like_currency,
     _normalize_classification,
     _read_spreadsheet_sheets,
-    parse_currency,
 )
 
 
@@ -39,10 +39,6 @@ _GROUP_LABELS = (
 )
 
 
-class AuditDocumentError(ValueError):
-    pass
-
-
 @dataclass(frozen=True)
 class BalanceEntry:
     code: str
@@ -61,11 +57,6 @@ class BalanceEntry:
         return _normalize(self.description)
 
 
-def _normalize(value: Any) -> str:
-    text = unicodedata.normalize("NFKD", str(value or ""))
-    return " ".join("".join(c for c in text if not unicodedata.combining(c)).lower().split())
-
-
 def _group(description: str) -> tuple[str, str] | None:
     name = re.sub(r"^\(\s*[-+]\s*\)\s*", "", _normalize(description))
     name = re.sub(r"^(?:contas? de resultados?\s*[-–:]\s*|total (?:do |das? )?)", "", name)
@@ -73,15 +64,6 @@ def _group(description: str) -> tuple[str, str] | None:
         if re.match(pattern, name):
             return label, nature
     return None
-
-
-def _amount(value: Any) -> Decimal | None:
-    if isinstance(value, str):
-        value = value.replace("−", "-").strip()
-    if not _looks_like_currency(value):
-        return None
-    amount = parse_currency(value)
-    return amount if amount.is_finite() else None
 
 
 def _balance_entry(
@@ -180,6 +162,11 @@ def _dre_line(description: str, balance: Any, total: Any, source: str) -> dict:
 def _sheet_reports(path: Path, chart: dict[str, str] | None) -> list[dict]:
     reports = []
     for name, rows in _read_spreadsheet_sheets(str(path)):
+        ledger = read_ledger_sheet(rows)
+        if ledger is not None:
+            if ledger.entries:
+                reports.append(audit_ledger(ledger, name, chart))
+            continue
         context = _normalize(" ".join([name, *(" ".join(str(v or "") for v in r) for r in rows[:8])]))
         is_dre = bool(_DRE_TITLE.search(context))
         is_balanco = "balanco patrimonial" in context
@@ -204,10 +191,6 @@ def _sheet_reports(path: Path, chart: dict[str, str] | None) -> list[dict]:
                 reports.append(_audit_balance(entries, name, "balanco" if is_balanco else "balancete", chart))
                 break
     return reports
-
-
-def _cell(row: list, index: int | None) -> Any:
-    return row[index] if index is not None and index < len(row) else None
 
 
 def _end_of_table(text: str) -> bool:
@@ -260,12 +243,15 @@ def _sheet_dre(rows: list[list], header: int, columns: list[str]) -> list[dict]:
 def _pdf_reports(path: Path, chart: dict[str, str] | None) -> list[dict]:
     balance_entries = []
     dre_entries = []
+    ledger = LedgerReader()
     is_balanco = False
     with pdfplumber.open(path) as pdf:
         for page in pdf.pages:
             lines = page.extract_text_lines()
             if not lines:
                 raise AuditDocumentError(f"Página {page.page_number} sem texto selecionável. Envie o PDF com texto ou a planilha Excel.")
+            if read_ledger_pdf_page(ledger, lines, page.page_number):
+                continue
             for index, line in enumerate(lines):
                 text = _normalize(line["text"])
                 if text.startswith("balanco patrimonial"):
@@ -285,6 +271,8 @@ def _pdf_reports(path: Path, chart: dict[str, str] | None) -> list[dict]:
         reports.append(_audit_balance(balance_entries, "", "balanco" if is_balanco else "balancete", chart))
     if any(item["balance"] is not None or item["total"] is not None for item in dre_entries):
         reports.append({"kind": "dre", "title": "", "rows": dre_entries})
+    if ledger.entries:
+        reports.append(audit_ledger(ledger, "", chart))
     return reports
 
 
@@ -373,5 +361,5 @@ def audit_document(path: Path, chart_path: Path | None = None) -> dict:
     chart = read_reference_chart(chart_path) if chart_path else None
     reports = _pdf_reports(path, chart) if path.suffix.lower() == ".pdf" else _sheet_reports(path, chart)
     if not reports:
-        raise AuditDocumentError("Não foi encontrada uma tabela de balancete, balanço patrimonial ou DRE neste arquivo.")
+        raise AuditDocumentError("Não foram encontrados dados de balancete, balanço patrimonial, DRE ou Livro Razão neste arquivo.")
     return {"reports": reports}

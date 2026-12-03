@@ -11,7 +11,8 @@ type Attachment = {
   error?: string;
 };
 
-const reportTitle = { balancete: "Balancete", balanco: "Balanço patrimonial", dre: "DRE" };
+const reportTitle = { balancete: "Balancete", balanco: "Balanço patrimonial", dre: "DRE", razao: "Livro Razão" };
+const ledgerOrigin = { manual: "Manual", sistema: "Sistema", indefinida: "Indefinida" };
 const statusLabel = {
   regular: "Conforme",
   divergente: "Natureza divergente",
@@ -137,6 +138,50 @@ function ValidationReport({ filename, title, audit }: { filename: string; title:
 function AuditReport({ filename, report }: { filename: string; report: AccountingAuditReport }) {
   const [showAll, setShowAll] = useState(false);
   const title = reportTitle[report.kind];
+  if (report.kind === "razao") {
+    return (
+      <div className="space-y-3">
+        <ValidationReport filename={filename} title={report.title} audit={report.audit} />
+        <details className="overflow-hidden rounded-xl border border-slate-200">
+          <summary className="cursor-pointer px-4 py-3 text-sm font-semibold text-slate-900">
+            Livro Razão · {report.rows.length} lançamentos
+          </summary>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm" aria-label="Lançamentos do Livro Razão">
+              <thead className="bg-slate-50">
+                <tr>
+                  {["Data", "Lote", "Conta", "Histórico", "Contrapartida", "Débito", "Crédito", "Saldo acumulado", "Origem"].map((label) => (
+                    <th key={label} scope="col" className={headingCell}>{label}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-slate-700">
+                {report.rows.map((row, index) => (
+                  <tr key={index}>
+                    <td className="whitespace-nowrap px-4 py-3">{row.date ? row.date.split("-").reverse().join("/") : "—"}</td>
+                    <td className="px-4 py-3">{row.lot || "—"}</td>
+                    <td className="min-w-44 px-4 py-3">
+                      <p className="font-medium text-slate-900">{row.account || "—"}</p>
+                      <p className="text-xs text-slate-500">{[row.code, row.classification].filter(Boolean).join(" · ")}</p>
+                    </td>
+                    <td className="min-w-56 px-4 py-3">
+                      <p>{row.description || "—"}</p>
+                      <p className="text-xs text-slate-500">{row.source}</p>
+                    </td>
+                    <td className="px-4 py-3">{row.counterpart || "—"}</td>
+                    <td className={amountCell}>{formatAmount(row.debit)}</td>
+                    <td className={amountCell}>{formatAmount(row.credit)}</td>
+                    <td className={amountCell}>{formatAmount(row.balance)}</td>
+                    <td className="px-4 py-3">{ledgerOrigin[row.origin]}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+    );
+  }
   if (report.kind === "dre") {
     return (
       <section className="rounded-xl border border-slate-200">
@@ -268,7 +313,7 @@ export default function AuditDocumentsView() {
         <div className="rounded-xl bg-blue-100 p-2.5 text-blue-700"><ClipboardCheck className="h-6 w-6" /></div>
         <div>
           <h1 className="text-xl font-bold text-slate-900">Auditoria</h1>
-          <p className="mt-0.5 text-sm text-slate-600">Balancete, balanço patrimonial e DRE</p>
+          <p className="mt-0.5 text-sm text-slate-600">Balancete, balanço patrimonial, DRE e Livro Razão</p>
         </div>
       </div>
 
