@@ -72,7 +72,7 @@ class TestCondominioProcessor(unittest.TestCase):
                     ("11/09/2026", "Rend Pago Aplic Aut Mais", 0.72),
                     ("09/09/2026", "Apl Aplic Aut Mais", -24718.91),
                     ("11/09/2026", "Res Aplic Aut Mais", 4664.69),
-                    ("15/09/2026", "Tar/Custas Cobrança", -12.50),
+                    ("15/09/2026", "TAR/CUSTAS COBRANCA", -12.50),
                 ],
             )
             _make_extrato_xlsx(
@@ -135,7 +135,81 @@ class TestCondominioProcessor(unittest.TestCase):
             self.assertIn("Rend Pago Aplic Aut Mais", lanc_hists)
             self.assertIn("Apl Aplic Aut Mais", lanc_hists)
             self.assertIn("Res Aplic Aut Mais", lanc_hists)
-            self.assertIn("PAGAMENTO Tar/Custas Cobrança", lanc_hists)
+            fee_row = lanc_hists.index("PAGAMENTO Tar/Custas Cobrança") + 4
+            self.assertEqual(ws_lanc.cell(fee_row, 4).value, -12.50)
+            self.assertEqual(ws_lanc.cell(fee_row, 5).value, "TARIFA BANCÁRIA (EXTRATO)")
+            self.assertIn("PROPOSTA PENDENTE", [row[4] for row in ws_lanc.iter_rows(min_row=4, values_only=True)])
+            wb.close()
+
+    def test_proposes_pairs_and_triples_beyond_the_closest_candidates(self):
+        with tempfile.TemporaryDirectory() as td:
+            cons_path = os.path.join(td, "Consolidado.xlsx")
+            extrato_path = os.path.join(td, "Atlanta.xlsx")
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["Documento", "Data", "Valor Débito", "Valor Crédito"])
+            for i in range(125):
+                ws.append([f"Pagamento Atlanta {i}", "11/09/2026", 0, 10])
+                ws.append([f"Recebimento Atlanta {i}", "11/09/2026", 10, 0])
+            ws.append(["Instalação etapa 1", "01/06/2026", 0, 300])
+            ws.append(["Instalação etapa 2", "01/12/2026", 0, 200])
+            ws.append(["Repasse etapa 1", "02/06/2026", 100, 0])
+            ws.append(["Repasse etapa 2", "03/07/2026", 250, 0])
+            ws.append(["Repasse etapa 3", "04/12/2026", 300, 0])
+            ws.append(["Ajuste etapa 1", "01/06/2026", 0, 0.35])
+            ws.append(["Ajuste etapa 2", "01/12/2026", 0, 0.35])
+            wb.save(cons_path)
+            _make_extrato_xlsx(extrato_path, [
+                ("12/09/2026", "Instalação", -500),
+                ("12/09/2026", "Repasse", 650),
+                ("12/09/2026", "Ajuste", -0.70),
+            ])
+
+            result = process_condominio_reconciliation(
+                cons_path, "Consolidado.xlsx", [(extrato_path, "Atlanta.xlsx", None)]
+            )
+
+            condo = result["condominios"][0]
+            proposed_dates = {
+                p["amount"]: sorted(item["date_br"] for item in p["proposed_items"])
+                for p in condo["propostas"]
+            }
+            self.assertEqual(proposed_dates, {
+                -500: ["01/06/2026", "01/12/2026"],
+                650: ["02/06/2026", "03/07/2026", "04/12/2026"],
+                -0.70: ["01/06/2026", "01/12/2026"],
+            })
+            self.assertFalse(condo["encontrados"])
+            self.assertFalse(condo["nao_encontrados"])
+
+    def test_proposals_do_not_reuse_a_transaction_matched_in_another_statement(self):
+        with tempfile.TemporaryDirectory() as td:
+            cons_path = os.path.join(td, "Consolidado.xlsx")
+            atl_path = os.path.join(td, "Atlanta.xlsx")
+            phil_path = os.path.join(td, "Philadelphia.xlsx")
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["Documento", "Data", "Valor Débito", "Valor Crédito"])
+            ws.append(["Manutenção Philadelphia", "13/09/2026", 0, 300])
+            ws.append(["Manutenção Atlanta", "12/09/2026", 0, 200])
+            ws.append(["Instalação etapa 1", "01/06/2026", 0, 250])
+            ws.append(["Instalação etapa 2", "01/12/2026", 0, 250])
+            wb.save(cons_path)
+            _make_extrato_xlsx(atl_path, [("12/09/2026", "Manutenção", -500)])
+            _make_extrato_xlsx(phil_path, [("13/09/2026", "Manutenção", -300)])
+
+            result = process_condominio_reconciliation(
+                cons_path,
+                "Consolidado.xlsx",
+                [(atl_path, "Atlanta.xlsx", None), (phil_path, "Philadelphia.xlsx", None)],
+            )
+
+            atlanta, philadelphia = result["condominios"]
+            self.assertEqual(len(philadelphia["encontrados"]), 1)
+            self.assertEqual(len(atlanta["propostas"]), 1)
+            self.assertEqual(
+                [item["amount"] for item in atlanta["propostas"][0]["proposed_items"]], [-250, -250]
+            )
 
     def test_api_condominio_endpoints(self):
         from fastapi.testclient import TestClient
@@ -164,15 +238,30 @@ class TestCondominioProcessor(unittest.TestCase):
                 )
             self.assertEqual(resp.status_code, 200, resp.text)
             payload = resp.json()
-            self.assertEqual(payload["condominios"][0]["name"], "Atlanta Custom")
+            condo = payload["condominios"][0]
+            self.assertEqual(condo["name"], "Atlanta Custom")
             self.assertEqual(payload["summary"]["total_encontrados"], 1)
             self.assertEqual(payload["summary"]["total_propostas"], 1)
+
+            proposal = condo["propostas"].pop()
+            approved = {
+                key: value for key, value in proposal.items() if key not in ("id", "proposed_items")
+            }
+            approved["match_type"] = f"Aprovado • {proposal['match_type']}"
+            condo["encontrados"].append(approved)
+            condo["summary"].update(encontrados_count=2, propostas_count=0, pct_encontrados=100)
+            payload["summary"].update(total_encontrados=2, total_propostas=0, pct_encontrados=100)
 
             exp_resp = client.post("/api/bank/companies/condominio/export-excel", json=payload)
             self.assertEqual(exp_resp.status_code, 200)
             wb = openpyxl.load_workbook(io.BytesIO(exp_resp.content))
-            self.assertIn("Lançamento", wb.sheetnames)
             self.assertIn("Atlanta Custom", wb.sheetnames)
+            rows = list(wb["Lançamento"].iter_rows(min_row=4, values_only=True))
+            approved_row = next(row for row in rows if row[3] == 31133.88)
+            self.assertEqual(approved_row[2], proposal["consolidated_history"])
+            self.assertEqual(approved_row[4], "ENCONTRADO")
+            self.assertIn("Aprovado", approved_row[5])
+            wb.close()
 
 
 if __name__ == "__main__":

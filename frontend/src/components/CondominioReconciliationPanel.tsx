@@ -219,7 +219,7 @@ export default function CondominioReconciliationPanel() {
           : "";
       const rendInfo =
         (res.summary.total_rendimentos || 0) > 0
-          ? `, ${res.summary.total_rendimentos} rendimento(s) automático(s)`
+          ? `, ${res.summary.total_rendimentos} direto(s) para Lançamento`
           : "";
       setSuccessMsg(
         `Conciliação concluída! ${res.summary.total_condominios} condomínio(s): ` +
@@ -459,7 +459,7 @@ export default function CondominioReconciliationPanel() {
                 </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Envie o <strong>Relatório Consolidado</strong> e os <strong>extratos de cada condomínio</strong>. O sistema identifica pares exatos, propõe combinações de vários lançamentos em datas diferentes para aprovação, leva <strong>Rend Pago Aplic Aut Mais</strong> para a aba <strong>Lançamento</strong> e aponta os não encontrados.
+                Envie o <strong>Relatório Consolidado</strong> e os <strong>extratos de cada condomínio</strong>. O sistema identifica pares exatos e busca combinações em todas as datas do consolidado para aprovação. Movimentações de <strong>Aplic Aut Mais</strong> e tarifas de <strong>Tar/Custas Cobrança</strong> vão direto para a aba <strong>Lançamento</strong>.
               </p>
             </div>
           </div>
@@ -724,19 +724,19 @@ export default function CondominioReconciliationPanel() {
                 {result.summary.total_propostas || 0}
               </p>
               <p className="text-[11px] text-amber-700 font-semibold mt-0.5">
-                Combinações em outra data
+                Combinações em todas as datas
               </p>
             </div>
 
             <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 shadow-2xs">
               <p className="text-[10px] font-bold uppercase tracking-wider text-blue-700">
-                Aplic. Aut. / Rend. (Extrato)
+                Direto para Lançamento
               </p>
               <p className="mt-1 text-2xl font-black text-blue-900">
                 {result.summary.total_rendimentos || 0}
               </p>
               <p className="text-[11px] text-blue-700 font-semibold mt-0.5">
-                Rend / Res / Apl → Lançamento
+                Aplic. Aut. e tarifas
               </p>
             </div>
 
@@ -844,7 +844,7 @@ export default function CondominioReconciliationPanel() {
                       <th className="py-2.5 px-3 text-center font-extrabold">Lanç.</th>
                       <th className="py-2.5 px-3 text-center font-extrabold text-emerald-700">Encontrados</th>
                       <th className="py-2.5 px-3 text-center font-extrabold text-amber-700">Propostas</th>
-                      <th className="py-2.5 px-3 text-center font-extrabold text-blue-700">Rendimentos</th>
+                      <th className="py-2.5 px-3 text-center font-extrabold text-blue-700">Aplic. Aut. e tarifas</th>
                       <th className="py-2.5 px-3 text-center font-extrabold text-rose-700">Não Encontrados</th>
                     </tr>
                   </thead>
@@ -1120,12 +1120,12 @@ export default function CondominioReconciliationPanel() {
                   </div>
                 )}
 
-                {/* Seção 2: Rendimentos Automáticos (Rend Pago Aplic Aut Mais) */}
+                {/* Seção 2: Lançamentos diretos do extrato */}
                 {sectionFilter === "ALL" && (selectedCondo.rendimentos || []).length > 0 && (
                   <div className="rounded-xl border border-blue-200 overflow-hidden">
                     <div className="bg-blue-50 px-4 py-2.5 border-b border-blue-200 flex items-center justify-between">
                       <span className="text-xs font-extrabold text-blue-900">
-                        Aplic. Aut. Mais (Rend / Res / Apl) — Levados direto para a aba Lançamento (
+                        Aplic. Aut. Mais e tarifas na aba Lançamento (
                         {(selectedCondo.rendimentos || []).length})
                       </span>
                       <span className="text-xs font-mono font-extrabold text-blue-800">
