@@ -1,4 +1,6 @@
 fastapi>=0.110.0
+# FastAPI 0.165.1 uses the pre-1.46 OpenTelemetry logging API.
+opentelemetry-api<1.46
 uvicorn>=0.28.0
 pandas>=2.0.0
 openpyxl>=3.1.0
