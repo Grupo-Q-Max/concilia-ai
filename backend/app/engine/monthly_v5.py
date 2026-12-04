@@ -9,7 +9,7 @@ ZERO = Decimal("0.00")
 CENT = Decimal("0.01")
 
 
-def month_key_v5(value):
+def parse_ledger_date(value):
     text = str(value or "").strip()
 
     iso = re.fullmatch(
@@ -18,7 +18,7 @@ def month_key_v5(value):
     )
 
     br = re.fullmatch(
-        r"(\d{1,2})/(\d{1,2})/(\d{4})(?:[ T].*)?",
+        r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:[ T].*)?",
         text
     )
 
@@ -30,12 +30,15 @@ def month_key_v5(value):
         else:
             return None
 
-        parsed = date(y, m, d)
-
-        return f"{parsed.year:04d}-{parsed.month:02d}"
+        return date(y, m, d)
 
     except ValueError:
         return None
+
+
+def month_key_v5(value):
+    parsed = parse_ledger_date(value)
+    return f"{parsed.year:04d}-{parsed.month:02d}" if parsed else None
 
 
 def monthly_evolution_v5(conn, job_id):

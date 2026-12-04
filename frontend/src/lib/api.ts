@@ -48,6 +48,7 @@ export interface Transaction {
   remaining_amount: string;
   is_reversal: number;
   is_duplicate: number;
+  opening?: { index: number; hash: string; can_match: boolean };
 }
 
 export interface ReconciliationPair {
@@ -329,7 +330,8 @@ export const api = {
 
   async confirmImportV5(
     file: File | File[],
-    validation: ImportValidationV5
+    validation: ImportValidationV5,
+    continueJobId?: string,
   ): Promise<ImportConfirmationV5> {
 
     const fileList = Array.isArray(file) ? file : [file];
@@ -354,6 +356,7 @@ export const api = {
     const form = new FormData();
 
     form.append("file", primaryFile);
+    if (continueJobId) form.append("continue_job_id", continueJobId);
     if (fileList.length > 1) {
       for (const f of fileList) {
         form.append("files", f);
@@ -787,7 +790,8 @@ export async function getOpeningSuggestionsV5(
 
 export async function approveOpeningV5(
   jobId: string,
-  item: OpeningSuggestionV5
+  item: Pick<OpeningSuggestionV5, "opening_index" | "payment_trans_id" | "opening_hash" | "opening_amount" | "payment_amount">,
+  manual = false,
 ) {
   return openingRequestV5(
     `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/opening-approve`,
@@ -1043,6 +1047,7 @@ export async function runBankReconciliation(params: {
   jobId?: string;
   accountCode?: string;
   companyName?: string;
+  groupLedgerEntries?: boolean;
 }): Promise<BankReconciliationReport> {
   const form = new FormData();
   form.append("statement_file", params.statementFile);
@@ -1057,6 +1062,10 @@ export async function runBankReconciliation(params: {
   }
   if (params.companyName) {
     form.append("company_name", params.companyName);
+  }
+
+  if (params.groupLedgerEntries !== undefined) {
+    form.append("group_ledger_entries", String(params.groupLedgerEntries));
   }
 
   const res = await authFetch(`${API_BASE}/bank/reconcile`, {

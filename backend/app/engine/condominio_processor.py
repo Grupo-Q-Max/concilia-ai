@@ -227,15 +227,17 @@ def _find_subset_combination(
 
 
 def _find_larger_combination(
-    target_cents: int, candidates: List[Tuple[int, int]],
+    target_cents: int, candidates: List[Tuple[int, int]], *,
+    tolerance_cents: int = 1, minimum_items: int = 4,
 ) -> Tuple[Optional[List[int]], bool]:
     """Search ranked same-sign entries, returning whether the sparse search reached its work limit."""
-    if len(candidates) < 4:
+    if len(candidates) < minimum_items:
         return None, False
     # Compress the search when amounts share a unit (for example, whole reais).
     divisor = gcd(*(cents for _, cents in candidates))
     target = abs(target_cents)
-    wanted = tuple(amount // divisor for amount in (target, target - 1, target + 1) if amount % divisor == 0)
+    amounts = (target, target - 1, target + 1) if tolerance_cents else (target,)
+    wanted = tuple(amount // divisor for amount in amounts if amount % divisor == 0)
     if not wanted:
         return None, False
     values = [(idx, abs(cents) // divisor) for idx, cents in candidates]

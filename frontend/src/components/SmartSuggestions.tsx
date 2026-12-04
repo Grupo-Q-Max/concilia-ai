@@ -1,6 +1,7 @@
 "use client";
 
 // CONCILIA_V5_EXPORT_BUTTON_24D
+import { formatAccountingDate } from "@/lib/accounting-date";
 import ExportSuggestionsButton from "@/components/ExportSuggestionsButton";
 import OpeningReconciliation from "@/components/OpeningReconciliation";
 
@@ -62,15 +63,6 @@ const money = (value: string | number) =>
         style: "currency",
         currency: "BRL"
     });
-
-const formatDate = (val?: string) => {
-    if (!val) return "-";
-    const parts = val.split("-");
-    if (parts.length === 3) {
-        return `${parts[2]}/${parts[1]}/${parts[0]}`;
-    }
-    return val;
-};
 
 const labels: Record<string, string> = {
     COMPATIVEL: "Compativel",
@@ -919,7 +911,7 @@ export default function SmartSuggestions({
                                         {supplierName}
                                     </p>
                                     <p className="text-[11px] text-slate-400">
-                                        {formatDate(s.invoice_date)} ➔ {formatDate(s.payment_date)}
+                                        {formatAccountingDate(s.invoice_date)} ➔ {formatAccountingDate(s.payment_date)}
                                     </p>
                                 </div>
                             </div>
@@ -971,7 +963,7 @@ export default function SmartSuggestions({
                                 {supplierName}
                             </span>
                             <span className="text-[11px] text-slate-400">
-                                {formatDate(s.invoice_date)} ➔ {formatDate(s.payment_date)}
+                                {formatAccountingDate(s.invoice_date)} ➔ {formatAccountingDate(s.payment_date)}
                             </span>
                         </div>
 
@@ -1012,7 +1004,7 @@ export default function SmartSuggestions({
                                                 {t.supplier || `${counterpartyLabel} nao identificado`}
                                             </p>
                                             <p className="text-xs text-slate-500">
-                                                {t.date ? formatDate(t.date) : "Sem data"}
+                                                {t.date ? formatAccountingDate(t.date) : "Sem data"}
                                             </p>
                                             <p className="break-words text-xs text-slate-600 bg-slate-50 p-2 rounded border border-slate-100">
                                                 {t.history || "Sem historico"}

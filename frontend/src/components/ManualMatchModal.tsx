@@ -1,5 +1,6 @@
 "use client";
 
+import { formatAccountingDate } from "@/lib/accounting-date";
 import React, { useState, useMemo, useRef } from "react";
 import { 
   GitMerge, 
@@ -17,19 +18,22 @@ import { displayNf } from "@/components/SmartSuggestions";
 interface ManualMatchModalProps {
   openInvoices: Transaction[];
   unmappedPayments: Transaction[];
+  openingToReview?: Transaction[];
   accountType?: "RECEIVABLE" | "PAYABLE" | string;
   // CONCILIA_V5_MANUAL_UI_30A3C4A
   onConfirmMatch: (
     invId: string,
     payId: string,
     expectedInvoiceRemaining: string,
-    expectedPaymentRemaining: string
+    expectedPaymentRemaining: string,
+    opening?: Transaction["opening"],
   ) => Promise<void>;
 }
 
 export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
   openInvoices,
   unmappedPayments,
+  openingToReview = [],
   accountType = "PAYABLE",
   onConfirmMatch
 }) => {
@@ -190,7 +194,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
           const invRemStr = strictResidualV5(inv.remaining_amount);
           const invRemCents = Math.round(parseFloat(invRemStr) * 100);
           const payRemStr = (payRemCents / 100).toFixed(2);
-          await onConfirmMatch(inv.id, pay.id, invRemStr, payRemStr);
+          await onConfirmMatch(inv.id, pay.id, invRemStr, payRemStr, inv.opening);
           payRemCents -= Math.min(invRemCents, payRemCents);
           appliedPairs += 1;
         }
@@ -203,7 +207,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
           const payRemStr = strictResidualV5(pay.remaining_amount);
           const payRemCents = Math.round(parseFloat(payRemStr) * 100);
           const invRemStr = (invRemCents / 100).toFixed(2);
-          await onConfirmMatch(inv.id, pay.id, invRemStr, payRemStr);
+          await onConfirmMatch(inv.id, pay.id, invRemStr, payRemStr, inv.opening);
           invRemCents -= Math.min(invRemCents, payRemCents);
           appliedPairs += 1;
         }
@@ -290,6 +294,22 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
         </div>
       ) : null}
 
+      {openingToReview.length > 0 && (
+        <details className="rounded-lg border border-slate-200 px-4 py-3 text-sm">
+          <summary className="cursor-pointer font-semibold text-slate-700">
+            Outros saldos anteriores em aberto ({openingToReview.length})
+          </summary>
+          <ul className="mt-2 divide-y divide-slate-100 text-xs text-slate-600">
+            {openingToReview.map((item) => (
+              <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <span>{formatAccountingDate(item.trans_date)} · {item.history || item.extracted_supplier}</span>
+                <span className="font-mono">{formatMoney(item.remaining_amount)} {item.trans_type === "DEBIT" ? "D" : "C"}</span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+
       {/* Grid de Seleção */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         {/* Coluna 1: Notas Fiscais em Aberto / Faturamento a Receber */}
@@ -359,7 +379,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                         className="mt-1.5 p-2 rounded bg-amber-50 border border-amber-200 text-[11px] font-mono text-slate-800 break-words whitespace-pre-wrap select-text leading-relaxed cursor-text"
                       >
                         <div className="flex justify-between items-center text-[10px] text-amber-900 font-semibold mb-1">
-                          <span>Data: {inv.trans_date} • Histórico Completo:</span>
+                          <span>Data: {formatAccountingDate(inv.trans_date)} • Histórico Completo:</span>
                           <button
                             type="button"
                             onClick={(e) => toggleItemHistory(inv.id, e)}
@@ -373,7 +393,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                     ) : (
                       <div className="mt-0.5 flex items-start justify-between gap-1.5">
                         <p className="text-[10px] text-slate-500 font-mono line-clamp-1 flex-1" title={inv.history}>
-                          {inv.trans_date} • {inv.history}
+                          {inv.opening && <span className="mr-1 font-semibold text-amber-700">Saldo anterior ·</span>}{formatAccountingDate(inv.trans_date)} • {inv.history}
                         </p>
                         <button
                           type="button"
@@ -460,7 +480,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                         className="mt-1.5 p-2 rounded bg-blue-50 border border-blue-200 text-[11px] font-mono text-slate-800 break-words whitespace-pre-wrap select-text leading-relaxed cursor-text"
                       >
                         <div className="flex justify-between items-center text-[10px] text-blue-900 font-semibold mb-1">
-                          <span>Data: {pay.trans_date} • Histórico Completo:</span>
+                          <span>Data: {formatAccountingDate(pay.trans_date)} • Histórico Completo:</span>
                           <button
                             type="button"
                             onClick={(e) => toggleItemHistory(pay.id, e)}
@@ -474,7 +494,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                     ) : (
                       <div className="mt-0.5 flex items-start justify-between gap-1.5">
                         <p className="text-[10px] text-slate-500 font-mono line-clamp-1 flex-1" title={pay.history}>
-                          {pay.trans_date} • {pay.history}
+                          {formatAccountingDate(pay.trans_date)} • {pay.history}
                         </p>
                         <button
                           type="button"
@@ -520,7 +540,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
               {selectedInvObjs.length === 1 ? (
                 <>
                   <p className="font-semibold text-slate-800">{invObj.extracted_supplier || (isReceivable ? "Cliente não identificado" : "Fornecedor não identificado")}</p>
-                  <p className="text-[11px] text-slate-600">Data de Emissão: <strong className="font-mono">{invObj.trans_date}</strong></p>
+                  <p className="text-[11px] text-slate-600">Data de Emissão: <strong className="font-mono">{formatAccountingDate(invObj.trans_date)}</strong></p>
                   <div className="mt-1">
                     <span className="text-[10px] font-bold text-amber-900 uppercase tracking-wider">
                       {isReceivable ? "Histórico Integral da Nota:" : "Histórico Integral da Provisão:"}
@@ -535,7 +555,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                   {selectedInvObjs.map((inv) => (
                     <div key={inv.id} className="flex items-center justify-between gap-2 bg-white rounded border border-amber-200 px-2.5 py-1.5">
                       <span className="truncate font-semibold text-slate-800">
-                        NF {displayNf(inv.extracted_nf, inv.history)} • {inv.trans_date}
+                        NF {displayNf(inv.extracted_nf, inv.history)} • {formatAccountingDate(inv.trans_date)}
                       </span>
                       <div className="flex items-center gap-2 shrink-0">
                         <span className="font-mono font-bold text-amber-900">{formatMoney(inv.remaining_amount)}</span>
@@ -583,7 +603,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
               {selectedPayObjs.length === 1 ? (
                 <>
                   <p className="font-semibold text-slate-800">{payObj.extracted_supplier || "Sem nome identificado"}</p>
-                  <p className="text-[11px] text-slate-600">{isReceivable ? "Data do Recebimento:" : "Data do Pagamento:"} <strong className="font-mono">{payObj.trans_date}</strong></p>
+                  <p className="text-[11px] text-slate-600">{isReceivable ? "Data do Recebimento:" : "Data do Pagamento:"} <strong className="font-mono">{formatAccountingDate(payObj.trans_date)}</strong></p>
                   <div className="mt-1">
                     <span className="text-[10px] font-bold text-blue-900 uppercase tracking-wider">
                       {isReceivable ? "Histórico Integral do Recebimento:" : "Histórico Integral do Pagamento:"}
@@ -598,7 +618,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                   {selectedPayObjs.map((pay) => (
                     <div key={pay.id} className="flex items-center justify-between gap-2 bg-white rounded border border-blue-200 px-2.5 py-1.5">
                       <span className="truncate font-semibold text-slate-800">
-                        Lanç. #{pay.row_index} • {pay.trans_date}
+                        Lanç. #{pay.row_index} • {formatAccountingDate(pay.trans_date)}
                       </span>
                       <div className="flex items-center gap-2 shrink-0">
                         <span className="font-mono font-bold text-blue-900">{formatMoney(pay.remaining_amount)}</span>

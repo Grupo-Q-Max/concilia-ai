@@ -1,5 +1,6 @@
 "use client";
 
+import { formatAccountingDate } from "@/lib/accounting-date";
 import React, { useState, useRef, useEffect } from "react";
 import {
   UploadCloud,
@@ -557,7 +558,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
                     <tbody>
                       {validation.sample.map((row, idx) => (
                         <tr key={idx} className="border-b border-slate-100 hover:bg-slate-50">
-                          <td className="p-2.5 text-slate-600 font-mono text-[11px]">{row.trans_date}</td>
+                          <td className="p-2.5 text-slate-600 font-mono text-[11px]">{formatAccountingDate(row.trans_date)}</td>
                           <td className="p-2.5 font-bold text-blue-700">{row.extracted_nf || "S/N"}</td>
                           <td className="p-2.5 text-slate-700 truncate max-w-xs">{row.history}</td>
                           <td className="p-2.5 text-right font-bold text-slate-800">

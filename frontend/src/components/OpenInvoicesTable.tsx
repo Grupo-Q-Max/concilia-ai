@@ -1,5 +1,6 @@
 "use client";
 
+import { formatAccountingDate, accountingDateMs } from "@/lib/accounting-date";
 import React, { useMemo, useState } from "react";
 import { Search, Clock, AlertTriangle, Building } from "lucide-react";
 import { Transaction } from "@/lib/api";
@@ -10,16 +11,6 @@ interface OpenInvoicesTableProps {
 }
 
 type AgingBucket = "ALL" | "0_30" | "31_60" | "61_90" | "90_PLUS";
-
-function parseDateMs(raw?: string): number | null {
-  if (!raw) return null;
-  const s = String(raw).trim();
-  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (iso) return Date.UTC(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
-  const br = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
-  if (br) return Date.UTC(Number(br[3]), Number(br[2]) - 1, Number(br[1]));
-  return null;
-}
 
 function getBucket(days: number | null): Exclude<AgingBucket, "ALL"> {
   if (days === null || days <= 30) return "0_30";
@@ -38,7 +29,7 @@ export const OpenInvoicesTable: React.FC<OpenInvoicesTableProps> = ({ items }) =
     const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
     let maxMs = 0;
     items.forEach((it) => {
-      const ms = parseDateMs(it.trans_date);
+      const ms = accountingDateMs(it.trans_date);
       if (ms && ms > maxMs) maxMs = ms;
     });
     return maxMs > 0 ? Math.max(maxMs, todayUtc) : todayUtc;
@@ -46,7 +37,7 @@ export const OpenInvoicesTable: React.FC<OpenInvoicesTableProps> = ({ items }) =
 
   const enriched = useMemo(() => {
     return items.map((item) => {
-      const ms = parseDateMs(item.trans_date);
+      const ms = accountingDateMs(item.trans_date);
       const days = ms !== null ? Math.max(0, Math.floor((refDateMs - ms) / 86400000)) : null;
       return { item, days, bucket: getBucket(days) };
     });
@@ -199,7 +190,7 @@ export const OpenInvoicesTable: React.FC<OpenInvoicesTableProps> = ({ items }) =
                     #{item.row_index}
                   </td>
                   <td className="py-3 px-4 font-mono text-slate-600 whitespace-nowrap">
-                    {item.trans_date}
+                    {formatAccountingDate(item.trans_date)}
                   </td>
                   <td className="py-3 px-3 text-center whitespace-nowrap">
                     {days !== null ? (

@@ -1,0 +1,233 @@
+import csv
+import io
+import json
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from app.database import get_connection, init_db
+from app.engine.bank_reconciler import run_bank_reconciliation
+from app.main import app
+
+
+def source(month, initial, rows):
+    output = io.StringIO()
+    writer = csv.writer(output, delimiter=";")
+    writer.writerows([
+        ["Empresa: Fixture CNPJ 10.001.000/0001-00", "", "", "", ""],
+        ["Conta: 2.1.30.100.000", "", "", "", ""],
+        [f"Período: 01/{month}/2026 - 28/{month}/2026", "", "", "", ""],
+        ["", "SALDO ANTERIOR", "", "", initial],
+        ["Data", "Histórico", "Débito", "Crédito", "Saldo"],
+        *rows,
+    ])
+    return output.getvalue().encode("utf-8-sig")
+
+
+class ReconciliationContinuityTests(TestCase):
+    def setUp(self):
+        sandbox = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("app.database.DB_PATH", sandbox / "data.db"))
+        uploads = sandbox / "uploads"
+        uploads.mkdir()
+        self.enterContext(patch("app.api.routes.UPLOAD_DIR", uploads))
+        init_db()
+        self.enterContext(patch("app.auth.get_current_user", side_effect=lambda token: {
+            "id": "other" if token == "Bearer other" else "owner",
+            "name": "Usuário de teste",
+        }))
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+        self.headers = {"Authorization": "Bearer owner"}
+
+    def upload(self, name, content, continuation=None, headers=None):
+        mapping = json.dumps({"date": 0, "history": 1, "debit": 2, "credit": 3, "balance": 4})
+        file = {"file": (name, content, "text/csv")}
+        validation = self.client.post("/api/import/validate", files=file, data={
+            "header_row": 4, "mapping_json": mapping,
+        })
+        self.assertEqual(validation.status_code, 200, validation.text)
+        self.assertTrue(validation.json()["valid"], validation.text)
+        form = {
+            "header_row": 4,
+            "column_mapping": mapping,
+            "mapping_fingerprint": validation.json()["mapping_fingerprint"],
+        }
+        if continuation:
+            form["continue_job_id"] = continuation
+        return self.client.post("/api/upload", files=file, data=form, headers=headers or self.headers)
+
+    def get(self, job, suffix):
+        response = self.client.get(f"/api/reconciliation/{job}/{suffix}", headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def test_keeps_prior_approvals_and_reviews_opening_residual_after_next_month(self):
+        october = source("10", "-50,00", [
+            ["04/10/2026", "NF 55551 FORNECEDOR BETA", "", "100,00", "-150,00"],
+            ["08/10/2026", "PAGAMENTO MENSAL SEM NUMERO", "30,00", "", "-120,00"],
+            ["16/10/2026", "PAGAMENTO NF 42182 ALFA CONSULTORIA", "10,00", "", "-110,00"],
+        ])
+        response = self.upload("outubro.csv", october)
+        self.assertEqual(response.status_code, 200, response.text)
+        job = response.json()["job_id"]
+        conn = get_connection()
+        with conn:
+            conn.execute("INSERT INTO opening_compositions (job_id, payload) VALUES (?, ?)", (
+                job, json.dumps([{
+                    "trans_date": "14/09/2026",
+                    "history": "NF 42182 ALFA CONSULTORIA",
+                    "extracted_nf": "42182",
+                    "extracted_supplier": "ALFA CONSULTORIA",
+                    "value": "-50.00",
+                }]),
+            ))
+        conn.close()
+        previous = self.get(job, "divergences")
+        invoice = self.get(job, "open")[0]
+        payment = next(item for item in previous["unmapped_debits"] if Decimal(item["amount"]) == 30)
+        matched = self.client.post(f"/api/reconciliation/{job}/manual-match", headers=self.headers, json={
+            "invoice_trans_id": invoice["id"],
+            "payment_trans_id": payment["id"],
+            "expected_invoice_remaining": "100.00",
+            "expected_payment_remaining": "30.00",
+            "confirm_review": True,
+        })
+        self.assertEqual(matched.status_code, 200, matched.text)
+        approved_before = self.get(job, "reconciled")
+        opening = self.get(job, "opening-suggestions")
+        suggestion = next(item for item in opening["items"] if Decimal(item["payment_amount"]) == 10)
+        smart_match = self.client.post(f"/api/reconciliation/{job}/opening-approve", headers=self.headers, json={
+            "opening_index": suggestion["opening_index"],
+            "payment_trans_id": suggestion["payment_trans_id"],
+            "opening_hash": suggestion["opening_hash"],
+            "expected_opening": "50.00",
+            "expected_payment": "10.00",
+            "confirm_review": True,
+        })
+        self.assertEqual(smart_match.status_code, 200, smart_match.text)
+        self.assertEqual(self.get(job, "divergences")["opening_pending"][0]["remaining_amount"], "40.00")
+
+        november = source("11", "-110,00", [
+            ["05/11/2026", "PAGAMENTO SEM REFERENCIA PARA REVISAO", "25,00", "", "-85,00"],
+        ])
+        forbidden = self.upload("novembro.csv", november, job, {"Authorization": "Bearer other"})
+        self.assertEqual(forbidden.status_code, 403, forbidden.text)
+        continued = self.upload("novembro.csv", november, job)
+        self.assertEqual(continued.status_code, 200, continued.text)
+        self.assertEqual(continued.json()["job_id"], job)
+        repeated = self.upload("novembro.csv", november, job)
+        self.assertEqual(repeated.status_code, 409, repeated.text)
+
+        summary = self.get(job, "summary")
+        self.assertEqual(summary["job"]["initial_balance"], "-50.00")
+        self.assertEqual(summary["job"]["final_reported_balance"], "-85.00")
+        self.assertEqual([m["month"] for m in summary["monthly_evolution"]], ["2026-10", "2026-11"])
+        self.assertEqual(self.get(job, "open")[0]["remaining_amount"], "70.00")
+        self.assertEqual(self.get(job, "reconciled"), approved_before)
+        pending = self.get(job, "divergences")
+        previous_balance = pending["opening_pending"][0]
+        self.assertEqual(previous_balance["remaining_amount"], "40.00")
+        opening_ref = previous_balance["opening"]
+        incoming = next(item for item in pending["unmapped_debits"] if Decimal(item["amount"]) == 25)
+        payload = {
+            "opening_index": opening_ref["index"],
+            "payment_trans_id": incoming["id"],
+            "opening_hash": opening_ref["hash"],
+            "expected_opening": "40.00",
+            "expected_payment": "25.00",
+            "manual": True,
+        }
+        without_review = self.client.post(f"/api/reconciliation/{job}/opening-approve", headers=self.headers, json=payload)
+        self.assertEqual(without_review.status_code, 422, without_review.text)
+        with_review = self.client.post(f"/api/reconciliation/{job}/opening-approve", headers=self.headers, json={
+            **payload, "confirm_review": True,
+        })
+        self.assertEqual(with_review.status_code, 200, with_review.text)
+        result = self.get(job, "divergences")
+        self.assertEqual(result["opening_pending"][0]["remaining_amount"], "15.00")
+        self.assertFalse(result["unmapped_debits"])
+        stale = self.client.post(f"/api/reconciliation/{job}/opening-approve", headers=self.headers, json={
+            **payload, "confirm_review": True,
+        })
+        self.assertEqual(stale.status_code, 409, stale.text)
+
+    def test_reprocess_keeps_all_periods_and_rejects_overlapping_ledger(self):
+        october = source("10", "0,00", [
+            ["04/10/2026", "NOTA FISCAL 70001 FORNECEDOR", "", "90,00", "-90,00"],
+        ])
+        response = self.upload("primeiro.csv", october)
+        self.assertEqual(response.status_code, 200, response.text)
+        job = response.json()["job_id"]
+        overlap = source("10", "-90,00", [
+            ["27/10/2026", "PAGAMENTO OUTRO", "5,00", "", "-85,00"],
+        ])
+        rejected = self.upload("overlap.csv", overlap, job)
+        self.assertEqual(rejected.status_code, 409, rejected.text)
+        self.assertEqual(self.get(job, "summary")["job"]["final_reported_balance"], "-90.00")
+
+        november = source("11", "-90,00", [
+            ["05/11/2026", "PAGAMENTO OUTRO", "5,00", "", "-85,00"],
+        ])
+        continued = self.upload("segundo.csv", november, job)
+        self.assertEqual(continued.status_code, 200, continued.text)
+        reprocessed = self.client.post(f"/api/reconciliation/{job}/reprocess", headers=self.headers)
+        self.assertEqual(reprocessed.status_code, 200, reprocessed.text)
+        summary = self.get(job, "summary")
+        self.assertEqual(Decimal(summary["job"]["final_reported_balance"]), Decimal("-85"))
+        self.assertEqual([m["month"] for m in summary["monthly_evolution"]], ["2026-10", "2026-11"])
+
+    def test_pdf_form_can_enable_and_disable_grouping(self):
+        from reportlab.pdfgen import canvas
+
+        buffer = io.BytesIO()
+        pdf = canvas.Canvas(buffer)
+        for i, line in enumerate((
+            "Banco Bradesco",
+            "Periodo: 01/11/2026 a 30/11/2026",
+            "31/10/2026 SALDO ANTERIOR 100,00",
+            "28/11/2026 PAGAMENTO CONTA TESTE -100,00",
+        )):
+            pdf.drawString(40, 800 - i * 16, line)
+        pdf.save()
+
+        ledger = source("11", "100,00", [
+            ["01/11/2026", "PARCELA A", "", "13,00", "87,00"],
+            ["03/11/2026", "PARCELA B", "", "19,00", "68,00"],
+            ["07/11/2026", "PARCELA C", "", "28,00", "40,00"],
+            ["17/11/2026", "PARCELA D", "", "40,00", "0,00"],
+        ])
+        files = {"statement_file": ("extrato.pdf", buffer.getvalue(), "application/pdf"),
+                 "ledger_file": ("razao.csv", ledger, "text/csv")}
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                response = self.client.post("/api/bank/reconcile", headers=self.headers, files=files,
+                                            data={"group_ledger_entries": str(enabled).lower()})
+                self.assertEqual(response.status_code, 200, response.text)
+                grouped = [m for m in response.json()["movements"] if m["matched_type"] == "AGRUPADO_N_1"]
+                self.assertEqual(len(grouped), int(enabled))
+
+    def test_groups_bank_amount_across_dates_only_once_when_enabled(self):
+        statement = {"transactions": [
+            {"trans_date": "30/11/2026", "amount": "-100.00"},
+            {"trans_date": "30/11/2026", "amount": "-100.00"},
+        ]}
+        ledger = [
+            {"id": str(index), "trans_date": f"0{index + 1}/11/2026", "history": f"Parcela {index + 1}",
+             "trans_type": "CREDIT", "amount": str(amount)}
+            for index, amount in enumerate((13, 19, 28, 40))
+        ]
+        ledger.append({"trans_type": "DEBIT", "trans_date": "30/11/2026", "history": "Direção oposta", "amount": "100"})
+        enabled = run_bank_reconciliation(statement, ledger, Decimal(0), Decimal(0), group_ledger_entries=True)
+        groups = [row for row in enabled["movements"] if row["matched_type"] == "AGRUPADO_N_1"]
+        self.assertEqual(len(groups), 1)
+        self.assertIn("4 lançamentos", groups[0]["notes"])
+        self.assertIn("01/11/2026", groups[0]["notes"])
+        self.assertNotIn("Direção oposta", groups[0]["notes"])
+
+        disabled = run_bank_reconciliation(statement, ledger, Decimal(0), Decimal(0), group_ledger_entries=False)
+        self.assertFalse(any(row["matched_type"] == "AGRUPADO_N_1" for row in disabled["movements"]))

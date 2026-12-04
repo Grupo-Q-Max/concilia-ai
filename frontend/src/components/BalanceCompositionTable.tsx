@@ -1,4 +1,5 @@
 "use client";
+import { formatAccountingDate } from "@/lib/accounting-date";
 import React, {useState} from "react";
 import UndoReconciliation from "@/components/UndoReconciliation";
 export const BalanceCompositionTable: React.FC<{job:any;summary:any;openItems:any[];divergentItems:any[];onOpenAudit:()=>void;onRefresh:()=>Promise<void>;revision:number}> = ({job,summary,onOpenAudit,onRefresh}) => {
@@ -27,7 +28,7 @@ export const BalanceCompositionTable: React.FC<{job:any;summary:any;openItems:an
         onRefresh={onRefresh}
       />
     )}
-<input className="border p-2" placeholder="Buscar NF, fornecedor ou histórico" value={search} onChange={e=>setSearch(e.target.value)}/><div className="overflow-auto"><table className="w-full text-xs"><thead><tr>{["Origem","Data","NF","Fornecedor","Histórico","Original","Total baixado","Residual D+/C-","Status / Baixas"].map(x=><th key={x} className="p-2 text-left">{x}</th>)}</tr></thead><tbody>{c.rows.filter((r:any)=>JSON.stringify(r).toLowerCase().includes(search.toLowerCase())).map((r:any,i:number)=><tr key={i} className="border-t">{[r.kind,r.date,r.nf,r.supplier,r.history,fmt(r.original),fmt(r.matched_amount || 0),fmt(r.value)].map((x:any,j:number)=><td key={j} className="p-2">{x}</td>)}
+<input className="border p-2" placeholder="Buscar NF, fornecedor ou histórico" value={search} onChange={e=>setSearch(e.target.value)}/><div className="overflow-auto"><table className="w-full text-xs"><thead><tr>{["Origem","Data","NF","Fornecedor","Histórico","Original","Total baixado","Residual D+/C-","Status / Baixas"].map(x=><th key={x} className="p-2 text-left">{x}</th>)}</tr></thead><tbody>{c.rows.filter((r:any)=>JSON.stringify(r).toLowerCase().includes(search.toLowerCase())).map((r:any,i:number)=><tr key={i} className="border-t">{[r.kind,formatAccountingDate(r.date),r.nf,r.supplier,r.history,fmt(r.original),fmt(r.matched_amount || 0),fmt(r.value)].map((x:any,j:number)=><td key={j} className="p-2">{x}</td>)}
     <td className="p-3 align-top min-w-[180px]">
         <span className={
             Number(r.matched_amount || 0) > 0
@@ -70,7 +71,7 @@ export const BalanceCompositionTable: React.FC<{job:any;summary:any;openItems:an
                                 Baixa {index + 1}
                             </p>
                             <p>NF: {d.nf || "S/N"}</p>
-                            <p>Data: {d.payment_date}</p>
+                            <p>Data: {formatAccountingDate(d.payment_date)}</p>
                             <p>Linha do razao: {d.payment_row}</p>
                             <p>Pagamento: {fmt(d.payment_amount)}</p>
                             <p className="font-bold text-emerald-600">

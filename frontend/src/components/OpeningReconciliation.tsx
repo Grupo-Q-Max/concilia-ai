@@ -2,6 +2,7 @@
 "use client";
 
 // CONCILIA_V5_EXPORT_BUTTON_24D
+import { formatAccountingDate } from "@/lib/accounting-date";
 import ExportSuggestionsButton from "@/components/ExportSuggestionsButton";
 import { OpeningUploadModal } from "@/components/OpeningUploadModal";
 
@@ -784,7 +785,7 @@ export default function OpeningReconciliation({
                     <b>NF {displayNf(item.opening_nf || inv?.extracted_nf, inv?.history)}</b>
 
                     <p className="text-xs">
-                      {inv?.trans_date}
+                      {formatAccountingDate(inv?.trans_date)}
                     </p>
 
                     <p className="text-xs break-words">
@@ -806,7 +807,7 @@ export default function OpeningReconciliation({
                     <b>NF {displayNf(item.payment_nf || pay?.extracted_nf, pay?.history)}</b>
 
                     <p className="text-xs">
-                      {pay?.trans_date} | Linha {pay?.row_index}
+                      {formatAccountingDate(pay?.trans_date)} | Linha {pay?.row_index}
                     </p>
 
                     <p className="text-xs break-words">

@@ -33,6 +33,7 @@ interface UploadModalProps {
   isOpen: boolean;
   onClose: () => void;
   onUploadSuccess: (jobId: string) => void;
+  continuation?: { jobId: string; label: string } | null;
 }
 
 const FIELDS: {
@@ -73,7 +74,8 @@ const secondary =
 export const UploadModal: React.FC<UploadModalProps> = ({
   isOpen,
   onClose,
-  onUploadSuccess
+  onUploadSuccess,
+  continuation,
 }) => {
 
   const [files, setFiles] = useState<File[]>([]);
@@ -203,6 +205,10 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     if (!selected) return;
     const list = Array.from(selected);
     if (list.length === 0) return;
+    if (continuation && list.length > 1) {
+      setError("Selecione um Razão por vez para continuar a conciliação.");
+      return;
+    }
 
     for (const f of list) {
       if (f.size === 0) {
@@ -419,7 +425,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
       const result = await api.confirmImportV5(
         files.length > 1 ? files : file,
-        validation
+        validation,
+        continuation?.jobId,
       );
 
       importedJob = result.job_id;
@@ -462,7 +469,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Importar Razão Contábil"
+        aria-label={continuation ? "Anexar Razão do próximo mês" : "Importar Razão Contábil"}
         className="bg-white rounded-2xl w-full max-w-5xl max-h-[94vh] shadow-2xl flex flex-col overflow-hidden"
       >
 
@@ -476,11 +483,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
             <div>
               <h2 className="font-bold text-lg text-white">
-                Importar Razão Contábil
+                {continuation ? "Anexar Razão do próximo mês" : "Importar Razão Contábil"}
               </h2>
 
               <p className="text-xs text-slate-200">
-                Concilia AI V5 Professional
+                {continuation?.label || "Concilia AI V5 Professional"}
               </p>
             </div>
 
@@ -558,7 +565,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
                 <input
                   type="file"
-                  multiple
+                  multiple={!continuation}
                   accept=".xls,.xlsx,.xlsm,.xlsb,.csv,.html,.htm,.xml"
                   disabled={!!busy}
                   onChange={event => chooseFiles(event.target.files)}

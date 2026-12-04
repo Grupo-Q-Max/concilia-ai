@@ -10,6 +10,7 @@ Rigorous accounting validation:
 """
 from decimal import Decimal
 from typing import Dict, Any, List
+from app.engine.monthly_v5 import month_key_v5
 
 def audit_accounting_balance(initial_balance: Decimal, final_reported_balance: Decimal, transactions: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
@@ -26,7 +27,7 @@ def audit_accounting_balance(initial_balance: Decimal, final_reported_balance: D
         is_exact_cumulative_match = True
     monthly_groups: Dict[str, Dict[str, Decimal]] = {}
     for t in transactions:
-        month = t['trans_date'][:7] if len(t['trans_date']) >= 7 else 'Geral'
+        month = month_key_v5(t["trans_date"]) or "Geral"
         if month not in monthly_groups:
             monthly_groups[month] = {'credits': Decimal('0.00'), 'debits': Decimal('0.00'), 'first_balance': Decimal('0.00'), 'last_balance': Decimal('0.00')}
         if t['trans_type'] == 'CREDIT':

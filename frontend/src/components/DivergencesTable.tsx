@@ -1,5 +1,6 @@
 "use client";
 
+import { formatAccountingDate } from "@/lib/accounting-date";
 import React from "react";
 import { AlertOctagon, Scale, Check, AlertCircle } from "lucide-react";
 import { ReconciliationPair, Transaction } from "@/lib/api";
@@ -128,7 +129,7 @@ export const DivergencesTable: React.FC<DivergencesTableProps> = ({
                 unmappedDebits.map((item) => (
                   <tr key={item.id} className="hover:bg-slate-50">
                     <td className="py-3 px-4 font-mono text-slate-400">#{item.row_index}</td>
-                    <td className="py-3 px-4 font-mono text-slate-600">{item.trans_date}</td>
+                    <td className="py-3 px-4 font-mono text-slate-600">{formatAccountingDate(item.trans_date)}</td>
                     <td className="py-3 px-4 font-mono font-bold text-slate-900">{displayNf(item.extracted_nf, item.history)}</td>
                     <td className="py-3 px-4 font-medium text-slate-800">{item.extracted_supplier}</td>
                     <td className="py-3 px-4 text-slate-500 max-w-sm truncate">{item.history}</td>

@@ -47,7 +47,8 @@ def run_bank_reconciliation(
     ledger_initial_balance: Decimal,
     ledger_final_balance: Decimal,
     account_code: str = "1.1.1.02.000003",
-    company_name: str = "VEGA INDL E MERCANTIL DE PRODUTOS ALIMENTÍCIOS LTDA."
+    company_name: str = "VEGA INDL E MERCANTIL DE PRODUTOS ALIMENTÍCIOS LTDA.",
+    group_ledger_entries: bool = True,
 ) -> Dict[str, Any]:
     """
     Performs full bank reconciliation between bank statement and ledger account.
@@ -169,69 +170,56 @@ def run_bank_reconciliation(
                 "matched_type": "EXATO_1_1"
             })
 
-    # PASS 2: N to 1 Grouped Match (e.g. 1 Bank Outflow of 1.842,23 = CSRF 106,21 + INSS 1.736,02 in Ledger)
-    for b in b_items:
-        if b["matched"]:
-            continue
-        # Search subset of ledger transactions of same type and similar date that sum to b["abs_amount"]
-        candidates = [
-            l for l in l_items
-            if not l["matched"]
-            and l["type"] == b["type"]
-            and l["abs_amount"] < b["abs_amount"]
-        ]
-        if len(candidates) >= 2:
-            # Check pairs
-            found_pair = None
-            for i in range(len(candidates)):
-                for j in range(i + 1, len(candidates)):
-                    c1 = candidates[i]
-                    c2 = candidates[j]
-                    if c1["abs_amount"] + c2["abs_amount"] == b["abs_amount"]:
-                        # Check date proximity
-                        d1 = abs((b["date_obj"] - c1["date_obj"]).days) if (b["date_obj"] and c1["date_obj"]) else 0
-                        d2 = abs((b["date_obj"] - c2["date_obj"]).days) if (b["date_obj"] and c2["date_obj"]) else 0
-                        if d1 <= 5 and d2 <= 5:
-                            found_pair = [c1, c2]
-                            break
-                if found_pair:
+    # Um valor do extrato pode reunir movimentos do Razão em dias diferentes.
+    if group_ledger_entries:
+        from app.engine.condominio_processor import _find_larger_combination
+
+        for b in b_items:
+            if b["matched"] or b["abs_amount"] <= 0:
+                continue
+            candidates = sorted(
+                (l for l in l_items if not l["matched"] and l["type"] == b["type"]
+                 and 0 < l["abs_amount"] < b["abs_amount"]),
+                key=lambda l: abs((l["date_obj"] - b["date_obj"]).days)
+                if l["date_obj"] and b["date_obj"] else float("inf"),
+            )
+            cents = [(i, int(item["abs_amount"] * 100)) for i, item in enumerate(candidates)]
+            target = int(b["abs_amount"] * 100)
+            seen = {}
+            selected = None
+            for i, amount in cents:
+                other = seen.get(target - amount)
+                if other is not None:
+                    selected = [other, i]
                     break
+                seen.setdefault(amount, i)
+            if selected is None:
+                selected, limited = _find_larger_combination(target, cents, tolerance_cents=0, minimum_items=3)
+                if limited:
+                    attention_points.append(f"Em {b['date']}: busca de composição atingiu o limite. Confira o lançamento manualmente.")
+            if not selected:
+                continue
 
-            # Check trios if not found
-            if not found_pair and len(candidates) <= 20:
-                for i in range(len(candidates)):
-                    for j in range(i + 1, len(candidates)):
-                        for k in range(j + 1, len(candidates)):
-                            c1, c2, c3 = candidates[i], candidates[j], candidates[k]
-                            if c1["abs_amount"] + c2["abs_amount"] + c3["abs_amount"] == b["abs_amount"]:
-                                found_pair = [c1, c2, c3]
-                                break
-                        if found_pair:
-                            break
-                    if found_pair:
-                        break
-
-            if found_pair:
-                b["matched"] = True
-                for c in found_pair:
-                    c["matched"] = True
-                    b["matched_ledger_ids"].append(c["id"])
-
-                comp_str = " + ".join(f"{c['history'][:25]} (R$ {c['abs_amount']})" for c in found_pair)
-                note = f"Extrato: {b['history']} de R$ {b['abs_amount']}. Razão composto por: {comp_str}. Total contabilizado: R$ {b['abs_amount']}."
-                movements_table.append({
-                    "date": b["date"],
-                    "movement": b["counterparty"] or b["history"][:45],
-                    "bank_history": b["history"],
-                    "ledger_history": " + ".join(c["history"] for c in found_pair),
-                    "amount": str(b["abs_amount"]),
-                    "signed_amount": str(b["amount"]),
-                    "type": b["type"],
-                    "result": "OK*",
-                    "notes": note,
-                    "matched_type": "AGRUPADO_N_1"
-                })
-                attention_points.append(f"Em {b['date']}: {note}")
+            group = [candidates[i] for i in selected]
+            b["matched"] = True
+            for entry in group:
+                entry["matched"] = True
+                b["matched_ledger_ids"].append(entry["id"])
+            composition = " + ".join(
+                f"{entry['date_obj']:%d/%m/%Y} · {entry['history']} (R$ {entry['abs_amount']:.2f})"
+                if entry["date_obj"] else f"{entry['history']} (R$ {entry['abs_amount']:.2f})"
+                for entry in group
+            )
+            note = f"Extrato de R$ {b['abs_amount']:.2f} = {len(group)} lançamentos no Razão: {composition}."
+            movements_table.append({
+                "date": b["date"], "movement": b["counterparty"] or b["history"][:45],
+                "bank_history": b["history"],
+                "ledger_history": " + ".join(entry["history"] for entry in group),
+                "amount": str(b["abs_amount"]), "signed_amount": str(b["amount"]),
+                "type": b["type"], "result": "OK*", "notes": note,
+                "matched_type": "AGRUPADO_N_1",
+            })
+            attention_points.append(f"Em {b['date']}: {note}")
 
     # PASS 3: Internal Bank Sweeps (APLICACAO_AUTOMATICA_INTERNA)
     for b in b_items:

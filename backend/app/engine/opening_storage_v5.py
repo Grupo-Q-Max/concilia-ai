@@ -46,7 +46,6 @@ def opening_hash(rows):
 
 def opening_state(conn, job_id, account_type=None):
 
-    ensure_opening_storage(conn)
 
     if account_type is None:
         j_row = conn.execute("SELECT account_type FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -190,7 +189,8 @@ def register_opening_match(
     expected_hash,
     expected_opening,
     expected_payment,
-    allow_review=False
+    allow_review=False,
+    manual=False,
 ):
 
     # Caller owns the transaction and must commit or rollback.
@@ -261,20 +261,23 @@ def register_opening_match(
     ):
         raise ValueError("Baixa ja registrada.")
 
-    candidate = next(
-        (
-            s for s in opening_suggestions(conn, job_id)
-            if s["opening_index"] == opening_index
-            and s["payment_trans_id"] == payment_id
-        ),
-        None
-    )
+    reason = "Baixa manual de saldo anterior"
+    if not manual:
+        candidate = next(
+            (
+                s for s in opening_suggestions(conn, job_id)
+                if s["opening_index"] == opening_index
+                and s["payment_trans_id"] == payment_id
+            ),
+            None
+        )
 
-    if candidate is None:
-        raise ValueError("Sugestao nao encontrada.")
+        if candidate is None:
+            raise ValueError("Sugestao nao encontrada.")
 
-    if not candidate["automatic_eligible"] and not allow_review:
-        raise ValueError("Sugestao exige aprovacao individual.")
+        if not candidate["automatic_eligible"] and not allow_review:
+            raise ValueError("Sugestao exige aprovacao individual.")
+        reason = candidate["reason"]
 
     matched = min(a, b)
     residual = b - matched
@@ -293,7 +296,7 @@ def register_opening_match(
         (
             match_id, job_id, opening_index,
             expected_hash, payment_id, str(matched),
-            candidate["reason"], now
+            reason, now
         )
     )
 
@@ -325,6 +328,7 @@ def register_opening_match(
                 "match_id": match_id,
                 "opening_index": opening_index,
                 "payment_id": payment_id,
+                "source": "MANUAL" if manual else "SUGGESTION",
                 "amount": str(matched)
             }),
             now

@@ -8,6 +8,7 @@ import re
 import json
 import uuid
 import shutil
+import sqlite3
 from pathlib import Path
 from datetime import datetime
 from decimal import Decimal
@@ -24,6 +25,16 @@ from app.engine.exporter import export_reconciliation_excel, export_reconciliati
 from app.schemas import AuditReportRequest, JobSummaryResponse, ManualMatchRequest
 
 from app.engine.composition import composition, money
+
+
+def lock_reconciliation_job(conn, job_id):
+    if isinstance(conn, sqlite3.Connection):
+        conn.execute("BEGIN IMMEDIATE")
+        suffix = ""
+    else:
+        conn.execute("BEGIN")
+        suffix = " FOR UPDATE"
+    return conn.execute("SELECT * FROM jobs WHERE id=?" + suffix, (job_id,)).fetchone()
 
 
 # CONCILIA_V5_PAYMENT_DETAILS
@@ -602,18 +613,11 @@ def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
     conn = get_connection()
     try:
         assert_job_owner(conn, job_id, current_user)
-        conn.execute("BEGIN IMMEDIATE")
-        job_row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        job_row = lock_reconciliation_job(conn, job_id)
         if not job_row:
             raise HTTPException(status_code=404, detail="Job não encontrado.")
         job_data = dict(job_row)
 
-
-        from app.engine.opening_storage_v5 import (
-            ensure_opening_storage
-        )
-
-        ensure_opening_storage(conn)
 
         if conn.execute(
             "SELECT 1 FROM opening_matches_v5 WHERE job_id=? LIMIT 1",
@@ -699,7 +703,25 @@ def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
             )
 
         metadata = parse_result["metadata"]
-        raw_transactions = parse_result["transactions"]
+        raw_transactions = list(parse_result["transactions"])
+        for source in stored_metadata.get("continuation_sources", []):
+            continuation_path = UPLOAD_DIR / Path(source["file_path"]).name
+            if not continuation_path.is_file() or hashlib.sha256(continuation_path.read_bytes()).hexdigest() != source["file_hash"]:
+                raise HTTPException(409, "Um Razão anexado não está disponível ou foi alterado.")
+            mapping = source.get("mapping") or {}
+            parsed = parse_accounting_ledger(
+                str(continuation_path),
+                header_row=mapping.get("header_row"),
+                column_mapping=mapping.get("mapping"),
+            )
+            if hashlib.sha256(continuation_path.read_bytes()).hexdigest() != source["file_hash"]:
+                raise HTTPException(409, "Um Razão anexado foi alterado durante a leitura.")
+            raw_transactions.extend(
+                dict(row, row_index=source["row_offset"] + i)
+                for i, row in enumerate(parsed["transactions"])
+            )
+            metadata["final_reported_balance"] = money(source["final_balance"])
+            metadata["period"] = job_data["period"]
 
         math_audit = audit_accounting_balance(
             metadata["initial_balance"],
@@ -816,7 +838,7 @@ def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
                 "Importe o arquivo como novo documento."
             )
 
-        reconcile_result = run_reconciliation(job_id, raw_transactions)
+        reconcile_result = run_reconciliation(job_id, raw_transactions, account_type=job_data.get("account_type", "PAYABLE"))
         transactions = reconcile_result["transactions"]
         reconciliations = reconcile_result["reconciliations"]
         summary = reconcile_result["summary"]
@@ -1006,6 +1028,7 @@ async def upload_and_process_ledger(
     header_row: Optional[int] = Form(None),
     column_mapping: Optional[str] = Form(None),
     mapping_fingerprint: Optional[str] = Form(None),
+    continue_job_id: Optional[str] = Form(None),
     authorization: Optional[str] = Header(None),
 ):
     """
@@ -1014,7 +1037,7 @@ async def upload_and_process_ledger(
     Supports multi-file consolidation (e.g. 2 months or 2 branches together).
     """
     # CONCILIA_V5_IMPORT_CONFIRM_29D32
-    from app.auth import get_current_user
+    from app.auth import get_current_user, assert_job_owner
     auth_user = get_current_user(authorization)
 
     from app.operations_security_v5 import validate_uploaded_file_v5
@@ -1036,6 +1059,9 @@ async def upload_and_process_ledger(
 
     if not upload_list:
         raise HTTPException(400, "Nenhum arquivo enviado.")
+
+    if continue_job_id and len(upload_list) != 1:
+        raise HTTPException(400, "Envie um Razão por vez para continuar a conciliação.")
 
     for f in upload_list:
         validate_uploaded_file_v5(f)
@@ -1065,6 +1091,7 @@ async def upload_and_process_ledger(
     import_config = None
     conn = None
     committed = False
+    saved_path = None
 
     mapping = None
     if mapped:
@@ -1143,8 +1170,9 @@ async def upload_and_process_ledger(
             if not total:
                 raise HTTPException(400, "Planilha vazia.")
 
+            file_hash = digest.hexdigest()
             if mapped:
-                if digest.hexdigest() != import_config["file_hash"]:
+                if file_hash != import_config["file_hash"]:
                     raise HTTPException(409, "Arquivo alterado.")
                 parse_result = parse_accounting_ledger(
                     str(saved_path),
@@ -1261,8 +1289,42 @@ async def upload_and_process_ledger(
                 "A auditoria contabil final nao foi aprovada."
             )
 
+        continuation = None
+        if continue_job_id:
+            from app.engine.ledger_continuation import build_continuation
+
+            conn = get_connection()
+            assert_job_owner(conn, continue_job_id, auth_user)
+            previous = lock_reconciliation_job(conn, continue_job_id)
+            if previous is None:
+                raise HTTPException(404, "Conciliação em aberto não encontrada.")
+            previous = dict(previous)
+            stored = json.loads(previous.get("metadata_json") or "{}")
+            sources = stored.setdefault("continuation_sources", [])
+            if any(source["file_hash"] == file_hash for source in sources):
+                raise HTTPException(409, "Este Razão já foi anexado à conciliação.")
+            existing = [dict(row) for row in conn.execute(
+                "SELECT * FROM transactions WHERE job_id=?", (continue_job_id,)
+            )]
+            try:
+                raw_transactions, final, period, math_audit, offset = build_continuation(
+                    previous, existing, metadata, raw_transactions
+                )
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            sources.append({
+                "filename": filename,
+                "file_path": saved_path.name,
+                "file_hash": file_hash,
+                "mapping": import_config,
+                "row_offset": offset,
+                "final_balance": str(final),
+            })
+            continuation = (previous, stored, final, period)
+            job_id = continue_job_id
+
         # 3. Reconciliation Engine
-        acc_type = metadata.get("account_type", "PAYABLE")
+        acc_type = (continuation[0] if continuation else metadata).get("account_type") or "PAYABLE"
         reconcile_result = run_reconciliation(job_id, raw_transactions, account_type=acc_type)
         transactions = reconcile_result["transactions"]
         reconciliations = reconcile_result["reconciliations"]
@@ -1280,45 +1342,63 @@ async def upload_and_process_ledger(
             s = str(val)
             return s[:max_len] if len(s) > max_len else s
 
-        conn = get_connection()
+        if conn is None:
+            conn = get_connection()
         with conn:
-            conn.execute("""
-            INSERT INTO jobs (
-                id, filename, file_path, created_at, company_name, cnpj, period, account_code,
-                initial_balance, final_reported_balance, total_credits, total_debits,
-                period_net_movement, status, account_type, math_validation_status, math_explanation, metadata_json, user_id,
-                expires_at, extensions_count
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                job_id,
-                _trunc(filename, 255),
-                str(saved_path),
-                datetime.now().isoformat(),
-                _trunc(metadata["company_name"], 255),
-                _trunc(metadata["cnpj"], 50),
-                _trunc(metadata["period"], 100),
-                _trunc(metadata["account_code"], 100),
-                str(metadata["initial_balance"]),
-                str(metadata["final_reported_balance"]),
-                str(summary["total_credits_value"]),
-                str(summary["total_debits_value"]),
-                str(summary["period_net_movement"]),
-                "PROCESSED",
-                acc_type,
-                math_audit["status"],
-                json.dumps(math_audit, ensure_ascii=False),
-                json.dumps(
-                    {
-                        "summary": summary,
-                        "import_mapping_v5": import_config,
-                        "context_info": metadata.get("context_info"),
-                    },
-                    ensure_ascii=False
-                ),
-                user_id,
-                job_expires_iso,
-                0
-            ))
+            if continuation:
+                previous, stored, final, period = continuation
+                credits = money(math_audit["total_credits"])
+                debits = money(math_audit["total_debits"])
+                old_expiration = previous.get("expires_at") or ""
+                conn.execute("""
+                    UPDATE jobs
+                    SET period=?, final_reported_balance=?, total_credits=?,
+                        total_debits=?, period_net_movement=?, math_validation_status=?,
+                        math_explanation=?, metadata_json=?, expires_at=?
+                    WHERE id=?
+                """, (
+                    period, str(final), str(credits), str(debits), str(credits - debits),
+                    math_audit["status"], json.dumps(math_audit, ensure_ascii=False),
+                    json.dumps(stored, ensure_ascii=False), max(old_expiration, job_expires_iso), job_id,
+                ))
+            else:
+                conn.execute("""
+                INSERT INTO jobs (
+                    id, filename, file_path, created_at, company_name, cnpj, period, account_code,
+                    initial_balance, final_reported_balance, total_credits, total_debits,
+                    period_net_movement, status, account_type, math_validation_status, math_explanation, metadata_json, user_id,
+                    expires_at, extensions_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    job_id,
+                    _trunc(filename, 255),
+                    str(saved_path),
+                    datetime.now().isoformat(),
+                    _trunc(metadata["company_name"], 255),
+                    _trunc(metadata["cnpj"], 50),
+                    _trunc(metadata["period"], 100),
+                    _trunc(metadata["account_code"], 100),
+                    str(metadata["initial_balance"]),
+                    str(metadata["final_reported_balance"]),
+                    str(summary["total_credits_value"]),
+                    str(summary["total_debits_value"]),
+                    str(summary["period_net_movement"]),
+                    "PROCESSED",
+                    acc_type,
+                    math_audit["status"],
+                    json.dumps(math_audit, ensure_ascii=False),
+                    json.dumps(
+                        {
+                            "summary": summary,
+                            "import_mapping_v5": import_config,
+                            "context_info": metadata.get("context_info"),
+                        },
+                        ensure_ascii=False
+                    ),
+                    user_id,
+                    job_expires_iso,
+                    0
+                ))
             
             for t in transactions:
                 conn.execute("""
@@ -1378,8 +1458,9 @@ async def upload_and_process_ledger(
             """, (
                 str(uuid.uuid4()),
                 job_id,
-                "INITIAL_PROCESSING",
-                f"Processados {len(transactions)} lançamentos e {len(reconciliations)} conciliações.",
+                "CONTINUATION_IMPORT" if continuation else "INITIAL_PROCESSING",
+                (f"Razão anexado ({filename}). " if continuation else "")
+                + f"Processados {len(transactions)} lançamentos e {len(reconciliations)} conciliações.",
                 datetime.now().isoformat()
             ))
         committed = True
@@ -1389,7 +1470,8 @@ async def upload_and_process_ledger(
         return {
             "success": True,
             "job_id": job_id,
-            "message": "Arquivo contábil processado e conciliado com sucesso!",
+            "message": "Razão anexado à conciliação em aberto." if continuation
+            else "Arquivo contábil processado e conciliado com sucesso!",
             "summary": summary,
             "math_audit": math_audit
         }
@@ -1413,9 +1495,13 @@ async def upload_and_process_ledger(
 
     finally:
         if conn is not None:
-            conn.close()
+            try:
+                if not committed:
+                    conn.rollback()
+            finally:
+                conn.close()
 
-        if not committed:
+        if not committed and saved_path is not None:
             saved_path.unlink(missing_ok=True)
 
 def _enrich_retention_fields(row_dict: Dict[str, Any], now_dt: datetime) -> Dict[str, Any]:
@@ -1740,6 +1826,7 @@ def get_open_invoices(job_id: str, authorization: Optional[str] = Header(None)):
 @router.get("/reconciliation/{job_id}/divergences")
 def get_divergences(job_id: str, authorization: Optional[str] = Header(None)):
     from app.engine.reconciler import v5_reference
+    from app.engine.opening_storage_v5 import opening_state
     from app.auth import get_current_user, assert_job_owner
     current_user = get_current_user(authorization)
     conn = get_connection()
@@ -1771,7 +1858,38 @@ def get_divergences(job_id: str, authorization: Optional[str] = Header(None)):
                     d["extracted_nf"] = ref
             debits.append(d)
 
+        _, opening_rows, _ = opening_state(conn, job_id, account_type=acc_type)
+        inv_type = "DEBIT" if acc_type == "RECEIVABLE" else "CREDIT"
+        opening_pending = []
+        for row in opening_rows:
+            value = money(row["value"])
+            if not value:
+                continue
+            side = "DEBIT" if value > 0 else "CREDIT"
+            opening_pending.append({
+                "id": f"opening:{row['opening_index']}",
+                "job_id": job_id,
+                "row_index": row.get("row_index") or row["opening_index"] + 1,
+                "trans_date": row.get("trans_date") or "",
+                "history": row.get("history") or "",
+                "trans_type": side,
+                "extracted_nf": row.get("extracted_nf"),
+                "extracted_supplier": row.get("extracted_supplier"),
+                "amount": row["original"],
+                "status": row["status"],
+                "matched_amount": row["matched_amount"],
+                "remaining_amount": row["remaining_amount"],
+                "is_reversal": 0,
+                "is_duplicate": 0,
+                "opening": {
+                    "index": row["opening_index"],
+                    "hash": row["opening_hash"],
+                    "can_match": side == inv_type,
+                },
+            })
+
         return {
+            "opening_pending": opening_pending,
             "divergent_pairs": [dict(p) for p in pairs],
             "unmapped_debits": debits
         }
@@ -1822,12 +1940,7 @@ def manual_match(job_id: str, payload: ManualMatchRequest, authorization: Option
 
     try:
         assert_job_owner(conn, job_id, current_user)
-        conn.execute("BEGIN IMMEDIATE")
-
-        job_row = conn.execute(
-            "SELECT * FROM jobs WHERE id=?",
-            (job_id,)
-        ).fetchone()
+        job_row = lock_reconciliation_job(conn, job_id)
 
         if not job_row:
 
@@ -3243,6 +3356,7 @@ class OpeningApprovalV5(BaseModel):
     expected_opening: Decimal = Field(gt=0)
     expected_payment: Decimal = Field(gt=0)
     confirm_review: StrictBool = False
+    manual: StrictBool = False
 
 
 @router.get("/reconciliation/{job_id}/opening-suggestions")
@@ -3317,6 +3431,8 @@ def approve_opening_v5(
 ):
     from app.auth import get_current_user, assert_job_owner
     current_user = get_current_user(authorization)
+    if payload.manual and not payload.confirm_review:
+        raise HTTPException(422, "Confirme a revisão da baixa manual.")
 
     import logging
 
@@ -3328,12 +3444,7 @@ def approve_opening_v5(
 
     try:
         assert_job_owner(conn, job_id, current_user)
-        conn.execute("BEGIN IMMEDIATE")
-
-        job = conn.execute(
-            "SELECT * FROM jobs WHERE id=?",
-            (job_id,)
-        ).fetchone()
+        job = lock_reconciliation_job(conn, job_id)
 
         if not job:
 
@@ -3360,7 +3471,8 @@ def approve_opening_v5(
             payload.opening_hash,
             payload.expected_opening,
             payload.expected_payment,
-            allow_review=payload.confirm_review
+            allow_review=payload.confirm_review,
+            manual=payload.manual,
         )
 
         after = current_composition(
@@ -3805,6 +3917,7 @@ async def bank_reconcile_endpoint(
     job_id: Optional[str] = Form(None),
     account_code: Optional[str] = Form("1.1.1.02.000003 – Banco"),
     company_name: Optional[str] = Form(None),
+    group_ledger_entries: bool = Form(True),
     authorization: Optional[str] = Header(None)
 ):
     """
@@ -3905,7 +4018,8 @@ async def bank_reconcile_endpoint(
             ledger_initial_balance=led_init,
             ledger_final_balance=led_final,
             account_code=acc_code,
-            company_name=comp_name
+            company_name=comp_name,
+            group_ledger_entries=group_ledger_entries,
         )
 
         # 4. Save into Database

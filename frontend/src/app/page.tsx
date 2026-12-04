@@ -28,7 +28,7 @@ import { SettingsModal } from "@/components/SettingsModal";
 import LoginView from "@/components/LoginView";
 import { UserManagementModal } from "@/components/UserManagementModal";
 import ActivityMonitorModal from "@/components/ActivityMonitorModal";
-import { api, deleteHistory, extendJobRetention, getStoredAuthUser, getStoredAuthToken, clearStoredAuth, getMe, sendActivityHeartbeat, AuthUser, OnlineUser } from "@/lib/api";
+import { api, approveOpeningV5, type Transaction, deleteHistory, extendJobRetention, getStoredAuthUser, getStoredAuthToken, clearStoredAuth, getMe, sendActivityHeartbeat, AuthUser, OnlineUser } from "@/lib/api";
 import { Loader2, AlertCircle, FileSpreadsheet, History as HistoryIcon, Clock, CalendarPlus } from "lucide-react";
 
 function formatExpiryFull(iso?: string): string {
@@ -67,7 +67,7 @@ export default function Home() {
   const [jobSummary, setJobSummary] = useState<any>(null);
   const [reconciledItems, setReconciledItems] = useState<any[]>([]);
   const [openItems, setOpenItems] = useState<any[]>([]);
-  const [divergencesData, setDivergencesData] = useState<{ divergent_pairs: any[]; unmapped_debits: any[] }>({
+  const [divergencesData, setDivergencesData] = useState<{ divergent_pairs: any[]; unmapped_debits: any[]; opening_pending?: Transaction[] }>({
     divergent_pairs: [],
     unmapped_debits: []
   });
@@ -80,6 +80,9 @@ export default function Home() {
 
   // Modals & responsive navigation
   const [isUploadOpen, setIsUploadOpen] = useState(false);
+  const [uploadContinuation, setUploadContinuation] = useState<{ jobId: string; label: string } | null>(null);
+  const [continuationNotice, setContinuationNotice] = useState<string | null>(null);
+
   const [isAuditOpen, setIsAuditOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -204,7 +207,19 @@ export default function Home() {
     };
   }, []);
 
-  const handleUploadSuccess = async (newJobId: string) => {
+  const handleUploadSuccess = async (newJobId: string, continuing: boolean) => {
+    if (continuing) {
+      if (activeDocumentV5.current !== newJobId) return;
+      setContinuationNotice("Novo Razão anexado. As baixas anteriores e os saldos em aberto foram preservados.");
+      try {
+        await refreshActiveJob();
+        await loadJobs();
+      } catch {
+        setError("O Razão foi anexado, mas a tela não atualizou. Recarregue o documento antes de continuar.");
+      }
+      return;
+    }
+    setContinuationNotice(null);
     await loadJobs();
     setActiveJobId(newJobId);
     setCurrentTab("dashboard");
@@ -332,7 +347,8 @@ export default function Home() {
     invId: string,
     payId: string,
     expectedInvoiceRemaining: string,
-    expectedPaymentRemaining: string
+    expectedPaymentRemaining: string,
+    opening?: Transaction["opening"],
   ) => {
     const jobId = activeJobId;
 
@@ -342,18 +358,26 @@ export default function Home() {
       );
     }
 
-    const result = await api.manualMatch(
-      jobId,
-      invId,
-      payId,
-      "Conciliacao manual revisada pelo usuario.",
-      {
-        expected_invoice_remaining: expectedInvoiceRemaining,
-        expected_payment_remaining: expectedPaymentRemaining,
-        approval_source: "MANUAL",
-        confirm_review: true
-      }
-    );
+    const result = opening
+      ? await approveOpeningV5(jobId, {
+          opening_index: opening.index,
+          opening_hash: opening.hash,
+          payment_trans_id: payId,
+          opening_amount: expectedInvoiceRemaining,
+          payment_amount: expectedPaymentRemaining,
+        }, true)
+      : await api.manualMatch(
+          jobId,
+          invId,
+          payId,
+          "Conciliação manual revisada pelo usuário.",
+          {
+            expected_invoice_remaining: expectedInvoiceRemaining,
+            expected_payment_remaining: expectedPaymentRemaining,
+            approval_source: "MANUAL",
+            confirm_review: true
+          }
+        );
 
     if (!result.success) {
       throw new Error(
@@ -696,6 +720,27 @@ export default function Home() {
               {currentTab === "manual" && (
                 
     <div className="space-y-6">
+        {continuationNotice && (
+          <p role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
+            {continuationNotice}
+          </p>
+        )}
+        {activeJobId && jobSummary?.job?.id === activeJobId && (
+          <div className="flex justify-end">
+            <button
+              type="button"
+              className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700"
+              onClick={() => {
+                setContinuationNotice(null);
+                setUploadContinuation({ jobId: activeJobId, label: jobSummary.job.filename });
+                setIsUploadOpen(true);
+              }}
+            >
+              <CalendarPlus className="h-4 w-4" />
+              Anexar Razão do próximo mês
+            </button>
+          </div>
+        )}
         {activeJobId && (
             <SmartSuggestions
                 revision={refreshRevisionV5}
@@ -714,7 +759,8 @@ export default function Home() {
             <div className="mt-5">
                 <ManualMatchModal
                   key={activeJobId || "manual"}
-                  openInvoices={openItems}
+                  openInvoices={[...(divergencesData.opening_pending || []).filter((item) => item.opening?.can_match), ...openItems]}
+                  openingToReview={(divergencesData.opening_pending || []).filter((item) => !item.opening?.can_match)}
                   unmappedPayments={divergencesData?.unmapped_debits || []}
                   accountType={jobSummary?.job?.account_type || "PAYABLE"}
                   onConfirmMatch={handleManualMatchConfirm}
@@ -786,8 +832,12 @@ export default function Home() {
       {/* Upload Modal */}
       <UploadModal
         isOpen={isUploadOpen}
-        onClose={() => setIsUploadOpen(false)}
-        onUploadSuccess={handleUploadSuccess}
+        continuation={uploadContinuation}
+        onClose={() => {
+          setIsUploadOpen(false);
+          setUploadContinuation(null);
+        }}
+        onUploadSuccess={(id) => void handleUploadSuccess(id, Boolean(uploadContinuation))}
       />
 
       {/* Math Audit Modal */}

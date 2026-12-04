@@ -1,6 +1,7 @@
 
 "use client";
 
+import { formatAccountingDate } from "@/lib/accounting-date";
 import UndoHistory from "@/components/UndoHistory";
 
 import React, {
@@ -351,7 +352,7 @@ export default function UndoReconciliation({
 
           <p className="text-xs">
 
-            Pagamento: {selected.payment_date || "-"}
+            Pagamento: {formatAccountingDate(selected.payment_date)}
             {" | Linha "}{selected.payment_row || "-"}
 
           </p>
@@ -519,11 +520,11 @@ export default function UndoReconciliation({
             <div className="text-xs space-y-1">
 
               <p>
-                Data da NF: {item.invoice_date || "-"}
+                Data da NF: {formatAccountingDate(item.invoice_date)}
               </p>
 
               <p>
-                Pagamento: {item.payment_date || "-"}
+                Pagamento: {formatAccountingDate(item.payment_date)}
                 {" | Linha "}{item.payment_row || "-"}
               </p>
 

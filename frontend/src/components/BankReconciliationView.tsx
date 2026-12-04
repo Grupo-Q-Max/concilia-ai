@@ -305,6 +305,7 @@ export default function BankReconciliationView({
   const [ledgerFile, setLedgerFile] = useState<File | null>(null);
   const [accountCode, setAccountCode] = useState("1.1.1.02.000003 – Banco Itaú Unibanco");
   const [companyName, setCompanyName] = useState(activeJobCompanyName || "");
+  const [groupLedgerEntries, setGroupLedgerEntries] = useState(false);
   const [report, setReport] = useState<BankReconciliationReport | null>(null);
 
   // Convert state
@@ -442,6 +443,7 @@ export default function BankReconciliationView({
         ledgerFile: useCurrentJob ? null : ledgerFile,
         jobId: useCurrentJob ? activeJobId : undefined,
         accountCode,
+        groupLedgerEntries,
         companyName: companyName || activeJobCompanyName || "EMPRESA"
       });
       setReport(res);
@@ -1069,6 +1071,19 @@ export default function BankReconciliationView({
                   )}
                 </div>
               </div>
+
+              <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 accent-blue-600"
+                  checked={groupLedgerEntries}
+                  onChange={(e) => setGroupLedgerEntries(e.target.checked)}
+                />
+                <span>
+                  <span className="block text-sm font-semibold text-slate-800">Somar vários lançamentos do Razão</span>
+                  <span className="block text-xs text-slate-500">Busca o valor do extrato pela soma de lançamentos em qualquer dia do Razão.</span>
+                </span>
+              </label>
 
               {/* Optional Fields */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
