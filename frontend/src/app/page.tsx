@@ -28,7 +28,7 @@ import { SettingsModal } from "@/components/SettingsModal";
 import LoginView from "@/components/LoginView";
 import { UserManagementModal } from "@/components/UserManagementModal";
 import ActivityMonitorModal from "@/components/ActivityMonitorModal";
-import { api, approveOpeningV5, type Transaction, deleteHistory, extendJobRetention, getStoredAuthUser, getStoredAuthToken, clearStoredAuth, getMe, sendActivityHeartbeat, AuthUser, OnlineUser } from "@/lib/api";
+import { api, approveOpeningV5, type Transaction, deleteHistory, extendJobRetention, getStoredAuthUser, getStoredAuthToken, clearStoredAuth, getMe, sendActivityHeartbeat, AuthUser, OnlineUser, JobReadError } from "@/lib/api";
 import { Loader2, AlertCircle, FileSpreadsheet, History as HistoryIcon, Clock, CalendarPlus } from "lucide-react";
 
 function formatExpiryFull(iso?: string): string {
@@ -76,6 +76,7 @@ export default function Home() {
   const [loading, setLoading] = useState(true);
   const [extendingJob, setExtendingJob] = useState(false);
   const [retentionNotice, setRetentionNotice] = useState<string | null>(null);
+  const [documentNotice, setDocumentNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Modals & responsive navigation
@@ -95,6 +96,7 @@ export default function Home() {
     setOpenItems([]);
     setDivergencesData({ divergent_pairs: [], unmapped_debits: [] });
     setSupplierSummary([]);
+    setDocumentNotice(null);
     setError(null);
   };
 
@@ -220,6 +222,7 @@ export default function Home() {
       return;
     }
     setContinuationNotice(null);
+    setDocumentNotice(null);
     await loadJobs();
     setActiveJobId(newJobId);
     setCurrentTab("dashboard");
@@ -278,6 +281,25 @@ export default function Home() {
 
       if (!isCurrent()) return;
 
+      if (err instanceof JobReadError && err.status === 404) {
+        const available = await api.getJobs().catch(() => null);
+        if (!isCurrent()) return;
+        if (Array.isArray(available)) {
+          setJobs(available);
+          if (!available.some((job) => job.id === id)) {
+            const nextId = available[0]?.id ?? null;
+            setDocumentNotice("O Razão selecionado não está mais disponível. A lista de documentos foi atualizada.");
+            setContinuationNotice(null);
+            setUploadContinuation(null);
+            setCurrentTab("dashboard");
+            setLoading(Boolean(nextId));
+            activeDocumentV5.current = nextId;
+            setActiveJobId(nextId);
+            return;
+          }
+        }
+      }
+
       throw err;
 
     } finally {
@@ -290,13 +312,28 @@ export default function Home() {
 
   };
 
+  const loadActiveDocument = async () => {
+    if (!activeJobId) {
+      await loadJobs();
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    try {
+      await refreshActiveJob();
+    } catch (err) {
+      if (activeDocumentV5.current === activeJobId) {
+        setError(err instanceof Error ? err.message : "Falha ao carregar o documento.");
+      }
+    }
+  };
+
   useEffect(() => {
 
     const center = refreshCenterV5.current;
 
     center.invalidate();
-
-    let cancelled = false;
 
     setJobSummary(null);
     setReconciledItems([]);
@@ -313,29 +350,10 @@ export default function Home() {
       return;
     }
 
-    setLoading(true);
-
-    void refreshActiveJob().catch(err => {
-
-      if (
-        cancelled ||
-        activeDocumentV5.current !== activeJobId
-      ) return;
-
-      setError(
-        "Erro ao carregar dados: " +
-        (err instanceof Error
-          ? err.message
-          : String(err))
-      );
-
-      setLoading(false);
-
-    });
+    void loadActiveDocument();
 
     return () => {
 
-      cancelled = true;
       center.invalidate();
 
     };
@@ -382,15 +400,6 @@ export default function Home() {
     if (!result.success) {
       throw new Error(
         result.detail || "Nao foi possivel concluir a baixa."
-      );
-    }
-
-    try {
-      await refreshActiveJob();
-    } catch (err) {
-      window.alert(
-        "Baixa registrada, mas a tela nao foi atualizada. " +
-        "Atualize os dados antes de continuar."
       );
     }
   };
@@ -486,6 +495,7 @@ export default function Home() {
               unmapped_debits: []
             });
             setSupplierSummary([]);
+            setDocumentNotice(null);
             setLoading(true);
             setActiveJobId(e.target.value);
             setCurrentTab("dashboard");
@@ -636,6 +646,11 @@ export default function Home() {
           {currentTab === "balancete" && <BalanceSheetReconciliationView />}
           {currentTab === "auditoria" && <AuditDocumentsView />}
 
+          {!isIndependentTab && documentNotice && (
+            <p role="status" className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+              {documentNotice}
+            </p>
+          )}
           {!isIndependentTab && !loading && !error && activeJobId && jobSummary?.job?.id === activeJobId && (
             <div className="flex justify-end mb-4">
               <a href={api.getTabExportUrl(activeJobId,currentTab)} className="inline-flex items-center gap-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-4 py-2 text-sm font-semibold"><FileSpreadsheet className="w-4 h-4"/>Exportar esta aba (Excel)</a>
@@ -649,13 +664,14 @@ export default function Home() {
           ) : error ? (
             <div className="p-6 rounded-xl bg-white border border-rose-200 shadow-sm text-center space-y-3">
               <AlertCircle className="w-8 h-8 text-rose-500 mx-auto" />
-              <h3 className="text-base font-bold text-slate-900">Atenção ao Conectar Backend</h3>
+              <h3 className="text-base font-bold text-slate-900">Falha ao carregar os dados</h3>
               <p className="text-xs text-slate-500 max-w-md mx-auto">{error}</p>
               <button
-                onClick={() => setIsUploadOpen(true)}
+                type="button"
+                onClick={() => void loadActiveDocument()}
                 className="px-4 py-2 bg-blue-600 text-white text-xs font-semibold rounded-lg shadow hover:bg-blue-500 transition"
               >
-                Importar Arquivo Razão.xls
+                Tentar novamente
               </button>
             </div>
           ) : !activeJobId ? (
@@ -764,6 +780,7 @@ export default function Home() {
                   unmappedPayments={divergencesData?.unmapped_debits || []}
                   accountType={jobSummary?.job?.account_type || "PAYABLE"}
                   onConfirmMatch={handleManualMatchConfirm}
+                  onRefresh={refreshActiveJob}
                 />
             </div>
         </details>

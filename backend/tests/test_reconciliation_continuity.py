@@ -75,6 +75,7 @@ class ReconciliationContinuityTests(TestCase):
         response = self.upload("outubro.csv", october)
         self.assertEqual(response.status_code, 200, response.text)
         job = response.json()["job_id"]
+        self.assertEqual(self.get(job, "summary?include_reconciled=true")["reconciled"], [])
         conn = get_connection()
         with conn:
             conn.execute("INSERT INTO opening_compositions (job_id, payload) VALUES (?, ?)", (
@@ -99,6 +100,8 @@ class ReconciliationContinuityTests(TestCase):
         })
         self.assertEqual(matched.status_code, 200, matched.text)
         approved_before = self.get(job, "reconciled")
+        self.assertEqual(self.get(job, "summary?include_reconciled=true")["reconciled"], approved_before)
+        self.assertNotIn("reconciled", self.get(job, "summary"))
         opening = self.get(job, "opening-suggestions")
         suggestion = next(item for item in opening["items"] if Decimal(item["payment_amount"]) == 10)
         smart_match = self.client.post(f"/api/reconciliation/{job}/opening-approve", headers=self.headers, json={
@@ -129,6 +132,7 @@ class ReconciliationContinuityTests(TestCase):
         self.assertEqual([m["month"] for m in summary["monthly_evolution"]], ["2026-10", "2026-11"])
         self.assertEqual(self.get(job, "open")[0]["remaining_amount"], "70.00")
         self.assertEqual(self.get(job, "reconciled"), approved_before)
+        self.assertEqual(self.get(job, "summary?include_reconciled=true")["reconciled"], approved_before)
         pending = self.get(job, "divergences")
         previous_balance = pending["opening_pending"][0]
         self.assertEqual(previous_balance["remaining_amount"], "40.00")

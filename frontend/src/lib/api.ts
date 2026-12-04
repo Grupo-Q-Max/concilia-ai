@@ -5,6 +5,18 @@
 // Uses relative path if in browser, otherwise fallback to localhost
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "/api";
 
+export class JobReadError extends Error {
+  constructor(public readonly status: number, section: string) {
+    super(`Falha ao carregar ${section} (HTTP ${status}).`);
+  }
+}
+
+async function readJobSection(jobId: string, path: string, section: string) {
+  const res = await authFetch(`${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/${path}`, { cache: "no-store" });
+  if (!res.ok) throw new JobReadError(res.status, section);
+  return res.json();
+}
+
 export interface JobData {
   id: string;
   filename: string;
@@ -437,10 +449,8 @@ export const api = {
     );
   },
 
-  async getSummary(jobId: string) {
-    const res = await authFetch(`${API_BASE}/reconciliation/${jobId}/summary`, { cache: "no-store" });
-    if (!res.ok) throw new Error("Erro ao carregar resumo");
-    return res.json();
+  getSummary(jobId: string) {
+    return readJobSection(jobId, "summary?include_reconciled=true", "o resumo e as baixas");
   },
 
   async getTransactions(jobId: string, params?: { trans_type?: string; status?: string; search?: string }) {
@@ -452,27 +462,16 @@ export const api = {
     return res.json();
   },
 
-  async getReconciled(jobId: string, matchType?: string) {
-    const url = matchType
-      ? `${API_BASE}/reconciliation/${jobId}/reconciled?match_type=${matchType}`
-      : `${API_BASE}/reconciliation/${jobId}/reconciled`;
-    const res = await authFetch(url, { cache: "no-store" });
-    return res.json();
+  getOpen(jobId: string) {
+    return readJobSection(jobId, "open", "as notas em aberto");
   },
 
-  async getOpen(jobId: string) {
-    const res = await authFetch(`${API_BASE}/reconciliation/${jobId}/open`, { cache: "no-store" });
-    return res.json();
+  getDivergences(jobId: string) {
+    return readJobSection(jobId, "divergences", "as divergências");
   },
 
-  async getDivergences(jobId: string) {
-    const res = await authFetch(`${API_BASE}/reconciliation/${jobId}/divergences`, { cache: "no-store" });
-    return res.json();
-  },
-
-  async getSupplierSummary(jobId: string) {
-    const res = await authFetch(`${API_BASE}/reconciliation/${jobId}/supplier-summary`, { cache: "no-store" });
-    return res.json();
+  getSupplierSummary(jobId: string) {
+    return readJobSection(jobId, "supplier-summary", "o resumo por fornecedor ou cliente");
   },
 
   // CONCILIA_V5_APPROVAL_UI_30A3C2
@@ -804,6 +803,7 @@ export async function approveOpeningV5(
         opening_hash: item.opening_hash,
         expected_opening: item.opening_amount,
         expected_payment: item.payment_amount,
+        manual,
         confirm_review: true
       })
     }

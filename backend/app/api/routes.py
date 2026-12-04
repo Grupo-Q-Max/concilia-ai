@@ -1617,7 +1617,11 @@ def extend_job_retention_endpoint(
         conn.close()
 
 @router.get("/reconciliation/{job_id}/summary")
-def get_job_summary(job_id: str, authorization: Optional[str] = Header(None)):
+def get_job_summary(
+    job_id: str,
+    include_reconciled: bool = False,
+    authorization: Optional[str] = Header(None),
+):
     from app.auth import get_current_user, assert_job_owner
     current_user = get_current_user(authorization)
     conn = get_connection()
@@ -1656,13 +1660,16 @@ def get_job_summary(job_id: str, authorization: Optional[str] = Header(None)):
         monthly_evolution = monthly_evolution_v5(conn, job_id)
         status_distribution = [dict(c) for c in counts]
         
-        return {
+        result = {
             "job": job_data,
             "summary": summary,
             "math_audit": math_explanation,
             "status_distribution": status_distribution,
             "monthly_evolution": monthly_evolution
         }
+        if include_reconciled:
+            result["reconciled"] = list_reconciled_pairs(conn, job_id)
+        return result
     finally:
         conn.close()
 
@@ -1704,94 +1711,96 @@ def get_transactions(
 
 @router.get("/reconciliation/{job_id}/reconciled")
 def get_reconciled_pairs(job_id: str, match_type: Optional[str] = None, authorization: Optional[str] = Header(None)):
-    # CONCILIA_V5_REAL_STATUS
     from app.auth import get_current_user, assert_job_owner
     current_user = get_current_user(authorization)
     conn = get_connection()
 
     try:
         assert_job_owner(conn, job_id, current_user)
-        query = """
-            SELECT r.*,
-                i.remaining_amount AS invoice_remaining,
-                i.matched_amount AS invoice_total_matched,
-                i.status AS invoice_status,
-                p.remaining_amount AS payment_remaining,
-                p.status AS payment_status
-            FROM reconciliations r
-            LEFT JOIN transactions i
-                ON i.id = r.invoice_trans_id
-                AND i.job_id = r.job_id
-            LEFT JOIN transactions p
-                ON p.id = r.payment_trans_id
-                AND p.job_id = r.job_id
-            WHERE r.job_id = ? AND r.status != 'UNDONE'
-        """
-
-        params = [job_id]
-
-        if match_type:
-            query += " AND r.match_type = ?"
-            params.append(match_type)
-
-        query += " ORDER BY r.nf ASC"
-
-        items = []
-
-        for row in conn.execute(query, params):
-
-            item = dict(row)
-
-            inv_rem = item.get("invoice_remaining")
-            pay_rem = item.get("payment_remaining")
-
-            if item["status"] != "CONFIRMED":
-                status = {
-                    "PENDING_REVIEW": "Pendente",
-                    "REJECTED": "Rejeitado"
-                }.get(item["status"], item["status"])
-
-            elif item["match_type"] == "REVERSAL":
-                status = "Estorno"
-
-            elif item["match_type"] == "CENT_DIFFERENCE":
-                status = "Divergencia de centavos"
-
-            elif inv_rem is None or pay_rem is None:
-                status = "Vinculo a revisar"
-
-            elif (
-                item.get("invoice_status") == "DIVERGENCIA_CENTAVOS"
-                or item.get("payment_status") == "DIVERGENCIA_CENTAVOS"
-            ):
-                status = "Divergencia de centavos"
-
-            elif money(inv_rem) > 0 or money(pay_rem) > 0:
-                status = "Parcial"
-
-            elif money(inv_rem) == 0 and money(pay_rem) == 0:
-                status = "Quitado"
-
-            else:
-                status = "Revisar saldo"
-
-            item["display_status"] = status
-
-            original = money(item.get("invoice_amount"))
-            accumulated = item.get("invoice_total_matched")
-
-            item["paid_percentage"] = (
-                round(float(money(accumulated) / original * 100), 2)
-                if original > 0 and accumulated is not None
-                else None
-            )
-
-            items.append(item)
-
-        return items
-
+        return list_reconciled_pairs(conn, job_id, match_type)
     finally:
         conn.close()
+
+
+def list_reconciled_pairs(conn, job_id: str, match_type: Optional[str] = None):
+    query = """
+        SELECT r.*,
+            i.remaining_amount AS invoice_remaining,
+            i.matched_amount AS invoice_total_matched,
+            i.status AS invoice_status,
+            p.remaining_amount AS payment_remaining,
+            p.status AS payment_status
+        FROM reconciliations r
+        LEFT JOIN transactions i
+            ON i.id = r.invoice_trans_id
+            AND i.job_id = r.job_id
+        LEFT JOIN transactions p
+            ON p.id = r.payment_trans_id
+            AND p.job_id = r.job_id
+        WHERE r.job_id = ? AND r.status != 'UNDONE'
+    """
+
+    params = [job_id]
+
+    if match_type:
+        query += " AND r.match_type = ?"
+        params.append(match_type)
+
+    query += " ORDER BY r.nf ASC"
+
+    items = []
+
+    for row in conn.execute(query, params):
+
+        item = dict(row)
+
+        inv_rem = item.get("invoice_remaining")
+        pay_rem = item.get("payment_remaining")
+
+        if item["status"] != "CONFIRMED":
+            status = {
+                "PENDING_REVIEW": "Pendente",
+                "REJECTED": "Rejeitado"
+            }.get(item["status"], item["status"])
+
+        elif item["match_type"] == "REVERSAL":
+            status = "Estorno"
+
+        elif item["match_type"] == "CENT_DIFFERENCE":
+            status = "Divergencia de centavos"
+
+        elif inv_rem is None or pay_rem is None:
+            status = "Vinculo a revisar"
+
+        elif (
+            item.get("invoice_status") == "DIVERGENCIA_CENTAVOS"
+            or item.get("payment_status") == "DIVERGENCIA_CENTAVOS"
+        ):
+            status = "Divergencia de centavos"
+
+        elif money(inv_rem) > 0 or money(pay_rem) > 0:
+            status = "Parcial"
+
+        elif money(inv_rem) == 0 and money(pay_rem) == 0:
+            status = "Quitado"
+
+        else:
+            status = "Revisar saldo"
+
+        item["display_status"] = status
+
+        original = money(item.get("invoice_amount"))
+        accumulated = item.get("invoice_total_matched")
+
+        item["paid_percentage"] = (
+            round(float(money(accumulated) / original * 100), 2)
+            if original > 0 and accumulated is not None
+            else None
+        )
+
+        items.append(item)
+
+    return items
 
 
 @router.get("/reconciliation/{job_id}/open")

@@ -52,14 +52,12 @@ export async function fetchJobSnapshotV5(
 
     const [
         summary,
-        reconciled,
         open,
         divergences,
         suppliers
     ] = await Promise.all([
 
         api.getSummary(jobId),
-        api.getReconciled(jobId),
         api.getOpen(jobId),
         api.getDivergences(jobId),
         api.getSupplierSummary(jobId)
@@ -70,7 +68,7 @@ export async function fetchJobSnapshotV5(
         !summary ||
         summary.job?.id !== jobId ||
         !summary.summary ||
-        !Array.isArray(reconciled) ||
+        !Array.isArray(summary.reconciled) ||
         !Array.isArray(open) ||
         !Array.isArray(suppliers) ||
         !Array.isArray(divergences?.divergent_pairs) ||
@@ -87,7 +85,7 @@ export async function fetchJobSnapshotV5(
 
         jobId,
         summary,
-        reconciled,
+        reconciled: summary.reconciled,
         open,
         divergences,
         suppliers,

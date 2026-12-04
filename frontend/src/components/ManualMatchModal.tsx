@@ -28,6 +28,54 @@ interface ManualMatchModalProps {
     expectedPaymentRemaining: string,
     opening?: Transaction["opening"],
   ) => Promise<void>;
+  onRefresh: () => Promise<void>;
+}
+
+interface ManualMatch {
+  invoice: Transaction;
+  payment: Transaction;
+  invoiceBalance: number;
+  paymentBalance: number;
+}
+
+function residualCents(value: string): number {
+  const raw = String(value).trim();
+  if (!/^\d+(?:\.\d{1,2})?$/.test(raw)) {
+    throw new Error("Saldo residual inválido. Atualize os dados.");
+  }
+
+  const [whole, fraction = ""] = raw.split(".");
+  const cents = Number(whole + fraction.padEnd(2, "0"));
+  if (!Number.isSafeInteger(cents) || cents <= 0) {
+    throw new Error("Saldo residual fora do intervalo permitido. Atualize os dados.");
+  }
+  return cents;
+}
+
+function decimalBalance(cents: number): string {
+  const digits = String(cents).padStart(3, "0");
+  return `${digits.slice(0, -2)}.${digits.slice(-2)}`;
+}
+
+function planMatches(invoices: Transaction[], payments: Transaction[]): ManualMatch[] {
+  const invoiceBalances = invoices.map((invoice) => residualCents(invoice.remaining_amount));
+  const paymentBalances = payments.map((payment) => residualCents(payment.remaining_amount));
+  const matches: ManualMatch[] = [];
+
+  for (let index = 0; index < Math.max(invoices.length, payments.length); index += 1) {
+    const invoiceIndex = invoices.length === 1 ? 0 : index;
+    const paymentIndex = payments.length === 1 ? 0 : index;
+    const invoiceBalance = invoiceBalances[invoiceIndex];
+    const paymentBalance = paymentBalances[paymentIndex];
+    const amount = Math.min(invoiceBalance, paymentBalance);
+    if (amount === 0) break;
+
+    matches.push({ invoice: invoices[invoiceIndex], payment: payments[paymentIndex], invoiceBalance, paymentBalance });
+    invoiceBalances[invoiceIndex] -= amount;
+    paymentBalances[paymentIndex] -= amount;
+  }
+
+  return matches;
 }
 
 export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
@@ -35,7 +83,8 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
   unmappedPayments,
   openingToReview = [],
   accountType = "PAYABLE",
-  onConfirmMatch
+  onConfirmMatch,
+  onRefresh,
 }) => {
   const isReceivable = accountType === "RECEIVABLE";
   const [selectedInvs, setSelectedInvs] = useState<string[]>([]);
@@ -60,29 +109,6 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
       else next.add(id);
       return next;
     });
-  };
-
-  const strictResidualV5 = (value: unknown): string => {
-    if (typeof value !== "string" && typeof value !== "number") {
-      throw new Error("Saldo residual ausente. Atualize os dados.");
-    }
-
-    const raw = String(value).trim();
-
-    if (!/^\d+(?:\.\d{1,2})?$/.test(raw)) {
-      throw new Error("Saldo residual invalido. Atualize os dados.");
-    }
-
-    const parts = raw.split(".");
-    const whole = parts[0].replace(/^0+(?=\d)/, "");
-    const fraction = (parts[1] || "").padEnd(2, "0");
-    const normalized = whole + "." + fraction;
-
-    if (!/[1-9]/.test(normalized)) {
-      throw new Error("O saldo residual deve ser positivo.");
-    }
-
-    return normalized;
   };
 
   const [msg, setMsg] = useState<{ text: string; type: "success" | "error" } | null>(null);
@@ -149,85 +175,83 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
     () => Math.round(selectedPayObjs.reduce((acc, p) => acc + parseFloat(String(p.remaining_amount || "0")), 0) * 100) / 100,
     [selectedPayObjs]
   );
-  const isInvalidManyToMany = selectedInvObjs.length > 1 && selectedPayObjs.length > 1;
+  const multiplePairs = selectedInvObjs.length > 1 && selectedPayObjs.length > 1;
+  const { matches, selectionError } = useMemo(() => {
+    if (selectedInvObjs.length !== selectedInvs.length || selectedPayObjs.length !== selectedPays.length) {
+      return { matches: [], selectionError: "Os lançamentos mudaram. Limpe a seleção e selecione os itens novamente." };
+    }
+    if (selectedInvObjs.length === 0 || selectedPayObjs.length === 0) return { matches: [] };
+    if (multiplePairs && selectedInvObjs.length !== selectedPayObjs.length) {
+      return { matches: [], selectionError: "Selecione a mesma quantidade de notas e lançamentos para formar pares." };
+    }
+    try {
+      return { matches: planMatches(selectedInvObjs, selectedPayObjs) };
+    } catch (err) {
+      return { matches: [], selectionError: (err as Error).message };
+    }
+  }, [selectedInvObjs, selectedPayObjs, selectedInvs.length, selectedPays.length, multiplePairs]);
 
-  // Seleção manual livre 1×1, N×1 ou 1×N: clicar em um lado NUNCA sobrescreve o outro lado.
   const handleSelectInvoice = (invId: string) => {
+    if (manualBusyV5.current) return;
     setSelectedInvs((prev) =>
       prev.includes(invId) ? prev.filter((id) => id !== invId) : [...prev, invId]
     );
   };
 
   const handleSelectPayment = (payId: string) => {
+    if (manualBusyV5.current) return;
     setSelectedPays((prev) =>
       prev.includes(payId) ? prev.filter((id) => id !== payId) : [...prev, payId]
     );
   };
 
   const handleMatch = async () => {
-    if (selectedInvObjs.length === 0 || selectedPayObjs.length === 0 || isInvalidManyToMany || manualBusyV5.current) return;
+    if (matches.length === 0 || manualBusyV5.current) return;
+
+    const approved = window.confirm(
+      `Confirmar ${matches.length} ${matches.length === 1 ? "baixa manual" : "baixas manuais"}?\n\n` +
+      "Cada baixa será limitada ao menor saldo do vínculo."
+    );
+    if (!approved) return;
 
     manualBusyV5.current = true;
     setLoading(true);
     setMsg(null);
+    let applied = 0;
+    let error = "";
 
     try {
-      const labelRight = isReceivable ? "recebimento(s)" : "pagamento(s)";
-      const approved = window.confirm(
-        `Confirmar conciliação manual (${selectedInvObjs.length} nota(s) × ${selectedPayObjs.length} ${labelRight})?\n\n` +
-        `Total selecionado em notas: ${formatMoney(totalInvSelected)}\n` +
-        `Total selecionado em ${labelRight}: ${formatMoney(totalPaySelected)}\n\n` +
-        `A baixa será limitada ao menor saldo disponível.\n` +
-        `Confirme somente após revisar os lançamentos.`
-      );
-
-      if (!approved) return;
-
-      let appliedPairs = 0;
-
-      if (selectedInvObjs.length >= 1 && selectedPayObjs.length === 1) {
-        // 1×1 ou N notas × 1 pagamento
-        const pay = selectedPayObjs[0];
-        let payRemCents = Math.round(parseFloat(strictResidualV5(pay.remaining_amount)) * 100);
-        for (const inv of selectedInvObjs) {
-          if (payRemCents <= 0) break;
-          const invRemStr = strictResidualV5(inv.remaining_amount);
-          const invRemCents = Math.round(parseFloat(invRemStr) * 100);
-          const payRemStr = (payRemCents / 100).toFixed(2);
-          await onConfirmMatch(inv.id, pay.id, invRemStr, payRemStr, inv.opening);
-          payRemCents -= Math.min(invRemCents, payRemCents);
-          appliedPairs += 1;
-        }
-      } else {
-        // 1 nota × N pagamentos
-        const inv = selectedInvObjs[0];
-        let invRemCents = Math.round(parseFloat(strictResidualV5(inv.remaining_amount)) * 100);
-        for (const pay of selectedPayObjs) {
-          if (invRemCents <= 0) break;
-          const payRemStr = strictResidualV5(pay.remaining_amount);
-          const payRemCents = Math.round(parseFloat(payRemStr) * 100);
-          const invRemStr = (invRemCents / 100).toFixed(2);
-          await onConfirmMatch(inv.id, pay.id, invRemStr, payRemStr, inv.opening);
-          invRemCents -= Math.min(invRemCents, payRemCents);
-          appliedPairs += 1;
-        }
+      for (const { invoice, payment, invoiceBalance, paymentBalance } of matches) {
+        await onConfirmMatch(
+          invoice.id,
+          payment.id,
+          decimalBalance(invoiceBalance),
+          decimalBalance(paymentBalance),
+          invoice.opening,
+        );
+        applied += 1;
       }
+    } catch (err) {
+      const { invoice, payment } = matches[applied];
+      const nf = displayNf(invoice.extracted_nf, invoice.history);
+      const detail = err instanceof Error ? ` ${err.message}` : "";
+      error = `Não foi possível confirmar a baixa da NF ${nf} com o lançamento #${payment.row_index}.${detail}`;
+    }
 
-      setMsg({
-        text:
-          appliedPairs > 1
-            ? `Conciliação manual 1-para-N aplicada com sucesso (${appliedPairs} baixas auditadas)!`
-            : "Conciliação manual aplicada e auditada com sucesso!",
-        type: "success",
-      });
-      setSelectedInvs([]);
-      setSelectedPays([]);
-    } catch (err: any) {
-      setMsg({ text: `Erro ao conciliar: ${err.message}`, type: "error" });
+    setSelectedInvs([]);
+    setSelectedPays([]);
+    try {
+      await onRefresh();
+    } catch {
+      error = `${error} Recarregue o documento para consultar os saldos atualizados.`.trim();
     } finally {
       manualBusyV5.current = false;
       setLoading(false);
     }
+    setMsg({
+      text: `${applied} de ${matches.length} baixas confirmadas. ${error}`.trim(),
+      type: error ? "error" : "success",
+    });
   };
 
   return (
@@ -243,8 +267,8 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
           </h3>
           <p className="text-xs text-slate-500 mt-1">
             {isReceivable
-              ? "Seleção livre sem sugestões automáticas: escolha manualmente uma nota a receber à esquerda e um recebimento à direita."
-              : "Seleção livre sem sugestões automáticas: escolha manualmente uma nota em aberto à esquerda e um pagamento à direita."}
+              ? "Para conciliar vários pares, selecione as notas e os recebimentos na ordem em que devem ser vinculados."
+              : "Para conciliar vários pares, selecione as notas e os pagamentos na ordem em que devem ser vinculados."}
           </p>
         </div>
 
@@ -252,6 +276,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
           {(selectedInvs.length > 0 || selectedPays.length > 0) && (
             <button
               type="button"
+              disabled={loading}
               onClick={() => {
                 setSelectedInvs([]);
                 setSelectedPays([]);
@@ -283,6 +308,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
 
       {msg ? (
         <div
+          role="status"
           className={`p-3 rounded-lg text-xs font-medium border flex items-center space-x-2 ${
             msg.type === "success"
               ? "bg-emerald-50 text-emerald-800 border-emerald-200"
@@ -342,7 +368,8 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
               </div>
             ) : (
               filteredInvoices.map((inv) => {
-                const isSelected = selectedInvs.includes(inv.id);
+                const selectionIndex = selectedInvs.indexOf(inv.id);
+                const isSelected = selectionIndex >= 0;
                 const isHistExpanded = showFullHistory || expandedHistories.has(inv.id);
 
                 return (
@@ -361,7 +388,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                         {isSelected && (
                           <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-600 text-white inline-flex items-center gap-0.5">
                             <Check className="w-2.5 h-2.5" />
-                            Selecionada
+                            {multiplePairs ? `Par ${selectionIndex + 1}` : "Selecionada"}
                           </span>
                         )}
                       </div>
@@ -443,7 +470,8 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
               </div>
             ) : (
               filteredPayments.map((pay) => {
-                const isSelected = selectedPays.includes(pay.id);
+                const selectionIndex = selectedPays.indexOf(pay.id);
+                const isSelected = selectionIndex >= 0;
                 const isHistExpanded = showFullHistory || expandedHistories.has(pay.id);
 
                 return (
@@ -462,7 +490,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                         {isSelected && (
                           <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-blue-600 text-white inline-flex items-center gap-0.5">
                             <Check className="w-2.5 h-2.5" />
-                            Selecionado
+                            {multiplePairs ? `Par ${selectionIndex + 1}` : "Selecionado"}
                           </span>
                         )}
                       </div>
@@ -529,6 +557,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                   <span className="font-mono text-sm text-amber-900">{formatMoney(totalInvSelected)}</span>
                   <button
                     type="button"
+                    disabled={loading}
                     onClick={() => setSelectedInvs([])}
                     className="text-[10px] font-semibold text-amber-700 hover:text-amber-950 underline"
                     title="Desmarcar todas as notas"
@@ -561,6 +590,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                         <span className="font-mono font-bold text-amber-900">{formatMoney(inv.remaining_amount)}</span>
                         <button
                           type="button"
+                          disabled={loading}
                           onClick={() => handleSelectInvoice(inv.id)}
                           className="text-amber-600 hover:text-rose-600"
                           title="Remover nota"
@@ -592,6 +622,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                   <span className="font-mono text-sm text-blue-900">{formatMoney(totalPaySelected)}</span>
                   <button
                     type="button"
+                    disabled={loading}
                     onClick={() => setSelectedPays([])}
                     className="text-[10px] font-semibold text-blue-700 hover:text-blue-950 underline"
                     title="Desmarcar todos"
@@ -624,6 +655,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                         <span className="font-mono font-bold text-blue-900">{formatMoney(pay.remaining_amount)}</span>
                         <button
                           type="button"
+                          disabled={loading}
                           onClick={() => handleSelectPayment(pay.id)}
                           className="text-blue-600 hover:text-rose-600"
                           title="Remover lançamento"
@@ -646,14 +678,40 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
         </div>
       )}
 
+      {multiplePairs && matches.length > 0 && (
+        <div className="rounded-xl border border-slate-200 px-4 py-3 text-xs">
+          <h4 className="mb-2 font-bold text-slate-800">Revise os pares antes de confirmar</h4>
+          <ol className="list-decimal divide-y divide-slate-100 pl-5 marker:font-bold marker:text-slate-600">
+            {matches.map(({ invoice, payment, invoiceBalance, paymentBalance }) => (
+              <li key={invoice.id} className="py-1.5 pl-1">
+                <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+                  <span className="inline-flex flex-wrap items-center gap-2 font-semibold text-slate-800">
+                    <span>NF {displayNf(invoice.extracted_nf, invoice.history)} · {formatMoney(decimalBalance(invoiceBalance))}</span>
+                    <ArrowRight aria-label="vinculada a" className="h-3.5 w-3.5 text-slate-400" />
+                    <span>Lançamento #{payment.row_index} · {formatMoney(decimalBalance(paymentBalance))}</span>
+                  </span>
+                  {invoiceBalance !== paymentBalance && (
+                    <span className="text-amber-800">
+                      Baixa parcial de {formatMoney(decimalBalance(Math.min(invoiceBalance, paymentBalance)))}
+                    </span>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+
       {/* Barra de Ação e Associação */}
       <div className="p-4 bg-slate-100/90 rounded-xl border border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-4">
         <div className="text-xs text-slate-700">
-          {isInvalidManyToMany ? (
+          {selectionError ? (
             <span className="text-rose-700 font-semibold">
-              Para manter rastreabilidade exata, selecione 1×1, várias notas × 1 {isReceivable ? "recebimento" : "pagamento"} ou 1 nota × vários {isReceivable ? "recebimentos" : "pagamentos"}.
+              {selectionError}
             </span>
-          ) : selectedInvObjs.length > 0 && selectedPayObjs.length > 0 ? (
+          ) : multiplePairs ? (
+            <span className="font-semibold">{matches.length} pares para conciliar</span>
+          ) : matches.length > 0 ? (
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-bold text-amber-900 bg-amber-100 px-2.5 py-1 rounded border border-amber-200">
                 {selectedInvObjs.length === 1
@@ -679,14 +737,15 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
           ) : (
             <span className="text-slate-500 italic">
               {isReceivable
-                ? "Selecione uma ou mais notas à esquerda e recebimentos à direita (1×1, N×1 ou 1×N)."
-                : "Selecione uma ou mais notas à esquerda e pagamentos à direita (1×1, N×1 ou 1×N)."}
+                ? "Selecione as notas à esquerda e os recebimentos à direita."
+                : "Selecione as notas à esquerda e os pagamentos à direita."}
             </span>
           )}
         </div>
 
         <button
-          disabled={selectedInvObjs.length === 0 || selectedPayObjs.length === 0 || isInvalidManyToMany || loading}
+          type="button"
+          disabled={matches.length === 0 || loading}
           onClick={handleMatch}
           className="px-6 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-300 text-white rounded-lg text-xs font-bold shadow-md transition disabled:cursor-not-allowed whitespace-nowrap flex items-center gap-2"
         >
@@ -696,7 +755,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
               <span>Conciliando e auditando...</span>
             </>
           ) : (
-            <span>Confirmar Conciliação Manual</span>
+            <span>{multiplePairs && matches.length > 0 ? `Confirmar ${matches.length} pares` : "Confirmar Conciliação Manual"}</span>
           )}
         </button>
       </div>
