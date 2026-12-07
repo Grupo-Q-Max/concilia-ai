@@ -35,6 +35,7 @@ function ModuleLoading() {
 const BankReconciliationView = dynamic(() => import("@/components/BankReconciliationView"), { loading: ModuleLoading });
 const BalanceSheetReconciliationView = dynamic(() => import("@/components/BalanceSheetReconciliationView"), { loading: ModuleLoading });
 const AuditDocumentsView = dynamic(() => import("@/components/AuditDocumentsView"), { loading: ModuleLoading });
+const PayrollPostingsView = dynamic(() => import("@/components/PayrollPostingsView"), { loading: ModuleLoading });
 const SmartSuggestions = dynamic(() => import("@/components/SmartSuggestions"), { loading: ModuleLoading });
 
 function formatExpiryFull(iso?: string): string {
@@ -103,6 +104,7 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
       bank: "Conciliação Bancária",
       balancete: "Mapa de Conciliação",
       auditoria: "Auditoria Contábil",
+      payroll: "Lançamentos Folha",
     };
     const label = tabLabels[currentTab] || "Painel";
     let stopped = false;
@@ -572,6 +574,7 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
           )}
           {currentTab === "balancete" && <BalanceSheetReconciliationView />}
           {currentTab === "auditoria" && <AuditDocumentsView />}
+          {currentTab === "payroll" && <PayrollPostingsView />}
 
           {!isIndependentTab && documentNotice && (
             <p role="status" className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">

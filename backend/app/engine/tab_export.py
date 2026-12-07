@@ -39,7 +39,7 @@ LABELS.update({
 
 # CONCILIA_V5_PROFESSIONAL_EXCEL_24E
 
-def make_workbook(sheets):
+def make_workbook(sheets, *, money_fields=frozenset()):
 
     import json
     import math
@@ -128,7 +128,7 @@ def make_workbook(sheets):
         return PatternFill("solid", fgColor=color)
 
     def is_money(key):
-        return key in MONEY or key.endswith("_value")
+        return key in MONEY or key in money_fields or key.endswith("_value")
 
     def set_text(cell, value):
 

@@ -23,6 +23,7 @@ from app.api.auth_routes import router as auth_router
 from app.api.audit_routes import router as audit_router
 from app.api.bank_routes import router as bank_router
 from app.api.balance_sheet_routes import router as balance_sheet_router
+from app.api.payroll_routes import router as payroll_router
 from app.api.companies_extras_routes import router as companies_extras_router
 from app.api.activity_routes import (
     router as activity_router,
@@ -139,7 +140,7 @@ def health_check():
 
 # Include REST API routers
 app.include_router(router)
-for workflow_router in (auth_router, audit_router, bank_router, balance_sheet_router):
+for workflow_router in (auth_router, audit_router, bank_router, balance_sheet_router, payroll_router):
     app.include_router(workflow_router, prefix="/api")
 app.include_router(companies_extras_router)
 app.include_router(activity_router)

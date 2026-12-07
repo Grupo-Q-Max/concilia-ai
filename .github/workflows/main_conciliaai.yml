@@ -103,7 +103,7 @@ jobs:
         run: |
           export SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
           docker run -d --name concilia-ci -p 127.0.0.1:8000:8000 -e SECRET_KEY concilia-ai:ci
-          curl --fail --retry 15 --retry-connrefused --retry-delay 2 http://127.0.0.1:8000/api/health
+          curl --fail --retry 15 --retry-all-errors --retry-delay 2 http://127.0.0.1:8000/api/health
           curl --fail http://127.0.0.1:8000/ --output /dev/null
           docker exec concilia-ci python -c 'import onnxruntime; from rapidocr import RapidOCR; RapidOCR()'
       - if: failure()

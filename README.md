@@ -36,6 +36,10 @@ Para agregar competências, inclua razões do mesmo CNPJ, mesma conta e período
 
 Na conciliação bancária, confira o extrato e o razão de origem. O sistema indica separadamente divergência de saldo e pendências de lançamentos. Valores e datas ambíguos vão para conferência. Nos arquivos escaneados, confirme a leitura do OCR antes de fechar. Um saldo que o sistema não conseguiu identificar aparece como pendência de conferência.
 
+No **Condomínio**, os créditos de cobrança como `Mov Tit Cob Disp` são comparados com os recebimentos do mesmo dia e preservam cada item da composição na tela e no Excel. Uma composição ausente ou ambígua fica pendente para conferência.
+
+Em **Lançamentos Folha**, anexe o relatório de movimentos e o relatório com `DPTO` e `EMPREGADO` ou `MATRÍCULA`. Corrija os vínculos pendentes antes de gerar o resumo por tipo de evento e departamento. O Excel inclui os proventos, descontos, totais por departamento e os informativos em aba separada. É possível preencher as contas de débito e crédito antes da exportação.
+
 O upload aceita até 50 MB por arquivo, 24 arquivos por lote e 128 MB por requisição. Arquivos maiores precisam ser divididos. Use arquivos sintéticos ou anonimizados ao reportar erros.
 
 ## Testes

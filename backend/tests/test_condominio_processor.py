@@ -2,6 +2,7 @@ import io
 import os
 import tempfile
 import unittest
+from datetime import date
 
 import openpyxl
 
@@ -45,6 +46,42 @@ def _make_extrato_xlsx(path: str, rows) -> None:
 
 
 class TestCondominioProcessor(unittest.TestCase):
+    def test_daily_collection_preserves_every_receipt_and_ignores_other_days_and_units(self):
+        with tempfile.TemporaryDirectory() as directory:
+            consolidated = os.path.join(directory, "consolidado.xlsx")
+            statement = os.path.join(directory, "america.xlsx")
+            output = os.path.join(directory, "resultado.xlsx")
+            workbook = openpyxl.Workbook()
+            sheet = workbook.active
+            sheet.append(["HISTÓRICO", "DATA", "DÉBITO", "CRÉDITO"])
+            components = [
+                ("Taxa condomínio", 696.73), ("Consumo de água", 112.57),
+                ("Energia elétrica", 82.66), ("Demais recebimentos", 7764.12),
+            ]
+            for history, amount in components:
+                sheet.append([f"Boleto: 1234 / {history} - Unidade: Condomínio América Business Park / 409",
+                              date(2026, 10, 1), amount, 0])
+            sheet.append(["Boleto: 4321 / Outra data - Unidade: Condomínio América Business Park / 100",
+                          date(2026, 10, 2), 8656.08, 0])
+            sheet.append(["Boleto: 1234 / Outra unidade - Unidade: Condomínio Delta / 100",
+                          date(2026, 10, 1), 8656.08, 0])
+            workbook.save(consolidated)
+            _make_extrato_xlsx(statement, [("01/10/2026", "Mov Tit Cob Disp 01/10S", 8656.08)])
+            result = process_condominio_reconciliation(consolidated, "consolidado.xlsx", [
+                (statement, "america.xlsx", "América Business Park"),
+            ])
+            condo = result["condominios"][0]
+            self.assertEqual(condo["summary"]["encontrados_count"], 1)
+            self.assertEqual(condo["summary"]["valor_encontrados"], 8656.08)
+            match = condo["encontrados"][0]
+            self.assertEqual(match["consolidated_items_count"], 4)
+            self.assertEqual([row["amount"] for row in match["consolidated_items"]], [amount for _, amount in components])
+            export_condominio_to_excel(result, output)
+            exported = openpyxl.load_workbook(output, read_only=True)
+            recorded = [row[3] for row in exported["Lançamento"].iter_rows(min_row=4, values_only=True)]
+            self.assertEqual(recorded, [amount for _, amount in components])
+            exported.close()
+
     def test_infer_condo_name_from_filename(self):
         self.assertEqual(
             infer_condo_name_from_filename("09_2026 extratos cc e invest. philadelphia 1.pdf"),

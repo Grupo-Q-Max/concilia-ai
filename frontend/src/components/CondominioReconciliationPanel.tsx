@@ -254,6 +254,7 @@ export default function CondominioReconciliationPanel() {
             consolidated_date_br: prop.consolidated_date_br,
             consolidated_history: prop.consolidated_history,
             consolidated_items_count: prop.consolidated_items_count,
+            consolidated_items: prop.proposed_items,
           },
         ],
       };
@@ -307,6 +308,7 @@ export default function CondominioReconciliationPanel() {
             consolidated_date_br: prop.consolidated_date_br,
             consolidated_history: prop.consolidated_history,
             consolidated_items_count: prop.consolidated_items_count,
+            consolidated_items: prop.proposed_items,
           })),
         ],
       };
@@ -1075,7 +1077,7 @@ export default function CondominioReconciliationPanel() {
                               <th className="py-2 px-3 text-right font-extrabold">Valor</th>
                               <th className="py-2 px-3 font-extrabold">Vínculo</th>
                               <th className="py-2 px-3 font-extrabold">Data Consol.</th>
-                              <th className="py-2 px-3 font-extrabold">Histórico no Consolidado</th>
+                              <th className="py-2 px-3 font-extrabold">Composição no consolidado</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-emerald-100 bg-white">
@@ -1103,9 +1105,16 @@ export default function CondominioReconciliationPanel() {
                                   {row.consolidated_date_br}
                                 </td>
                                 <td className="py-2.5 px-3 text-slate-600 max-w-[380px]">
-                                  <p className="line-clamp-2" title={row.consolidated_history}>
-                                    {row.consolidated_history}
-                                  </p>
+                                  {row.consolidated_items?.length ? (
+                                    <ul className="divide-y divide-slate-100">
+                                      {row.consolidated_items.map((item, index) => (
+                                        <li key={index} className="flex items-start justify-between gap-3 py-1.5">
+                                          <span><span className="mr-2 whitespace-nowrap font-medium">{item.date_br}</span>{item.history}</span>
+                                          <span className="whitespace-nowrap font-mono font-semibold text-slate-800">{fmtMoney(item.amount)}</span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  ) : <p>{row.consolidated_history}</p>}
                                 </td>
                               </tr>
                             ))}
