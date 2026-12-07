@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse
 
 from app.database import init_db
 from app.api.routes import router
+from app.api.payroll_routes import router as payroll_router
 from app.api.companies_extras_routes import router as companies_extras_router
 from app.api.activity_routes import (
     router as activity_router,
@@ -125,6 +126,7 @@ def health_check():
 
 # Include REST API routers
 app.include_router(router)
+app.include_router(payroll_router, prefix="/api")
 app.include_router(companies_extras_router)
 app.include_router(activity_router)
 

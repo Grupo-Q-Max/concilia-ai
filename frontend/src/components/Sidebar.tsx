@@ -13,6 +13,7 @@ import {
   Landmark,
   FileSpreadsheet,
   ClipboardCheck,
+  ClipboardList,
   X,
   ChevronDown,
   ChevronRight,
@@ -29,10 +30,11 @@ export type NavTab =
   | "bank"
   | "balancete"
   | "auditoria"
+  | "payroll"
   | "history";
 
 export function isIndependentModule(tab?: NavTab) {
-  return tab === "bank" || tab === "balancete" || tab === "auditoria";
+  return tab === "bank" || tab === "balancete" || tab === "auditoria" || tab === "payroll";
 }
 
 interface SidebarProps {
@@ -141,6 +143,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const accountingSections = [
     { id: "balancete" as const, title: "Fechamento Contábil", label: "Mapa de Conciliação", icon: FileSpreadsheet, badge: "Novo" },
     { id: "auditoria" as const, title: "Módulo Auditoria", label: "Auditoria", icon: ClipboardCheck },
+    { id: "payroll" as const, title: "Folha de pagamento", label: "Lançamentos Folha", icon: ClipboardList },
   ];
 
   return (

@@ -1371,6 +1371,7 @@ export interface CondominioEncontradoRow {
   consolidated_date_br: string;
   consolidated_history: string;
   consolidated_items_count: number;
+  consolidated_items?: CondominioPropostaItem[];
 }
 
 export interface CondominioNaoEncontradoRow {

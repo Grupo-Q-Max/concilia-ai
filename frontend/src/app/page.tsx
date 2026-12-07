@@ -11,6 +11,7 @@ import {
 import BankReconciliationView from "@/components/BankReconciliationView";
 import BalanceSheetReconciliationView from "@/components/BalanceSheetReconciliationView";
 import AuditDocumentsView from "@/components/AuditDocumentsView";
+import dynamic from "next/dynamic";
 import SmartSuggestions from "@/components/SmartSuggestions";
 import React, { useState, useEffect } from "react";
 import { Header } from "@/components/Header";
@@ -30,6 +31,8 @@ import { UserManagementModal } from "@/components/UserManagementModal";
 import ActivityMonitorModal from "@/components/ActivityMonitorModal";
 import { api, approveOpeningV5, type Transaction, deleteHistory, extendJobRetention, getStoredAuthUser, getStoredAuthToken, clearStoredAuth, getMe, sendActivityHeartbeat, AuthUser, OnlineUser, JobReadError } from "@/lib/api";
 import { Loader2, AlertCircle, FileSpreadsheet, History as HistoryIcon, Clock, CalendarPlus } from "lucide-react";
+
+const PayrollPostingsView = dynamic(() => import("@/components/PayrollPostingsView"));
 
 function formatExpiryFull(iso?: string): string {
   if (!iso) return "";
@@ -115,6 +118,7 @@ export default function Home() {
       bank: "Conciliação Bancária",
       balancete: "Mapa de Conciliação",
       auditoria: "Auditoria Contábil",
+      payroll: "Lançamentos Folha",
     };
     const label = tabLabels[currentTab] || "Painel";
     let stopped = false;
@@ -645,6 +649,7 @@ export default function Home() {
           )}
           {currentTab === "balancete" && <BalanceSheetReconciliationView />}
           {currentTab === "auditoria" && <AuditDocumentsView />}
+          {currentTab === "payroll" && <PayrollPostingsView />}
 
           {!isIndependentTab && documentNotice && (
             <p role="status" className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">

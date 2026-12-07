@@ -25,7 +25,7 @@ from __future__ import annotations
 import os
 import re
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from math import gcd
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -35,6 +35,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from app.engine.associacoes_processor import process_associacoes_files
+from app.engine.bank_matching import GROUP_WORK_BUDGET, unique_group
 from app.engine.elyon_processor import (
     _extract_extrato_from_pdf,
     _extract_extrato_rows,
@@ -45,6 +46,8 @@ from app.engine.elyon_processor import (
 _BOLETO_RE = re.compile(r"boleto:\s*(\d+)", re.IGNORECASE)
 _CUSTAS_RE = re.compile(r"\btar\.?\s*[/.-]?\s*custas\b|\bcustas cobranca\b")
 _CUSTAS_HISTORY = "PAGAMENTO Tar/Custas Cobrança"
+_DAILY_COLLECTION = re.compile(r"\bmov(?:imento)?\s+tit(?:ulos?)?\.?\s+cob(?:ranca)?\.?\s+disp", re.I)
+_UNIT = re.compile(r"\bunidade\s*:\s*([^/]+)", re.I)
 
 
 def _norm_text(s: str) -> str:
@@ -104,6 +107,50 @@ def _parse_iso_date(d: str) -> Optional[datetime]:
         return datetime.strptime(str(d)[:10], "%Y-%m-%d")
     except Exception:
         return None
+
+
+def _collection_lot(transaction):
+    return transaction["amount"] > 0 and _DAILY_COLLECTION.search(_norm_text(transaction["history"])) is not None
+
+
+def _component_rows(indices, rows, amounts):
+    return [
+        {"date": rows[index]["date"], "date_br": rows[index]["date_br"],
+         "history": rows[index]["history"], "amount": amounts[index]}
+        for index in indices
+    ]
+
+
+def _found_receipts(transaction, indices, rows, amounts, label):
+    components = _component_rows(indices, rows, amounts)
+    first = components[0]
+    return {
+        "date": transaction["date"], "date_br": transaction["date_br"],
+        "extrato_history": transaction["history"], "amount": transaction["amount"],
+        "match_type": label, "consolidated_date": first["date"], "consolidated_date_br": first["date_br"],
+        "consolidated_history": first["history"], "consolidated_items_count": len(components),
+        "consolidated_items": components,
+    }
+
+
+def _unit_name(history):
+    match = _UNIT.search(_norm_text(history))
+    return match[1].strip() if match else ""
+
+
+def _daily_candidates(indices, condo_name, rows, single_statement):
+    tokens = set(_condo_tokens(condo_name))
+    named, unnamed = [], []
+    for index in indices:
+        history = rows[index]["history"]
+        unit = _unit_name(history)
+        if tokens and tokens.issubset(set(re.findall(r"\w+", unit or _norm_text(history)))):
+            named.append(index)
+        elif not unit:
+            unnamed.append(index)
+    if named:
+        return named
+    return unnamed if single_statement and len(unnamed) == len(indices) else []
 
 
 def infer_condo_name_from_filename(filename: str) -> str:
@@ -323,13 +370,16 @@ def process_condominio_reconciliation(
     cons_cents: List[int] = [int(round(a * 100)) for a in cons_amounts]
 
     # Pre-index Boleto groups by (boleto_num, date)
-    boleto_groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    boleto_groups: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    positive_by_date = defaultdict(list)
     for idx, r in enumerate(cons_rows):
+        if cons_cents[idx] > 0 and cons_dates[idx]:
+            positive_by_date[r["date"]].append(idx)
         m = _BOLETO_RE.search(r.get("history") or "")
         if not m:
             continue
         bnum = m.group(1)
-        key = (bnum, r["date"])
+        key = (bnum, r["date"], _unit_name(r["history"]))
         if key not in boleto_groups:
             boleto_groups[key] = {
                 "boleto": bnum,
@@ -384,6 +434,9 @@ def process_condominio_reconciliation(
         for tx in txs:
             tx_amt = tx["amount"]
             tx_hist = tx["history"]
+            if _collection_lot(tx):
+                pending.append(tx)
+                continue
 
             # --- Special Rule: "Rend Pago / Res / Apl Aplic Aut Mais" & "Tar/Custas Cobrança" -> Lançamento ---
             if _is_rendimento_aplic(tx_hist):
@@ -412,20 +465,7 @@ def process_condominio_reconciliation(
                     key=lambda i: _history_score(cons_rows[i]["history"], tx_hist, tokens),
                 )
                 claimed_indices.add(best_idx)
-                cr = cons_rows[best_idx]
-                encontrados.append(
-                    {
-                        "date": tx["date"],
-                        "date_br": tx["date_br"],
-                        "extrato_history": tx_hist,
-                        "amount": tx_amt,
-                        "match_type": "Exato (Data e Valor)",
-                        "consolidated_date": cr["date"],
-                        "consolidated_date_br": cr["date_br"],
-                        "consolidated_history": cr["history"],
-                        "consolidated_items_count": 1,
-                    }
-                )
+                encontrados.append(_found_receipts(tx, [best_idx], cons_rows, cons_amounts, "Exato (Data e Valor)"))
                 continue
 
             # --- Tier 2: Grouped Boleto on SAME Date -> Automatic Match ---
@@ -444,19 +484,10 @@ def process_condominio_reconciliation(
                 best_g = same_day_boletos[0]
                 for i in best_g["indices"]:
                     claimed_indices.add(i)
-                encontrados.append(
-                    {
-                        "date": tx["date"],
-                        "date_br": tx["date_br"],
-                        "extrato_history": tx_hist,
-                        "amount": tx_amt,
-                        "match_type": f"Agrupado (Boleto {best_g['boleto']} • {len(best_g['indices'])} itens)",
-                        "consolidated_date": best_g["date"],
-                        "consolidated_date_br": best_g["date_br"],
-                        "consolidated_history": best_g["sample_history"],
-                        "consolidated_items_count": len(best_g["indices"]),
-                    }
-                )
+                encontrados.append(_found_receipts(
+                    tx, best_g["indices"], cons_rows, cons_amounts,
+                    f"Agrupado (Boleto {best_g['boleto']} • {len(best_g['indices'])} itens)",
+                ))
                 continue
 
             pending.append(tx)
@@ -464,12 +495,51 @@ def process_condominio_reconciliation(
     # Finish automatic matches in every statement before reserving rows for proposals.
     proposed_indices: Set[int] = set()
     prop_seq = 0
+    budget = GROUP_WORK_BUDGET
+    lot_failures = {}
+    for condo, pending in pending_statements:
+        lot_counts = Counter((tx["date"], tx["amount"]) for tx in pending if _collection_lot(tx))
+        for tx in pending:
+            if not _collection_lot(tx):
+                continue
+            candidates = _daily_candidates(
+                [index for index in positive_by_date.get(tx["date"], ()) if index not in claimed_indices],
+                condo["name"], cons_rows, len(condominios_out) == 1,
+            )
+            amounts = [cons_cents[index] for index in candidates]
+            target = round(tx["amount"] * 100)
+            reason = "Nenhuma composição de recebimentos do mesmo dia confere com o crédito."
+            selected = []
+            if lot_counts[tx["date"], tx["amount"]] > 1:
+                reason = "Existem créditos de cobrança com a mesma data e valor. A composição precisa ser conferida."
+            elif amounts and sum(amounts) == target:
+                selected = candidates
+            elif len(amounts) > 1 and budget > 0:
+                positions, budget, issue = unique_group(target, amounts, budget)
+                if positions:
+                    selected = [candidates[position] for position in positions]
+                elif issue:
+                    reason = f"Composição do mesmo dia pendente: {issue}."
+            if selected:
+                claimed_indices.update(selected)
+                condo["encontrados"].append(_found_receipts(
+                    tx, selected, cons_rows, cons_amounts, f"Recebimentos do dia ({len(selected)} itens)",
+                ))
+            lot_failures[id(tx)] = None if selected else reason
+
     for condo, pending in pending_statements:
         tokens = _condo_tokens(condo["name"])
         propostas = condo["propostas"]
         nao_encontrados = condo["nao_encontrados"]
 
         for tx in pending:
+            if _collection_lot(tx):
+                if reason := lot_failures[id(tx)]:
+                    nao_encontrados.append({
+                        "date": tx["date"], "date_br": tx["date_br"], "extrato_history": tx["history"],
+                        "amount": tx["amount"], "reason": "Composição de recebimentos pendente", "observation": reason,
+                    })
+                continue
             tx_dt = _parse_iso_date(tx["date"])
             tx_amt = tx["amount"]
             tx_cents = int(round(tx_amt * 100))
@@ -909,18 +979,19 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
         entries: List[Tuple[str, str, str, float, str, str, PatternFill, Font]] = []
 
         for item in condo.get("encontrados", []):
-            entries.append(
-                (
-                    item.get("date", ""),
-                    item.get("date_br", ""),
-                    item.get("consolidated_history") or item.get("extrato_history", ""),
-                    float(item.get("amount", 0.0)),
-                    "ENCONTRADO",
-                    f"{item.get('match_type', '')} | Extrato: {item.get('extrato_history', '')}",
-                    green_row_fill,
-                    green_font,
-                )
-            )
+            components = item.get("consolidated_items") or [{
+                "history": item.get("consolidated_history") or item.get("extrato_history", ""),
+                "amount": item.get("amount", 0.0),
+                "date_br": item.get("consolidated_date_br", ""),
+            }]
+            for position, component in enumerate(components, 1):
+                detail = f"{item.get('match_type', '')} | Extrato: {item.get('extrato_history', '')}"
+                if len(components) > 1:
+                    detail += f" | Item {position}/{len(components)} • origem {component['date_br']}"
+                entries.append((
+                    item.get("date", ""), item.get("date_br", ""), component["history"], float(component["amount"]),
+                    "ENCONTRADO", detail, green_row_fill, green_font,
+                ))
 
         for item in condo.get("rendimentos", []):
             history = _format_auto_extrato_history(item.get("extrato_history") or "Rend Pago Aplic Aut Mais")
@@ -1040,49 +1111,47 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
         row_cur += 1
 
         enc_headers = [
-            "Data Extrato",
-            "Histórico no Extrato",
-            "Valor (R$)",
-            "Tipo de Vínculo",
-            "Data Consolidado",
-            "Histórico no Consolidado",
-            "Qtd. Itens",
+            "Data Extrato", "Histórico no Extrato", "Valor Extrato (R$)", "Tipo de Vínculo",
+            "Data Consolidado", "Histórico no Consolidado", "Qtd. Itens", "Valor Consolidado (R$)",
         ]
         for col_i, h in enumerate(enc_headers, 1):
-            c = ws.cell(row=row_cur, column=col_i, value=h)
-            c.font = bold_font
-            c.fill = sub_fill
-            c.border = border
-            c.alignment = Alignment(horizontal="center" if col_i in (1, 3, 5, 7) else "left")
+            cell = ws.cell(row=row_cur, column=col_i, value=h)
+            cell.font = bold_font
+            cell.fill = sub_fill
+            cell.border = border
+            cell.alignment = Alignment(horizontal="center" if col_i in (1, 3, 5, 7, 8) else "left")
+        ws.column_dimensions["H"].width = 23
         row_cur += 1
 
         if condo.get("encontrados"):
             for item in condo["encontrados"]:
-                vals = [
-                    item["date_br"],
-                    item["extrato_history"],
-                    item["amount"],
-                    item["match_type"],
-                    item["consolidated_date_br"],
-                    item["consolidated_history"],
-                    item["consolidated_items_count"],
-                ]
-                for col_i, v in enumerate(vals, 1):
-                    c = ws.cell(row=row_cur, column=col_i, value=v)
-                    c.font = reg_font
-                    c.fill = green_row_fill
-                    c.border = border
-                    if col_i in (1, 5, 7):
-                        c.alignment = Alignment(horizontal="center")
-                    elif col_i == 3:
-                        c.number_format = money_fmt
-                        c.alignment = Alignment(horizontal="right")
-                row_cur += 1
+                components = item.get("consolidated_items") or [{
+                    "date_br": item["consolidated_date_br"], "history": item["consolidated_history"],
+                    "amount": item["amount"],
+                }]
+                for index, component in enumerate(components):
+                    vals = [
+                        item["date_br"] if index == 0 else None, item["extrato_history"] if index == 0 else None,
+                        item["amount"] if index == 0 else None, item["match_type"] if index == 0 else None,
+                        component["date_br"], component["history"], item["consolidated_items_count"] if index == 0 else None,
+                        component["amount"],
+                    ]
+                    for col_i, value in enumerate(vals, 1):
+                        cell = ws.cell(row=row_cur, column=col_i, value=value)
+                        cell.font = reg_font
+                        cell.fill = green_row_fill
+                        cell.border = border
+                        if col_i in (1, 5, 7):
+                            cell.alignment = Alignment(horizontal="center")
+                        elif col_i in (3, 8):
+                            cell.number_format = money_fmt
+                            cell.alignment = Alignment(horizontal="right")
+                    row_cur += 1
         else:
-            ws.merge_cells(start_row=row_cur, start_column=1, end_row=row_cur, end_column=7)
-            c = ws.cell(row=row_cur, column=1, value="Nenhum lançamento encontrado no relatório consolidado.")
-            c.font = reg_font
-            c.border = border
+            ws.merge_cells(start_row=row_cur, start_column=1, end_row=row_cur, end_column=8)
+            cell = ws.cell(row=row_cur, column=1, value="Nenhum lançamento encontrado no relatório consolidado.")
+            cell.font = reg_font
+            cell.border = border
             row_cur += 1
 
         # Section 2: Lançamentos diretos do extrato
