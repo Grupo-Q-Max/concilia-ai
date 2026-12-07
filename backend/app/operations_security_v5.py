@@ -10,6 +10,8 @@ from fastapi import HTTPException
 
 
 MAX_UPLOAD_BYTES_V5 = 50 * 1024 * 1024
+MAX_REQUEST_BYTES = 128 * 1024 * 1024
+MAX_BATCH_FILES = 24
 
 MAX_EXPANDED_BYTES_V5 = 256 * 1024 * 1024
 
@@ -21,6 +23,12 @@ ALLOWED_UPLOADS_V5 = {
 }
 
 SETTINGS_LOCK_V5 = RLock()
+
+
+def validate_upload_batch(uploads, allowed=None):
+    if len(uploads) > MAX_BATCH_FILES:
+        raise HTTPException(413, f"Envie até {MAX_BATCH_FILES} arquivos por lote.")
+    return [validate_uploaded_file_v5(upload, allowed) for upload in uploads]
 
 
 def validate_settings_v5(payload, defaults):
@@ -79,9 +87,7 @@ def validate_settings_v5(payload, defaults):
                     "Configuracao textual invalida: " + key
                 )
 
-            limit = 4096 if key == "ai_api_key" else 256
-
-            if len(value) > limit:
+            if len(value) > 256:
                 raise ValueError(
                     "Configuracao textual muito longa: " + key
                 )
@@ -98,15 +104,6 @@ def validate_settings_v5(payload, defaults):
             ):
                 raise ValueError(
                     "Convencao contabil invalida."
-                )
-
-        if key == "ai_provider":
-
-            if value not in (
-                "HEURISTIC", "OPENAI", "GEMINI"
-            ):
-                raise ValueError(
-                    "Provedor de IA invalido."
                 )
 
         validated[key] = value
@@ -182,6 +179,9 @@ def validate_uploaded_file_v5(
             raise HTTPException(
                 400, "Arquivo executavel nao permitido."
             )
+
+        if suffix == ".pdf" and not header.lstrip().startswith(b"%PDF-"):
+            raise HTTPException(400, "Formato PDF inválido.")
 
         if suffix in (".xlsx", ".xlsm", ".xlsb"):
 

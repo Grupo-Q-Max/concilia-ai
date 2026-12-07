@@ -95,8 +95,9 @@ class TestMariaDoBoloProcessor(unittest.TestCase):
     def test_api_export_endpoint(self):
         from fastapi.testclient import TestClient
         from app.main import app
+        from tests.support import auth_headers, create_test_user
 
-        client = TestClient(app)
+        client = TestClient(app, headers=auth_headers(create_test_user()))
         payload = {
             "conta": "C/C ITAU 99641-2",
             "periodo": "01-10-2026 a 31-10-2026",

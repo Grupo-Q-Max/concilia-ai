@@ -47,7 +47,7 @@ class ReconciliationContinuityTests(TestCase):
     def upload(self, name, content, continuation=None, headers=None):
         mapping = json.dumps({"date": 0, "history": 1, "debit": 2, "credit": 3, "balance": 4})
         file = {"file": (name, content, "text/csv")}
-        validation = self.client.post("/api/import/validate", files=file, data={
+        validation = self.client.post("/api/import/validate", files=file, headers=self.headers, data={
             "header_row": 4, "mapping_json": mapping,
         })
         self.assertEqual(validation.status_code, 200, validation.text)
@@ -65,6 +65,54 @@ class ReconciliationContinuityTests(TestCase):
         response = self.client.get(f"/api/reconciliation/{job}/{suffix}", headers=self.headers)
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
+
+    def test_consolidated_origins_reprocess_and_are_deleted(self):
+        from app.api.routes import UPLOAD_DIR
+
+        october = source("10", "0,00", [["04/10/2026", "NOTA FISCAL 70001 FORNECEDOR", "", "90,00", "-90,00"]])
+        november = source("11", "-90,00", [["05/11/2026", "PAGAMENTO OUTRO", "5,00", "", "-85,00"]])
+        unrelated = november.replace(b"10.001.000/0001-00", b"99.999.999/0001-99")
+        different_account = november.replace(b"2.1.30.100.000", b"2.1.30.100.001")
+        first = ("files", ("outubro.csv", october, "text/csv"))
+        for invalid in (unrelated, different_account, october):
+            response = self.client.post(
+                "/api/upload", headers=self.headers, files=[first, ("files", ("novembro.csv", invalid, "text/csv"))],
+            )
+            self.assertIn(response.status_code, (400, 409), response.text)
+            self.assertEqual(list(UPLOAD_DIR.iterdir()), [])
+
+        response = self.client.post(
+            "/api/upload", headers=self.headers, files=[("files", ("novembro.csv", november, "text/csv")), first],
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        job_id = response.json()["job_id"]
+        self.assertEqual(self.get(job_id, "summary")["job"]["final_reported_balance"], "-85.00")
+        response = self.client.post(f"/api/reconciliation/{job_id}/reprocess", headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        tab = self.client.get(f"/api/reconciliation/{job_id}/export/tab/dashboard", headers=self.headers)
+        self.assertEqual(tab.status_code, 200, tab.text if tab.status_code != 200 else "")
+        self.assertEqual(len(list(UPLOAD_DIR.iterdir())), 2)
+        self.assertEqual(self.client.delete(f"/api/history/{job_id}", headers=self.headers).status_code, 200)
+        self.assertEqual(list(UPLOAD_DIR.iterdir()), [])
+
+    def test_branch_consolidation_never_matches_transactions_across_cnpjs(self):
+        first = source("10", "0,00", [["01/10/2026", "NF 77711 FORNECEDOR BETA", "", "120,00", "-120,00"]])
+        other = source("10", "0,00", [["02/10/2026", "PAGAMENTO NF 77711 FORNECEDOR BETA", "120,00", "", "120,00"]])
+        other = other.replace(b"10.001.000/0001-00", b"10.001.000/0002-00")
+        response = self.client.post(
+            "/api/upload", headers=self.headers, data={"consolidation_mode": "branches"},
+            files=[("files", ("primeira.csv", first, "text/csv")), ("files", ("outra.csv", other, "text/csv"))],
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        job_id = response.json()["job_id"]
+        summary = self.get(job_id, "summary?include_reconciled=true")
+        self.assertEqual(summary["reconciled"], [])
+        conn = get_connection()
+        try:
+            entities = {row["source_entity"] for row in conn.execute("SELECT source_entity FROM transactions WHERE job_id=?", (job_id,))}
+        finally:
+            conn.close()
+        self.assertEqual(entities, {"10001000000100", "10001000000200"})
 
     def test_keeps_prior_approvals_and_reviews_opening_residual_after_next_month(self):
         october = source("10", "-50,00", [
@@ -218,7 +266,7 @@ class ReconciliationContinuityTests(TestCase):
     def test_groups_bank_amount_across_dates_only_once_when_enabled(self):
         statement = {"transactions": [
             {"trans_date": "30/11/2026", "amount": "-100.00"},
-            {"trans_date": "30/11/2026", "amount": "-100.00"},
+            {"trans_date": "01/12/2026", "amount": "-100.00"},
         ]}
         ledger = [
             {"id": str(index), "trans_date": f"0{index + 1}/11/2026", "history": f"Parcela {index + 1}",

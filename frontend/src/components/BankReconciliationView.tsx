@@ -40,10 +40,13 @@ import {
   processElyonBankFiles,
   exportElyonExcel,
   processAssociacoesBankFiles,
-  exportAssociacoesExcel
+  exportAssociacoesExcel,
+  ScanReviewRequired,
+  type ReviewedDocument,
 } from "@/lib/api";
 import CondominioReconciliationPanel from "./CondominioReconciliationPanel";
 import MariaDoBoloPanel from "./MariaDoBoloPanel";
+import DocumentScanReview from "./DocumentScanReview";
 
 interface CompanyAutomationItem {
   id: "ELYON" | "ASSOCIACOES_CONDOMINIO" | "CONDOMINIO" | "MARIA_DO_BOLO";
@@ -301,6 +304,8 @@ export default function BankReconciliationView({
 
   // Reconcile state
   const [statementFile, setStatementFile] = useState<File | null>(null);
+  const [scanPrompt, setScanPrompt] = useState<ScanReviewRequired | null>(null);
+  const [reviewedScan, setReviewedScan] = useState<ReviewedDocument | undefined>();
   const [useCurrentJob, setUseCurrentJob] = useState<boolean>(!!activeJobId);
   const [ledgerFile, setLedgerFile] = useState<File | null>(null);
   const [accountCode, setAccountCode] = useState("1.1.1.02.000003 – Banco Itaú Unibanco");
@@ -422,10 +427,16 @@ export default function BankReconciliationView({
 
   const activeSavedBankRec = historyList.find((h) => h.id === activeHistoryId) || null;
 
-  const handleRunReconciliation = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const selectStatement = (file: File | null) => {
+    if (loading) return;
+    setStatementFile(file);
+    setScanPrompt(null);
+    setReviewedScan(undefined);
+  };
+
+  const reconcileStatement = async (scanReview?: ReviewedDocument) => {
     if (!statementFile) {
-      setError("Por favor, selecione o arquivo do Extrato Bancário (.pdf, .xlsx ou .csv).");
+      setError("Selecione um extrato bancário em PDF, Excel, CSV ou imagem.");
       return;
     }
     if (!useCurrentJob && !ledgerFile) {
@@ -444,6 +455,7 @@ export default function BankReconciliationView({
         jobId: useCurrentJob ? activeJobId : undefined,
         accountCode,
         groupLedgerEntries,
+        scanReview,
         companyName: companyName || activeJobCompanyName || "EMPRESA"
       });
       setReport(res);
@@ -454,7 +466,8 @@ export default function BankReconciliationView({
       void loadHistory();
       setSuccessMsg("Conferência bancária concluída com sucesso! Salva automaticamente por 3 dias.");
     } catch (err: any) {
-      setError(err.message || "Erro ao processar conciliação bancária.");
+      if (err instanceof ScanReviewRequired) setScanPrompt(err);
+      else setError(err.message || "Erro ao processar conciliação bancária.");
     } finally {
       setLoading(false);
     }
@@ -969,37 +982,61 @@ export default function BankReconciliationView({
       {/* TAB 1: RECONCILE */}
       {tab === "reconcile" && (
         <div className="space-y-6">
+          {scanPrompt && statementFile && (
+            <DocumentScanReview
+              file={statementFile}
+              review={scanPrompt.review}
+              balanceCheck={scanPrompt.balanceCheck}
+              onCancel={() => setScanPrompt(null)}
+              onApply={(review) => {
+                setScanPrompt(null);
+                setReviewedScan(review);
+                void reconcileStatement(review);
+              }}
+            />
+          )}
           {/* Upload Card */}
           <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
             <h3 className="mb-4 text-sm font-bold text-slate-800">
               Configurar Conferência Bancária
             </h3>
-            <form onSubmit={handleRunReconciliation} className="space-y-4">
+            <form onSubmit={(event) => {
+              event.preventDefault();
+              void reconcileStatement(reviewedScan);
+            }} className="space-y-4">
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 {/* Statement Input */}
                 <div
-                  {...makeDropProps("reconcile_statement", (f) => setStatementFile(f))}
+                  {...makeDropProps("reconcile_statement", selectStatement)}
                   className={`rounded-xl border-2 border-dashed p-4 transition ${dragZone === "reconcile_statement"
                     ? "border-blue-500 bg-blue-50/70"
                     : "border-slate-300 hover:border-blue-400"
                     }`}
                 >
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    1. Extrato Bancário (PDF, Excel ou CSV) *
+                    1. Extrato Bancário (PDF, Excel, CSV ou imagem) *
                   </label>
                   <p className="text-[11px] text-slate-400 mb-2">
                     Arraste o arquivo aqui ou clique para selecionar (Itaú, Bradesco, Santander, BB, CEF, etc.).
                   </p>
                   <input
                     type="file"
-                    accept=".pdf,.xlsx,.xls,.csv"
-                    onChange={(e) => setStatementFile(e.target.files?.[0] || null)}
+                    accept=".pdf,.xlsx,.xls,.xlsm,.csv,.png,.jpg,.jpeg,.tif,.tiff"
+                    onChange={(e) => selectStatement(e.target.files?.[0] || null)}
+                    disabled={loading}
                     className="block w-full text-xs text-slate-500 file:mr-3 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-blue-700 hover:file:bg-blue-100 cursor-pointer"
                   />
                   {statementFile && (
                     <p className="mt-2 text-xs font-bold text-blue-600 truncate">
                       ✓ {statementFile.name} ({(statementFile.size / 1024).toFixed(1)} KB)
                     </p>
+                  )}
+                  {reviewedScan && (
+                    <button type="button" disabled={loading}
+                      onClick={() => setScanPrompt(new ScanReviewRequired(reviewedScan))}
+                      className="mt-2 text-xs font-bold text-blue-700 underline">
+                      Revisar leitura novamente
+                    </button>
                   )}
                 </div>
 

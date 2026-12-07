@@ -6,9 +6,6 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-import pdfplumber
-from pdfplumber.utils import extract_words
-
 from app.engine.audit_input import AuditDocumentError, cell_at as _cell, normalize as _normalize, read_amount as _amount
 from app.engine.audit_ledger import LedgerReader, read_ledger_pdf_page, read_ledger_sheet
 from app.engine.audit_ledger_rules import audit_ledger
@@ -20,9 +17,13 @@ from app.engine.balance_sheet_parser import (
     _normalize_classification,
     _read_spreadsheet_sheets,
 )
+from app.engine.document_ocr import (
+    IMAGE_EXTENSIONS, IMAGE_WORKBOOKS, DocumentPage, ReviewRequired, line_words,
+    make_review, read_image_pages, read_pdf_pages, review_pages,
+)
 
 
-AUDIT_EXTENSIONS = {".pdf", ".xls", ".xlsx"}
+AUDIT_EXTENSIONS = {".pdf", ".xls"} | IMAGE_WORKBOOKS | IMAGE_EXTENSIONS
 
 _CLASSIFICATION = r"\d+(?:\.\d+)*"
 _CLASSIFICATION_RE = re.compile(_CLASSIFICATION)
@@ -276,32 +277,28 @@ def _sheet_dre(rows: list[list], header: int, columns: list[str]) -> list[dict]:
     return entries
 
 
-def _pdf_reports(path: Path, chart: dict[str, str] | None) -> list[dict]:
+def _layout_reports(pages: list[DocumentPage], chart: dict[str, str] | None) -> list[dict]:
     balance_entries = []
     dre_entries = []
     ledger = LedgerReader()
     is_balanco = False
-    with pdfplumber.open(path) as pdf:
-        for page in pdf.pages:
-            lines = page.extract_text_lines()
-            if not lines:
-                raise AuditDocumentError(f"Página {page.page_number} sem texto selecionável. Envie o PDF com texto ou a planilha Excel.")
-            if read_ledger_pdf_page(ledger, lines, page.page_number):
+    for page in pages:
+        lines = page.lines
+        if read_ledger_pdf_page(ledger, lines, page.label):
+            continue
+        for index, line in enumerate(lines):
+            text = _normalize(line["text"])
+            if text.startswith("balanco patrimonial"):
+                is_balanco = True
+            if not text.startswith(("codigo", "classificacao", "descricao", "conta")) or "saldo" not in text:
                 continue
-            for index, line in enumerate(lines):
-                text = _normalize(line["text"])
-                if text.startswith("balanco patrimonial"):
-                    is_balanco = True
-                if not text.startswith(("codigo", "classificacao", "descricao", "conta")) or "saldo" not in text:
-                    continue
-                source = f"Página {page.page_number}"
-                data = lines[index + 1:]
-                if "classificacao" in text or (is_balanco and "descricao" in text):
-                    balance_entries.extend(_pdf_balance(data, text, source, is_balanco))
-                    break
-                if re.fullmatch(r"descricao saldo total", text):
-                    dre_entries.extend(_pdf_dre(data, line, source))
-                    break
+            data = lines[index + 1:]
+            if "classificacao" in text or (is_balanco and "descricao" in text):
+                balance_entries.extend(_pdf_balance(data, text, page.label, is_balanco))
+                break
+            if re.fullmatch(r"descricao saldo total", text):
+                dre_entries.extend(_pdf_dre(data, line, page.label))
+                break
     reports = []
     if any(entry.balance is not None for entry in balance_entries):
         reports.append(_audit_balance(balance_entries, "", "balanco" if is_balanco else "balancete", chart))
@@ -350,14 +347,17 @@ def _pdf_balance(lines: list[dict], header: str, source: str, is_balanco: bool) 
 
 
 def _pdf_dre(lines: list[dict], header: dict, source: str) -> list[dict]:
-    _, saldo, total = extract_words(header["chars"])
+    words = {_normalize(word["text"]): word for word in line_words(header)}
+    if "saldo" not in words or "total" not in words:
+        return []
+    saldo, total = words["saldo"], words["total"]
     half_gap = (total["x1"] - saldo["x1"]) / 2
     entries = []
     for line in lines:
         if _end_of_table(line["text"]):
             break
         description, balance, totals = [], [], []
-        for word in extract_words(line["chars"], x_tolerance=1.5):
+        for word in line_words(line, x_tolerance=1.5):
             if word["x1"] > saldo["x1"] + half_gap:
                 totals.append(word["text"])
             elif word["x1"] > saldo["x1"] - half_gap:
@@ -393,9 +393,32 @@ def read_reference_chart(path: Path) -> dict[str, str]:
     return chart
 
 
-def audit_document(path: Path, chart_path: Path | None = None) -> dict:
+def audit_document(
+    path: Path, chart_path: Path | None = None, *, require_review: bool = False, scan_review: str | None = None,
+) -> dict:
     chart = read_reference_chart(chart_path) if chart_path else None
-    reports = _pdf_reports(path, chart) if path.suffix.lower() == ".pdf" else _sheet_reports(path, chart)
+    suffix = path.suffix.lower()
+    reports = []
+    pages = []
+    if scan_review:
+        pages = review_pages(path, scan_review)
+    elif suffix == ".pdf":
+        pages = read_pdf_pages(path)
+    elif suffix in IMAGE_EXTENSIONS:
+        pages = read_image_pages(path)
+    else:
+        try:
+            reports = _sheet_reports(path, chart)
+        except ValueError:
+            if suffix not in IMAGE_WORKBOOKS or not (pages := read_image_pages(path)):
+                raise
+        else:
+            if not reports and suffix in IMAGE_WORKBOOKS:
+                pages = read_image_pages(path)
+    if pages:
+        if require_review and not scan_review and any(page.scanned for page in pages):
+            raise ReviewRequired(make_review(path, pages))
+        reports = _layout_reports(pages, chart)
     if not reports:
         raise AuditDocumentError("Não foram encontrados dados de balancete, balanço patrimonial, DRE ou Livro Razão neste arquivo.")
     return {"reports": reports}

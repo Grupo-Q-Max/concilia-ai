@@ -210,6 +210,10 @@ class MySQLConnection:
             self._raw_conn.close()
 
     def __enter__(self):
+        from pymysql.constants.SERVER_STATUS import SERVER_STATUS_IN_TRANS
+
+        if not self._raw_conn.server_status & SERVER_STATUS_IN_TRANS:
+            self._raw_conn.begin()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):

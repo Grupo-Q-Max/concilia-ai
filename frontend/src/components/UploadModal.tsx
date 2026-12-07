@@ -79,6 +79,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 }) => {
 
   const [files, setFiles] = useState<File[]>([]);
+  const [consolidationMode, setConsolidationMode] = useState<"periods" | "branches">("periods");
   const file = files[0] || null;
   const [step, setStep] = useState(0);
 
@@ -427,6 +428,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         files.length > 1 ? files : file,
         validation,
         continuation?.jobId,
+        consolidationMode,
       );
 
       importedJob = result.job_id;
@@ -589,7 +591,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                       ))}
                     </div>
                     <p className="text-xs text-blue-600 font-medium">
-                      ✨ Os lançamentos de ambos os arquivos serão unidos e auditados em uma única conciliação!
+                      Confira o mapeamento do primeiro arquivo. O sistema detecta o formato dos demais e valida todos os saldos.
                     </p>
                   </div>
                 ) : (
@@ -609,6 +611,20 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 )}
 
               </label>
+
+              {files.length > 1 && (
+                <label className="flex flex-wrap items-center justify-between gap-2 text-sm font-semibold text-slate-800">
+                  Tipo de consolidação
+                  <select
+                    value={consolidationMode}
+                    onChange={(event) => setConsolidationMode(event.target.value === "branches" ? "branches" : "periods")}
+                    className="rounded-lg border border-slate-300 px-3 py-2 font-normal"
+                  >
+                    <option value="periods">Períodos consecutivos do mesmo CNPJ</option>
+                    <option value="branches">Filiais da mesma raiz e competência</option>
+                  </select>
+                </label>
+              )}
 
               <div className="bg-blue-50 border border-blue-100 rounded-xl p-4 flex gap-3 text-sm text-blue-800">
 

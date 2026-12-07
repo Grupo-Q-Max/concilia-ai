@@ -5,7 +5,6 @@ import {
   Sliders, 
   Save, 
   RotateCcw, 
-  Sparkles, 
   CheckCircle2, 
   ShieldCheck, 
   Settings as SettingsIcon,
@@ -37,9 +36,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     enable_reversals: true,
     enable_duplicate_detection: true,
     balance_convention: "AUTO",
-    ai_provider: "HEURISTIC",
-    ai_api_key: "",
-    ai_model: "gpt-4o-mini",
+
     company_display_name: "CONCILIA AI Enterprise",
   });
   const [loading, setLoading] = useState(false);
@@ -59,7 +56,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const data = await api.getSettings();
       setSettings(data);
     } catch (err) {
-      console.error(err);
+      setMsg(err instanceof Error ? err.message : "Falha ao carregar configurações.");
     } finally {
       setLoading(false);
     }
@@ -235,43 +232,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Seção 3: Inteligência Artificial */}
-          <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
-            <h4 className="font-bold text-slate-900 flex items-center space-x-2 text-sm">
-              <Sparkles className="w-4 h-4 text-amber-500" />
-              <span>3. Motor de Inteligência Artificial</span>
-            </h4>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">
-                  Provedor de IA:
-                </label>
-                <select
-                  value={settings.ai_provider}
-                  onChange={(e) => setSettings({ ...settings, ai_provider: e.target.value })}
-                  className="w-full px-3 py-1.5 rounded-lg border border-slate-300 bg-white font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                >
-                  <option value="HEURISTIC">Heurística Local (Sem custos / Autônomo)</option>
-                  <option value="OPENAI">OpenAI API (Compatível GPT-4o)</option>
-                  <option value="GEMINI">Google Gemini API</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">
-                  Chave de API (Opcional):
-                </label>
-                <input
-                  type="password"
-                  placeholder="sk-... ou chave do provedor"
-                  value={settings.ai_api_key || ""}
-                  onChange={(e) => setSettings({ ...settings, ai_api_key: e.target.value })}
-                  className="w-full px-3 py-1.5 rounded-lg border border-slate-300 font-mono text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-                />
-              </div>
-            </div>
-          </div>
         </div>
 
         {/* Buttons */}
@@ -287,9 +248,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               enable_reversals: true,
               enable_duplicate_detection: true,
               balance_convention: "AUTO",
-              ai_provider: "HEURISTIC",
-              ai_api_key: "",
-              ai_model: "gpt-4o-mini",
+
             })}
             className="flex items-center space-x-1.5 text-slate-500 hover:text-slate-800 text-xs font-semibold"
           >

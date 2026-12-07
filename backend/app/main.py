@@ -2,17 +2,27 @@
 CONCILIA AI - FastAPI Main Application & Static Frontend Server
 Serves both the REST API and the pre-compiled Next.js frontend.
 """
-import os
+import asyncio
+import logging
 import sys
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from fastapi import FastAPI, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
-from app.database import init_db
+from app.auth import session_secret
+from app.database import get_connection, init_db
+from app.operations_security_v5 import MAX_REQUEST_BYTES
+from app.retention import MAINTENANCE_INTERVAL_SECONDS, initialize_legacy_expirations, run_maintenance, utc_now
 from app.api.routes import router
+from app.api.auth_routes import router as auth_router
+from app.api.audit_routes import router as audit_router
+from app.api.bank_routes import router as bank_router
+from app.api.balance_sheet_routes import router as balance_sheet_router
 from app.api.companies_extras_routes import router as companies_extras_router
 from app.api.activity_routes import (
     router as activity_router,
@@ -28,10 +38,46 @@ from app.local_security_v5 import (
     safe_static_path
 )
 
+logger = logging.getLogger(__name__)
+
+
+def initialize_database():
+    init_db()
+    conn = get_connection()
+    try:
+        initialize_legacy_expirations(conn, utc_now())
+    finally:
+        conn.close()
+
+
+async def maintain_retention():
+    while True:
+        try:
+            await run_in_threadpool(run_maintenance)
+        except Exception:
+            logger.exception("Retention maintenance failed.")
+        await asyncio.sleep(MAINTENANCE_INTERVAL_SECONDS)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    session_secret()
+    await run_in_threadpool(initialize_database)
+    maintenance = asyncio.create_task(maintain_retention())
+    try:
+        yield
+    finally:
+        maintenance.cancel()
+        with suppress(asyncio.CancelledError):
+            await maintenance
+
+
 app = FastAPI(
     title="CONCILIA AI",
     description="Sistema Profissional de Conciliação Contábil Automática com Auditoria Matemática",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
+    max_body_size=MAX_REQUEST_BYTES,
 )
 
 app.add_middleware(
@@ -66,65 +112,35 @@ async def activity_audit_middleware(request, call_next):
         pass
     return response
 
-_startup_db_error = None
-
-def _bg_init_db():
-    global _startup_db_error
-    try:
-        init_db()
-        _startup_db_error = None
-    except Exception as exc:
-        import traceback
-        _startup_db_error = f"{type(exc).__name__}: {exc}"
-        print(f"[CONCILIA AI] Startup DB initialization warning: {_startup_db_error}", flush=True)
-        traceback.print_exc()
-
-
-@app.on_event("startup")
-def startup_event():
-    import threading
-    threading.Thread(target=_bg_init_db, daemon=True).start()
-
-
 @app.get("/api/health")
 def health_check():
-    from app.database import get_connection
-    from app.config import DB_TYPE, DB_HOST, DB_NAME, DATABASE_URL
-    engine = "mysql" if (DB_TYPE == "mysql" or (DB_HOST and DB_NAME)) else (
-        "postgresql" if (DATABASE_URL and DATABASE_URL.startswith(("postgresql://", "postgres://"))) else "sqlite"
-    )
+    from importlib.util import find_spec
+    from app.database import database_engine
+
+    engine = database_engine()
     try:
         conn = get_connection()
         try:
             conn.execute("SELECT 1").fetchone()
         finally:
             conn.close()
-        ocr_ok = False
-        ocr_err = None
-        try:
-            import pypdfium2  # noqa: F401
-            from rapidocr_onnxruntime import RapidOCR  # noqa: F401
-            ocr_ok = True
-        except Exception as oexc:
-            ocr_err = f"{type(oexc).__name__}: {oexc}"
-        return {
-            "status": "ok",
-            "database": engine,
-            "db_connected": True,
-            "ocr_available": ocr_ok,
-            **({"ocr_error": ocr_err} if ocr_err else {}),
-        }
-    except Exception as exc:
-        return {
-            "status": "degraded",
-            "database": engine,
-            "db_connected": False,
-            "error": f"{type(exc).__name__}: {exc}",
-            "startup_error": _startup_db_error
-        }
+    except Exception:
+        logger.exception("Database readiness check failed.")
+        return JSONResponse({"status": "degraded", "database": engine, "db_connected": False}, status_code=503)
+    return {
+        "status": "ok",
+        "app": "CONCILIA AI",
+        "version": app.version,
+        "database": engine,
+        "db_connected": True,
+        "ocr_available": all(find_spec(name) is not None for name in ("pypdfium2", "onnxruntime", "rapidocr")),
+    }
+
 
 # Include REST API routers
 app.include_router(router)
+for workflow_router in (auth_router, audit_router, bank_router, balance_sheet_router):
+    app.include_router(workflow_router, prefix="/api")
 app.include_router(companies_extras_router)
 app.include_router(activity_router)
 

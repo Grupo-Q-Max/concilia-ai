@@ -9,9 +9,12 @@ Executa:
 """
 
 import uuid
+from collections import Counter, defaultdict
 from decimal import Decimal
 from typing import Dict, Any, List, Optional, Tuple
-from datetime import datetime, timedelta
+from datetime import datetime
+
+from app.engine.bank_matching import GROUP_WORK_BUDGET, best_exact_match, exact_index, unique_group
 
 def to_dec(val: Any) -> Decimal:
     if val is None or val == "":
@@ -41,6 +44,12 @@ def parse_date(date_str: str) -> Optional[datetime]:
     return None
 
 
+def _is_sweep(history: str) -> bool:
+    text = history.upper()
+    markers = ("RES/APL", "APLIC AUT", "RESG AUT", "APLICACAO AUTOMATICA", "RESGATE AUTOMATICO")
+    return any(marker in text for marker in markers) and not any(marker in text for marker in ("REND", "JUROS"))
+
+
 def run_bank_reconciliation(
     bank_statement: Dict[str, Any],
     ledger_transactions: List[Dict[str, Any]],
@@ -49,6 +58,7 @@ def run_bank_reconciliation(
     account_code: str = "1.1.1.02.000003",
     company_name: str = "VEGA INDL E MERCANTIL DE PRODUTOS ALIMENTÍCIOS LTDA.",
     group_ledger_entries: bool = True,
+    ledger_has_declared_balances: bool = True,
 ) -> Dict[str, Any]:
     """
     Performs full bank reconciliation between bank statement and ledger account.
@@ -63,7 +73,8 @@ def run_bank_reconciliation(
     """
     bank_txs = bank_statement.get("transactions", [])
     bank_initial = to_dec(bank_statement.get("initial_balance", "0.00"))
-    bank_final = to_dec(bank_statement.get("final_balance", "0.00"))
+    reported_final = bank_statement.get("reported_final_balance")
+    bank_final = to_dec(reported_final if reported_final is not None else bank_statement.get("final_balance"))
 
     led_initial = to_dec(ledger_initial_balance)
     led_final = to_dec(ledger_final_balance)
@@ -85,6 +96,7 @@ def run_bank_reconciliation(
             "counterparty": t.get("counterparty", ""),
             "cnpj_cpf": t.get("cnpj_cpf", ""),
             "category": t.get("category", "OUTROS"),
+            "internal": bool(t.get("internal")) or _is_sweep(t.get("history", "")),
             "amount": amt,
             "abs_amount": abs(amt),
             "type": "ENTRADA" if amt > 0 else "SAIDA",
@@ -117,32 +129,18 @@ def run_bank_reconciliation(
     movements_table: List[Dict[str, Any]] = []
     attention_points: List[str] = []
 
-    # PASS 1: Exact 1 to 1 Match (Same Type, Same Amount, Close Date <= 4 days)
+    bank_index = exact_index(b_items)
+    ledger_index = exact_index(l_items)
     for b in b_items:
-        if b["matched"]:
-            continue
-        candidates = [
-            l for l in l_items
-            if not l["matched"]
-            and l["type"] == b["type"]
-            and l["abs_amount"] == b["abs_amount"]
-        ]
-        if not candidates:
-            continue
-
-        # Sort by closest date
-        best = None
-        min_days = 999
-        for c in candidates:
-            if b["date_obj"] and c["date_obj"]:
-                days = abs((b["date_obj"] - c["date_obj"]).days)
-            else:
-                days = 0
-            if days < min_days and days <= 5:
-                min_days = days
-                best = c
-
+        best, ambiguous = best_exact_match(b, ledger_index)
         if best:
+            reverse, reverse_ambiguous = best_exact_match(best, bank_index)
+            ambiguous = reverse_ambiguous or (reverse is not None and reverse is not b)
+        if ambiguous:
+            b["note"] = "Há mais de uma correspondência por data e valor. Confira a contraparte e o documento."
+        elif not b["date_obj"]:
+            b["note"] = "Data do extrato ausente ou inválida."
+        elif best:
             b["matched"] = True
             best["matched"] = True
             b["matched_ledger_ids"].append(best["id"])
@@ -170,33 +168,35 @@ def run_bank_reconciliation(
                 "matched_type": "EXATO_1_1"
             })
 
-    # Um valor do extrato pode reunir movimentos do Razão em dias diferentes.
     if group_ledger_entries:
-        from app.engine.condominio_processor import _find_larger_combination
+        by_month = defaultdict(list)
+        repeated_bank = Counter((b["date_obj"], b["type"], b["abs_amount"]) for b in b_items if not b["matched"])
+        budget = GROUP_WORK_BUDGET
+        for entry in l_items:
+            if entry["date_obj"] and not entry["matched"]:
+                day = entry["date_obj"]
+                by_month[entry["type"], day.year, day.month].append(entry)
 
-        for b in b_items:
-            if b["matched"] or b["abs_amount"] <= 0:
+        for b in sorted(b_items, key=lambda item: item["date_obj"] or datetime.max):
+            day = b["date_obj"]
+            if b["matched"] or b["note"] or not day or b["abs_amount"] <= 0:
                 continue
-            candidates = sorted(
-                (l for l in l_items if not l["matched"] and l["type"] == b["type"]
-                 and 0 < l["abs_amount"] < b["abs_amount"]),
-                key=lambda l: abs((l["date_obj"] - b["date_obj"]).days)
-                if l["date_obj"] and b["date_obj"] else float("inf"),
+            candidates = [
+                entry for entry in by_month.get((b["type"], day.year, day.month), ())
+                if not entry["matched"] and 0 < entry["abs_amount"] < b["abs_amount"]
+            ]
+            if len(candidates) < 2:
+                continue
+            if repeated_bank[(day, b["type"], b["abs_amount"])] > 1:
+                b["note"] = "Há lançamentos bancários iguais no mesmo dia. Revise o agrupamento."
+                continue
+            selected, budget, reason = unique_group(
+                int(b["abs_amount"] * 100),
+                [int(entry["abs_amount"] * 100) for entry in candidates],
+                budget,
             )
-            cents = [(i, int(item["abs_amount"] * 100)) for i, item in enumerate(candidates)]
-            target = int(b["abs_amount"] * 100)
-            seen = {}
-            selected = None
-            for i, amount in cents:
-                other = seen.get(target - amount)
-                if other is not None:
-                    selected = [other, i]
-                    break
-                seen.setdefault(amount, i)
-            if selected is None:
-                selected, limited = _find_larger_combination(target, cents, tolerance_cents=0, minimum_items=3)
-                if limited:
-                    attention_points.append(f"Em {b['date']}: busca de composição atingiu o limite. Confira o lançamento manualmente.")
+            if reason:
+                b["note"] = f"Confira o agrupamento: {reason}."
             if not selected:
                 continue
 
@@ -223,9 +223,8 @@ def run_bank_reconciliation(
 
     # PASS 3: Internal Bank Sweeps (APLICACAO_AUTOMATICA_INTERNA)
     for b in b_items:
-        if not b["matched"]:
-            bh = b["history"].upper()
-            if any(k in bh for k in ["RES/APL", "APLIC AUT MAIS", "RESG AUT", "APLICACAO AUTOMATICA", "RESGATE AUTOMATICO", "APLIC AUT"]) and not any(k in bh for k in ["REND", "JUROS"]):
+        if not b["matched"] and not b["note"]:
+            if b["internal"]:
                 b["matched"] = True
                 movements_table.append({
                     "date": b["date"],
@@ -258,57 +257,35 @@ def run_bank_reconciliation(
                 "matched_type": "NAO_CONCILIADO"
             })
 
-    for l in l_items:
-        if not l["matched"]:
-            note = f"Lançamento no razão contábil sem correspondência no extrato bancário: R$ {l['abs_amount']} ({l['history']})."
-            attention_points.append(note)
+    pending_ledger = [entry for entry in l_items if not entry["matched"]]
+    for entry in pending_ledger:
+        note = "Data do Razão ausente ou inválida." if not entry["date_obj"] else "Lançamento do Razão sem correspondência no extrato."
+        attention_points.append(f"{note} R$ {entry['abs_amount']} ({entry['history']}).")
+        movements_table.append({
+            "date": entry["date"], "movement": entry["history"], "bank_history": "",
+            "ledger_history": entry["history"], "amount": str(entry["abs_amount"]),
+            "signed_amount": str(entry["amount"]), "type": entry["type"], "result": "PENDENTE",
+            "notes": note, "matched_type": "SOMENTE_RAZAO",
+        })
 
-    # Sort movements by date
-    movements_table.sort(key=lambda m: (m.get("date") or ""))
+    movements_table.sort(key=lambda item: parse_date(item["date"]) or datetime.max)
 
-    # BUILD DAILY MOVEMENTS & BALANCE EVOLUTION
-    daily_map: Dict[str, Dict[str, Decimal]] = {}
-    for l in l_items:
-        dt = l.get("date", "")
-        if dt:
-            d_clean = dt.split(" ")[0].strip()
-            if "-" in d_clean and len(d_clean) == 10:
-                parts = d_clean.split("-")
-                d_clean = f"{parts[2]}/{parts[1]}/{parts[0]}"
-            if d_clean not in daily_map:
-                daily_map[d_clean] = {"bank_mov": Decimal("0.00"), "ledger_mov": Decimal("0.00")}
-            daily_map[d_clean]["ledger_mov"] += l.get("amount", Decimal("0.00"))
-
+    daily_map = defaultdict(lambda: {"bank_mov": Decimal(0), "ledger_mov": Decimal(0)})
+    for entry in l_items:
+        if entry["date_obj"]:
+            daily_map[entry["date_obj"]]["ledger_mov"] += entry["amount"]
     for b in b_items:
-        bh = b["history"].upper()
-        is_sweep = any(k in bh for k in ["RES/APL", "APLIC AUT MAIS", "RESG AUT", "APLICACAO AUTOMATICA", "RESGATE AUTOMATICO", "APLIC AUT"]) and not any(k in bh for k in ["REND", "JUROS"])
-        dt = b.get("date", "")
-        if dt:
-            d_clean = dt.split(" ")[0].strip()
-            if "-" in d_clean and len(d_clean) == 10:
-                parts = d_clean.split("-")
-                d_clean = f"{parts[2]}/{parts[1]}/{parts[0]}"
-            if d_clean not in daily_map:
-                daily_map[d_clean] = {"bank_mov": Decimal("0.00"), "ledger_mov": Decimal("0.00")}
-            if not is_sweep:
-                daily_map[d_clean]["bank_mov"] += b["amount"]
-
-    def sort_key_date(d_str: str):
-        parts = d_str.split("/")
-        if len(parts) == 3:
-            return (int(parts[2]), int(parts[1]), int(parts[0]))
-        elif len(parts) == 2:
-            return (2026, int(parts[1]), int(parts[0]))
-        return (9999, 0, 0)
-
-    sorted_dates = sorted(daily_map.keys(), key=sort_key_date)
+        if not b["date_obj"]:
+            continue
+        daily_values = daily_map[b["date_obj"]]
+        if not b["internal"]:
+            daily_values["bank_mov"] += b["amount"]
+    sorted_dates = sorted(daily_map)
 
     daily_movements = []
     initial_dt_label = "Saldo anterior"
     if sorted_dates:
-        p_d = sorted_dates[0].split("/")
-        if len(p_d) >= 2:
-            initial_dt_label = f"Anterior ({p_d[0]}/{p_d[1]})"
+        initial_dt_label = f"Anterior ({sorted_dates[0]:%d/%m})"
 
     daily_movements.append({
         "date": initial_dt_label,
@@ -333,7 +310,7 @@ def run_bank_reconciliation(
         net_str = f"{net_val:+,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") if net_val != Decimal("0.00") else "0,00"
 
         daily_movements.append({
-            "date": dt,
+            "date": dt.strftime("%d/%m/%Y"),
             "net_movement": net_str,
             "bank_balance": str(curr_bank_bal),
             "ledger_balance": str(curr_led_bal),
@@ -346,18 +323,35 @@ def run_bank_reconciliation(
     conciliated_movements = len([m for m in movements_table if m["result"] in ("OK", "OK*", "OK (Interno)")])
     pending_movements = len([m for m in movements_table if m["result"] == "PENDENTE"])
 
-    diff_global = abs(bank_final - led_final)
-    status_final = "CONCILIADO" if (diff_global == Decimal("0.00") and pending_movements == 0) else ("CONCILIADO_COM_RESSALVAS" if diff_global == Decimal("0.00") else "DIVERGENTE")
-
-    conclusion_text = (
-        "Não identifiquei divergência financeira entre o extrato bancário e o razão contábil. "
-        "Os saldos inicial e final conferem e as movimentações analisadas encontram correspondência em valores."
-        if status_final in ("CONCILIADO", "CONCILIADO_COM_RESSALVAS") else
-        f"Identificada divergência entre o extrato bancário e o razão contábil de R$ {diff_global:,.2f}."
+    diff_global = diff_final
+    balance_check = bank_statement.get("balance_check") or bank_statement.get("scan_balance_check")
+    extracted_difference = to_dec(balance_check.get("difference")) if balance_check else Decimal(0)
+    incomplete_evidence = (
+        bank_statement.get("has_reported_initial_balance") is False
+        or bank_statement.get("has_reported_final_balance") is False
+        or not ledger_has_declared_balances or not ledger_transactions or not bank_txs
     )
+    if incomplete_evidence:
+        attention_points.append("A conferência está incompleta. Confira os saldos declarados e os lançamentos das duas origens.")
+    if extracted_difference:
+        attention_points.append(
+            f"O saldo calculado pelos lançamentos difere do saldo declarado no extrato em R$ {abs(extracted_difference):.2f}."
+        )
 
-    if attention_points:
-        conclusion_text += " A ressalva é quanto à classificação e aos históricos contábeis, que merecem validação antes do fechamento definitivo."
+    if not saldos_conciliados or extracted_difference:
+        status_final = "DIVERGENTE"
+        conclusion_text = (
+            f"Diferença entre extrato e Razão na abertura de R$ {diff_initial:.2f} "
+            f"e no fechamento de R$ {diff_final:.2f}."
+        )
+        if extracted_difference:
+            conclusion_text = f"{conclusion_text} {attention_points[-1]}"
+    elif pending_movements or incomplete_evidence:
+        status_final = "CONCILIADO_COM_RESSALVAS"
+        conclusion_text = f"Os saldos comparados coincidem. Revise {pending_movements} pendência(s) e os pontos de atenção."
+    else:
+        status_final = "CONCILIADO"
+        conclusion_text = "Os saldos inicial e final conferem e os lançamentos foram conciliados."
 
     return {
         "id": str(uuid.uuid4()),
@@ -385,13 +379,14 @@ def run_bank_reconciliation(
             "total_items": total_bank_movements,
             "conciliated_items": conciliated_movements,
             "pending_items": pending_movements,
-            "rate_pct": round((conciliated_movements / total_bank_movements * 100), 1) if total_bank_movements > 0 else 100.0
+            "pending_ledger_items": len(pending_ledger),
+            "rate_pct": round((conciliated_movements / total_bank_movements * 100), 1) if total_bank_movements > 0 else 0.0
         },
         "daily_movements": daily_movements,
         "movements": movements_table,
         "attention_points": attention_points,
         "final_position": {
-            "date": bank_statement.get("transactions", [{}])[-1].get("trans_date_br", "31/07/2026") if bank_statement.get("transactions") else "Fechamento",
+            "date": sorted_dates[-1].strftime("%d/%m/%Y") if sorted_dates else "Fechamento",
             "bank_final": str(bank_final),
             "ledger_final": str(led_final),
             "difference": str(diff_final),
@@ -488,11 +483,11 @@ def export_bank_reconciliation_to_excel(
     fp = reconciliation_data.get("final_position", {})
     ws1.cell(row=12, column=1, value="4. POSIÇÃO FINAL").font = font_sec
     fp_rows = [
-        (f"Saldo bancário conciliado em {fp.get('date', '31/07/2026')}", float(fp.get("bank_final", 0))),
+        (f"Saldo bancário conciliado em {fp.get('date', 'do período')}", float(fp.get("bank_final", 0))),
         ("Saldo do extrato", float(fp.get("bank_final", 0))),
         ("Saldo do razão", float(fp.get("ledger_final", 0))),
         ("Diferença", float(fp.get("difference", 0))),
-        ("Status", fp.get("status", "CONCILIADO"))
+        ("Status", fp.get("status", "PENDENTE"))
     ]
     for r_idx, (k, v) in enumerate(fp_rows, start=13):
         c1 = ws1.cell(row=r_idx, column=1, value=k)

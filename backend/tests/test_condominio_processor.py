@@ -244,8 +244,9 @@ class TestCondominioProcessor(unittest.TestCase):
     def test_api_condominio_endpoints(self):
         from fastapi.testclient import TestClient
         from app.main import app
+        from tests.support import auth_headers, create_test_user
 
-        client = TestClient(app)
+        client = TestClient(app, headers=auth_headers(create_test_user()))
         with tempfile.TemporaryDirectory() as td:
             cons_path = os.path.join(td, "Relatorio_consolidado.xlsx")
             atl_path = os.path.join(td, "extrato_atlanta.xlsx")

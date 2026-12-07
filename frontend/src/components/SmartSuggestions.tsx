@@ -81,7 +81,7 @@ const STAGES = [
 
 export const displayNf = (nf?: string, history?: string): string => {
     const raw = String(nf || "").trim();
-    const cleanRaw = raw.toUpperCase().replace(/^NF[-:\s]*/i, "").trim();
+    const cleanRaw = raw.toUpperCase().replace(/^NF(?:[-\s]|:)*/i, "").trim();
     if (cleanRaw && !["S/N", "SN", "0", "-", "NONE", "NAN", "N/A", "SEM NOTA", ""].includes(cleanRaw)) {
         return cleanRaw;
     }

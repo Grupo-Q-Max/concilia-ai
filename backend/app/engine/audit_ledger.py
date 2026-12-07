@@ -7,10 +7,9 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from pdfplumber.utils import extract_words
-
 from app.engine.audit_input import cell_at, normalize, read_amount
 from app.engine.balance_sheet_parser import _clean_code, _normalize_classification
+from app.engine.document_ocr import line_words
 from app.engine.elyon_processor import _parse_date
 
 
@@ -132,14 +131,14 @@ def read_ledger_sheet(rows: list[list]) -> LedgerReader | None:
     return reader if columns else None
 
 
-def read_ledger_pdf_page(reader: LedgerReader, lines: list[dict], page_number: int) -> bool:
+def read_ledger_pdf_page(reader: LedgerReader, lines: list[dict], source: str) -> bool:
     header = None
     start_index = 0
     for index, line in enumerate(lines):
         text = normalize(line["text"])
         if not text.startswith("data ") or "lote" not in text or "historico" not in text:
             continue
-        columns = {key: word for word in extract_words(line["chars"], x_tolerance=1.3)
+        columns = {key: word for word in line_words(line, x_tolerance=1.3)
                    if (key := _heading(word["text"]))}
         if _REQUIRED <= columns.keys():
             header, start_index = columns, index + 1
@@ -176,13 +175,13 @@ def read_ledger_pdf_page(reader: LedgerReader, lines: list[dict], page_number: i
         if reader.account is None:
             continue
         words = {field: [] for field in fields}
-        for word in extract_words(line["chars"], x_tolerance=1.3):
+        for word in line_words(line, x_tolerance=1.3):
             words[fields[bisect_right(bounds, word["x1"])]].append(word["text"])
         values = {field: " ".join(parts) for field, parts in words.items()}
         if previous_entry and values["history"] and not any(value for key, value in values.items() if key != "history"):
             previous_entry.history += f" {values['history']}"
             continue
         count = len(reader.entries)
-        reader.read_entry(values, f"Página {page_number}")
+        reader.read_entry(values, source)
         previous_entry = reader.entries[-1] if len(reader.entries) > count else None
     return True

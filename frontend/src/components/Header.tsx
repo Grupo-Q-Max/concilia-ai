@@ -19,6 +19,7 @@ import {
 import { Appearance } from "./Appearance";
 import { isIndependentModule, NavTab } from "./Sidebar";
 import { api, AuthUser, OnlineUser } from "@/lib/api";
+import { ExportDownloadButton } from "./ExportDownloadButton";
 
 interface HeaderProps {
   job: any;
@@ -138,35 +139,37 @@ export const Header: React.FC<HeaderProps> = ({
 
             {!standalone && job ? (
               <>
-                <a
-                  href={api.getExcelExportUrl(job.id)}
-                  download
+                <ExportDownloadButton
+                  url={api.getExcelExportUrl(job.id)}
+                  filename="conciliacao.xlsx"
                   className="inline-flex items-center space-x-1.5 px-2.5 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg transition shadow-sm whitespace-nowrap"
                   title="Exportar pasta de trabalho Excel completa"
                 >
                   <FileSpreadsheet className="w-4 h-4 shrink-0" />
                   <span className="hidden lg:inline">Excel 15 Abas</span>
-                </a>
-                <a
-                  href={api.getPdfExportUrl(job.id)}
-                  download
+                </ExportDownloadButton>
+                <ExportDownloadButton
+                  url={api.getPdfExportUrl(job.id)}
+                  filename="laudo.pdf"
                   className="inline-flex items-center space-x-1.5 px-2.5 py-1.5 text-xs font-semibold bg-slate-700 hover:bg-slate-600 text-slate-200 rounded-lg transition border border-slate-600 shadow-sm whitespace-nowrap"
                   title="Exportar Laudo Executivo em PDF"
                 >
                   <FileText className="w-4 h-4 shrink-0" />
                   <span className="hidden lg:inline">Laudo PDF</span>
-                </a>
+                </ExportDownloadButton>
               </>
             ) : null}
 
-            <button
-              onClick={onOpenSettings}
-              className="inline-flex items-center space-x-1.5 px-2.5 py-1.5 text-xs font-medium bg-slate-800/90 hover:bg-slate-700 text-slate-200 rounded-lg transition border border-slate-700 shadow-sm whitespace-nowrap"
-              title="Configurar tolerâncias, regras contábeis e IA"
-            >
-              <SettingsIcon className="w-4 h-4 text-blue-400 shrink-0" />
-              <span className="hidden md:inline">Configurações</span>
-            </button>
+            {currentUser?.role === "ADMIN" && (
+              <button
+                onClick={onOpenSettings}
+                className="inline-flex items-center space-x-1.5 px-2.5 py-1.5 text-xs font-medium bg-slate-800/90 hover:bg-slate-700 text-slate-200 rounded-lg transition border border-slate-700 shadow-sm whitespace-nowrap"
+                title="Configurar tolerâncias e regras contábeis"
+              >
+                <SettingsIcon className="w-4 h-4 text-blue-400 shrink-0" />
+                <span className="hidden md:inline">Configurações</span>
+              </button>
+            )}
 
             {!standalone && (
               <button

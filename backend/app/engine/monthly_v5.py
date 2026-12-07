@@ -41,15 +41,11 @@ def month_key_v5(value):
     return f"{parsed.year:04d}-{parsed.month:02d}" if parsed else None
 
 
-def monthly_evolution_v5(conn, job_id):
-    rows = conn.execute(
-        """
-        SELECT trans_date, trans_type, amount
-        FROM transactions
-        WHERE job_id = ?
-        """,
-        (job_id,)
-    ).fetchall()
+def monthly_evolution_v5(conn, job_id, rows=None):
+    if rows is None:
+        rows = conn.execute(
+            "SELECT trans_date, trans_type, amount FROM transactions WHERE job_id = ?", (job_id,)
+        )
 
     grouped = {}
 

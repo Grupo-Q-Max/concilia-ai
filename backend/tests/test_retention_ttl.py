@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
 
-from app.auth import create_access_token
+from tests.support import auth_headers, create_test_user
 from app.database import get_connection
 from app.main import app
 
@@ -13,14 +13,8 @@ from app.main import app
 class TestRetentionTTLForJobsAndBank(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
-        conn = get_connection()
-        try:
-            row = conn.execute("SELECT id, name, email, role FROM users LIMIT 1").fetchone()
-            self.user = dict(row)
-        finally:
-            conn.close()
-        token = create_access_token(self.user)
-        self.headers = {"Authorization": f"Bearer {token}"}
+        self.user = create_test_user()
+        self.headers = auth_headers(self.user)
 
     def test_job_3day_retention_extend_and_auto_purge(self):
         now = datetime.now(timezone.utc)

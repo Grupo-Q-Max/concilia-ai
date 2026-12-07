@@ -3,7 +3,6 @@ CONCILIA AI - Database Module
 Supports MySQL, PostgreSQL and SQLite (local default).
 Automatic schema creation, Decimal precision & user isolation.
 """
-import sys
 import os
 import sqlite3
 import json
@@ -38,6 +37,13 @@ def ensure_schema(conn, force: bool = False):
 
 
 def _ensure_schema_unlocked(conn):
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pending_job_file_cleanup (
+            job_id VARCHAR(255) PRIMARY KEY,
+            files_json TEXT NOT NULL
+        )
+    """)
 
     # 1. Users table
     conn.execute("""
@@ -235,45 +241,40 @@ def _ensure_schema_unlocked(conn):
         )
     """)
 
-    # 12. Opening matches v5
-    try:
-        from app.engine.opening_storage_v5 import ensure_opening_storage
-        ensure_opening_storage(conn)
-    except Exception:
-        pass
+    from app.engine.opening_storage_v5 import ensure_opening_storage
+    ensure_opening_storage(conn)
 
-    is_mysql_conn = conn.__class__.__name__ == "MySQLConnection"
+    additions = (
+        ("jobs", "account_type", "VARCHAR(50) DEFAULT 'PAYABLE'"),
+        ("jobs", "user_id", "VARCHAR(255)"),
+        ("jobs", "expires_at", "VARCHAR(100)"),
+        ("jobs", "extensions_count", "INT NOT NULL DEFAULT 0"),
+        ("bank_reconciliations", "user_id", "VARCHAR(255)"),
+        ("bank_reconciliations", "expires_at", "VARCHAR(100)"),
+        ("bank_reconciliations", "extensions_count", "INT NOT NULL DEFAULT 0"),
+        ("transactions", "source_entity", "VARCHAR(14)"),
+    )
+    indexes = (
+        ("idx_jobs_user_created", "jobs(user_id, created_at)"),
+        ("idx_bank_rec_user", "bank_reconciliations(user_id, created_at)"),
+        ("idx_bs_maps_user_expires", "balance_sheet_maps(user_id, expires_at)"),
+        ("idx_trans_job_status", "transactions(job_id, status)"),
+        ("idx_trans_job_date", "transactions(job_id, trans_date)"),
+        ("idx_rec_job_status", "reconciliations(job_id, status)"),
+        ("idx_jobs_expiration", "jobs(expires_at)"),
+        ("idx_bank_expiration", "bank_reconciliations(expires_at)"),
+        ("idx_maps_expiration", "balance_sheet_maps(expires_at)"),
+        ("idx_routines_expiration", "company_routine_runs(expires_at)"),
+    )
 
-    if is_mysql_conn:
-        # Fast, lock-free schema introspection on MySQL so we NEVER run redundant ALTER TABLE
-        existing_cols = {}
-        try:
-            for r in conn.execute(
-                "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE()"
-            ).fetchall():
-                tname = str(r["TABLE_NAME"] if isinstance(r, dict) else r[0]).lower()
-                cname = str(r["COLUMN_NAME"] if isinstance(r, dict) else r[1]).lower()
-                dtype = str(r["DATA_TYPE"] if isinstance(r, dict) else r[2]).lower()
-                existing_cols[(tname, cname)] = dtype
-        except Exception:
-            existing_cols = {}
-
-        # Safe column additions only when actually missing
-        mysql_add_cols = [
-            ("jobs", "account_type", "ALTER TABLE jobs ADD COLUMN account_type VARCHAR(50) DEFAULT 'PAYABLE'"),
-            ("jobs", "user_id", "ALTER TABLE jobs ADD COLUMN user_id VARCHAR(255)"),
-            ("jobs", "expires_at", "ALTER TABLE jobs ADD COLUMN expires_at VARCHAR(100)"),
-            ("jobs", "extensions_count", "ALTER TABLE jobs ADD COLUMN extensions_count INT NOT NULL DEFAULT 0"),
-            ("bank_reconciliations", "user_id", "ALTER TABLE bank_reconciliations ADD COLUMN user_id VARCHAR(255)"),
-            ("bank_reconciliations", "expires_at", "ALTER TABLE bank_reconciliations ADD COLUMN expires_at VARCHAR(100)"),
-            ("bank_reconciliations", "extensions_count", "ALTER TABLE bank_reconciliations ADD COLUMN extensions_count INT NOT NULL DEFAULT 0"),
-        ]
-        for tname, cname, sql in mysql_add_cols:
-            if (tname, cname) not in existing_cols:
-                try:
-                    conn.execute(sql)
-                except Exception:
-                    pass
+    if conn.__class__.__name__ == "MySQLConnection":
+        rows = conn.execute(
+            "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE()"
+        )
+        existing_cols = {(str(row[0]).lower(), str(row[1]).lower()): str(row[2]).lower() for row in rows}
+        for table, column, definition in additions:
+            if (table, column) not in existing_cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
         # Upgrade ONLY small metadata/JSON columns when not already longtext
         # (never run ALTER TABLE MODIFY on large transactions/reconciliations tables — routes.py truncates safely)
@@ -292,69 +293,29 @@ def _ensure_schema_unlocked(conn):
                 except Exception:
                     pass
 
-        existing_indexes = set()
-        try:
-            for r in conn.execute(
-                "SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE()"
-            ).fetchall():
-                existing_indexes.add(str(r["INDEX_NAME"] if isinstance(r, dict) else r[0]).lower())
-        except Exception:
-            existing_indexes = set()
-
-        for idx_name, idx_sql in [
-            ("idx_jobs_user_created", "CREATE INDEX idx_jobs_user_created ON jobs(user_id, created_at)"),
-            ("idx_bank_rec_user", "CREATE INDEX idx_bank_rec_user ON bank_reconciliations(user_id, created_at)"),
-            ("idx_bs_maps_user_expires", "CREATE INDEX idx_bs_maps_user_expires ON balance_sheet_maps(user_id, expires_at)"),
-            ("idx_trans_job_status", "CREATE INDEX idx_trans_job_status ON transactions(job_id, status)"),
-            ("idx_trans_job_date", "CREATE INDEX idx_trans_job_date ON transactions(job_id, trans_date)"),
-            ("idx_rec_job_status", "CREATE INDEX idx_rec_job_status ON reconciliations(job_id, status)"),
-        ]:
-            if idx_name not in existing_indexes:
-                try:
-                    conn.execute(idx_sql)
-                except Exception:
-                    pass
+        existing_indexes = {str(row[0]).lower() for row in conn.execute(
+            "SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE()"
+        )}
+        for name, columns in indexes:
+            if name not in existing_indexes:
+                conn.execute(f"CREATE INDEX {name} ON {columns}")
     else:
-        # SQLite / PostgreSQL safe migrations
-        for migration in [
-            "ALTER TABLE jobs ADD COLUMN account_type VARCHAR(50) DEFAULT 'PAYABLE'",
-            "ALTER TABLE jobs ADD COLUMN user_id VARCHAR(255)",
-            "ALTER TABLE jobs ADD COLUMN expires_at VARCHAR(100)",
-            "ALTER TABLE jobs ADD COLUMN extensions_count INT NOT NULL DEFAULT 0",
-            "ALTER TABLE bank_reconciliations ADD COLUMN user_id VARCHAR(255)",
-            "ALTER TABLE bank_reconciliations ADD COLUMN expires_at VARCHAR(100)",
-            "ALTER TABLE bank_reconciliations ADD COLUMN extensions_count INT NOT NULL DEFAULT 0"
-        ]:
-            try:
-                conn.execute(migration)
-            except Exception:
-                pass
+        if isinstance(conn, sqlite3.Connection):
+            existing = {
+                (table, row["name"])
+                for table in {item[0] for item in additions}
+                for row in conn.execute(f"PRAGMA table_info({table})")
+            }
+            for table, column, definition in additions:
+                if (table, column) not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        else:
+            for table, column, definition in additions:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition}")
+        for name, columns in indexes:
+            conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {columns}")
 
-        for idx_sql in [
-            "CREATE INDEX idx_jobs_user_created ON jobs(user_id, created_at)",
-            "CREATE INDEX idx_bank_rec_user ON bank_reconciliations(user_id, created_at)",
-            "CREATE INDEX idx_bs_maps_user_expires ON balance_sheet_maps(user_id, expires_at)",
-            "CREATE INDEX idx_trans_job_status ON transactions(job_id, status)",
-            "CREATE INDEX idx_trans_job_date ON transactions(job_id, trans_date)",
-            "CREATE INDEX idx_rec_job_status ON reconciliations(job_id, status)"
-        ]:
-            try:
-                conn.execute(idx_sql)
-            except Exception:
-                pass
-
-    # Ensure default admin accounts exist
-    try:
-        from app.auth import seed_default_users
-        seed_default_users(conn)
-    except Exception:
-        pass
-
-    if hasattr(conn, "commit"):
-        try:
-            conn.commit()
-        except Exception:
-            pass
+    conn.commit()
 
 
 _mysql_pool = None
@@ -373,14 +334,19 @@ def _get_mysql_pool(connect_kwargs):
     return _mysql_pool
 
 
+def database_engine() -> str:
+    if DB_TYPE in {"sqlite", "mysql", "postgresql"}:
+        return DB_TYPE
+    if DATABASE_URL.startswith(("mysql://", "mysql+pymysql://")):
+        return "mysql"
+    if DATABASE_URL.startswith(("postgresql://", "postgres://")):
+        return "postgresql"
+    return "mysql" if DB_HOST and DB_USER and DB_NAME else "sqlite"
+
+
 def get_connection():
-    # 1. MySQL (via DB_HOST / DB_USER or mysql:// URL)
-    is_mysql = (
-        DB_TYPE == "mysql" or
-        bool(DB_HOST and DB_USER and DB_NAME) or
-        (DATABASE_URL and (DATABASE_URL.startswith("mysql://") or DATABASE_URL.startswith("mysql+pymysql://")))
-    )
-    if is_mysql:
+    engine = database_engine()
+    if engine == "mysql":
         import pymysql
         from app.mysql_adapter import MySQLConnection
         
@@ -413,29 +379,26 @@ def get_connection():
         if "azure.com" in host.lower() or os.getenv("DB_SSL", "").lower() in ("true", "1", "required"):
             connect_kwargs["ssl"] = {"ssl_mode": "REQUIRED"}
 
+        pool = _get_mysql_pool(connect_kwargs)
+        conn = MySQLConnection(pool.get(), pool=pool)
         try:
-            pool = _get_mysql_pool(connect_kwargs)
-            raw_conn = pool.get()
-            conn = MySQLConnection(raw_conn, pool=pool)
             ensure_schema(conn)
-            return conn
-        except Exception as e:
-            # Fallback to SQLite in test runners / sandboxed offline execution
-            if os.getenv("ENVIRONMENT") == "test" or any("test" in arg.lower() for arg in sys.argv):
-                conn = sqlite3.connect(str(DB_PATH))
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA foreign_keys = ON")
-                ensure_schema(conn)
-                return conn
+        except Exception:
+            conn.close()
             raise
+        return conn
 
     # 2. PostgreSQL (via postgresql:// URL)
-    elif DATABASE_URL and (DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("postgres://")):
+    elif engine == "postgresql":
         import psycopg2
         from app.pg_adapter import PostgresConnection
         raw_conn = psycopg2.connect(DATABASE_URL)
         conn = PostgresConnection(raw_conn)
-        ensure_schema(conn)
+        try:
+            ensure_schema(conn)
+        except Exception:
+            conn.close()
+            raise
         return conn
 
     # 3. Default: Local SQLite
@@ -443,7 +406,11 @@ def get_connection():
         conn = sqlite3.connect(str(DB_PATH))
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        ensure_schema(conn)
+        try:
+            ensure_schema(conn)
+        except Exception:
+            conn.close()
+            raise
         return conn
 
 

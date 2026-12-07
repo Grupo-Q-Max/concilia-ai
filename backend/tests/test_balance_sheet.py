@@ -457,6 +457,7 @@ class TestBalanceSheetEngine(unittest.TestCase):
         """Tests POST /api/balance-sheet/upload-dywidag via FastAPI TestClient."""
         from fastapi.testclient import TestClient
         from app.main import app
+        from tests.support import auth_headers, create_test_user
 
         comp_xml = self._build_protheus_xml(
             [
@@ -475,7 +476,7 @@ class TestBalanceSheetEngine(unittest.TestCase):
             balance_col_header="Saldo base",
         )
 
-        client = TestClient(app)
+        client = TestClient(app, headers=auth_headers(create_test_user()))
         resp = client.post(
             "/api/balance-sheet/upload-dywidag",
             files={
@@ -536,10 +537,11 @@ class TestBalanceSheetEngine(unittest.TestCase):
         """Tests saving maps with 3-day TTL, updating, extending deadline (+3d), user isolation, auto-purge, and delete."""
         from fastapi.testclient import TestClient
         from app.main import app
+        from tests.support import auth_headers, create_test_user
         from app.auth import create_access_token
         from app.database import get_connection
 
-        client = TestClient(app)
+        client = TestClient(app, headers=auth_headers(create_test_user()))
         conn_seed = get_connection()
         try:
             with conn_seed:
@@ -554,8 +556,8 @@ class TestBalanceSheetEngine(unittest.TestCase):
         finally:
             conn_seed.close()
 
-        user_a_token = create_access_token({"id": "user_map_test_a", "name": "Analista A", "email": "map_a@test.com", "role": "ANALYST"})
-        user_b_token = create_access_token({"id": "user_map_test_b", "name": "Analista B", "email": "map_b@test.com", "role": "ANALYST"})
+        user_a_token = create_access_token({"id": "user_map_test_a", "name": "Analista A", "email": "map_a@test.com", "role": "ANALYST", "password_hash": "hash"})
+        user_b_token = create_access_token({"id": "user_map_test_b", "name": "Analista B", "email": "map_b@test.com", "role": "ANALYST", "password_hash": "hash"})
         headers_a = {"Authorization": f"Bearer {user_a_token}"}
         headers_b = {"Authorization": f"Bearer {user_b_token}"}
 

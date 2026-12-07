@@ -4,7 +4,7 @@ import unittest
 import openpyxl
 from fastapi.testclient import TestClient
 
-from app.auth import create_access_token
+from tests.support import auth_headers, create_test_user
 from app.database import get_connection
 from app.main import app
 
@@ -12,13 +12,8 @@ from app.main import app
 class TestCompaniesExtrasAndDePara(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
-        conn = get_connection()
-        try:
-            row = conn.execute("SELECT id, name, email, role FROM users LIMIT 1").fetchone()
-            self.user = dict(row)
-        finally:
-            conn.close()
-        self.headers = {"Authorization": f"Bearer {create_access_token(self.user)}"}
+        self.user = create_test_user()
+        self.headers = auth_headers(self.user)
 
     def test_saved_company_run_lifecycle_and_mapping_rules(self):
         # 1. Save a CONDOMINIO run

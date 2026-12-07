@@ -30,7 +30,6 @@ if str(APP_DIR) not in sys.path:
 
 import uvicorn
 from app.main import app
-from app.database import init_db
 from app.config import load_settings
 
 def is_port_in_use(port: int) -> bool:
@@ -55,13 +54,6 @@ def main():
     print("      CONCILIA AI — SISTEMA PROFISSIONAL DE CONCILIAÇÃO CONTÁBIL")
     print("=" * 70)
     print("  Status: Inicializando banco de dados e motor analítico...")
-
-    try:
-        init_db()
-    except Exception as e:
-        print(f"  Aviso na inicialização do banco: {e}")
-
-    # Automatic demo import disabled in V2
 
     settings = load_settings()
     port = find_available_port(8000)

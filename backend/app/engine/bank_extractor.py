@@ -15,6 +15,11 @@ import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
+from app.engine.document_ocr import (
+    IMAGE_EXTENSIONS, IMAGE_WORKBOOKS, DocumentOcrError, DocumentPage,
+    ReviewRequired, make_review, read_image_pages, read_pdf_pages, review_pages,
+)
+
 # Common patterns in Brazilian bank statements
 CNPJ_PATTERN = re.compile(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b")
 CPF_PATTERN = re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b")
@@ -102,141 +107,47 @@ def categorize_bank_transaction(history: str, amount: Decimal) -> str:
         return "PAGAMENTO_FORNECEDOR"
 
 
-_RAPID_OCR_ENGINE = None
-
-
-def _ocr_pdf_to_lines(pdf_path: str, dpi: int = 250) -> List[str]:
-    """
-    Renders PDF pages via pypdfium2 and extracts table-aligned text lines using RapidOCR (ONNX).
-    Handles vector-outlined PDFs (e.g. Itaú BBA) and scanned image PDFs without external OS binaries.
-    """
-    global _RAPID_OCR_ENGINE
-    try:
-        import numpy as np
-        import pypdfium2 as pdfium
-        from rapidocr_onnxruntime import RapidOCR
-    except Exception as exc:
-        print(f"[CONCILIA AI] OCR import warning: {type(exc).__name__}: {exc}", flush=True)
-        return []
-
-    if _RAPID_OCR_ENGINE is None:
-        _RAPID_OCR_ENGINE = RapidOCR()
-
-    out_lines: List[str] = []
-    scale = dpi / 72.0
-    doc = pdfium.PdfDocument(pdf_path)
-    try:
-        for page_idx in range(len(doc)):
-            page = doc[page_idx]
-            try:
-                bitmap = page.render(scale=scale)
-                pil_img = bitmap.to_pil()
-                img_np = np.array(pil_img)
-            finally:
-                page.close()
-
-            result, _ = _RAPID_OCR_ENGINE(img_np)
-            if not result:
-                continue
-
-            # Collect (y_center, x_left, height, text) for each OCR box
-            boxes: List[Tuple[float, float, float, str]] = []
-            for item in result:
-                pts, text = item[0], str(item[1] or "").strip()
-                if not text:
-                    continue
-                ys = [p[1] for p in pts]
-                xs = [p[0] for p in pts]
-                y_mid = (min(ys) + max(ys)) / 2.0
-                h = max(10.0, max(ys) - min(ys))
-                boxes.append((y_mid, min(xs), h, text))
-
-            if not boxes:
-                continue
-
-            # Sort top-to-bottom, then cluster into visual rows
-            boxes.sort(key=lambda b: (b[0], b[1]))
-            rows: List[List[Tuple[float, float, float, str]]] = []
-            for box in boxes:
-                if not rows:
-                    rows.append([box])
-                    continue
-                cur_row = rows[-1]
-                avg_y = sum(b[0] for b in cur_row) / len(cur_row)
-                avg_h = sum(b[2] for b in cur_row) / len(cur_row)
-                if abs(box[0] - avg_y) <= max(10.0, avg_h * 0.65):
-                    cur_row.append(box)
-                else:
-                    rows.append([box])
-
-            for row in rows:
-                row.sort(key=lambda b: b[1])
-                line_text = " ".join(b[3] for b in row).strip()
-                if line_text:
-                    out_lines.append(line_text)
-    finally:
-        doc.close()
-
-    return out_lines
-
-
-def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
-    """
-    Parses a Brazilian bank statement in PDF format using pdfplumber and layout analysis.
-    Returns:
-    {
-        "bank_name": str,
-        "company_name": str,
-        "account_info": str,
-        "period": str,
-        "initial_balance": Decimal,
-        "final_balance": Decimal,
-        "transactions": List[Dict[str, Any]]
+def _balance_check(initial, transactions, reported):
+    calculated = initial + sum((item["amount"] for item in transactions if not item["internal"]), Decimal(0))
+    return {
+        "reported": str(reported) if reported is not None else None,
+        "calculated": str(calculated),
+        "difference": str(calculated - reported) if reported is not None else None,
     }
-    """
-    text_pages: List[str] = []
-    lines: List[str] = []
 
-    # Attempt extraction via pdfplumber
+
+def _reviewed_statement(file_path, pages, require_review):
+    lines = [line["text"] for page in pages for line in page.lines]
+    statement = _parse_bank_statement_lines(lines)
+    if any(page.scanned for page in pages):
+        balance_check = statement["balance_check"]
+        if require_review:
+            raise ReviewRequired(make_review(file_path, pages), balance_check)
+        if not statement["transactions"]:
+            raise DocumentOcrError("Nenhum lançamento foi reconhecido na imagem. Confira as datas, valores e sinais na revisão.")
+        statement["scan_balance_check"] = balance_check
+    return statement
+
+
+def extract_transactions_from_pdf(pdf_path: str, *, require_review: bool = False) -> Dict[str, Any]:
     try:
-        import pdfplumber
-        with pdfplumber.open(pdf_path) as pdf:
-            for page in pdf.pages:
-                t = page.extract_text(layout=True) or page.extract_text() or ""
-                text_pages.append(t)
-                for line in t.split("\n"):
-                    if line.strip():
-                        lines.append(line)
+        pages = read_pdf_pages(pdf_path, bank=True)
+    except DocumentOcrError:
+        raise
     except Exception:
-        pass
+        from pypdf import PdfReader
 
-    # Fallback extraction via pypdf if pdfplumber is unavailable or produced no text
-    if not lines:
-        try:
-            from pypdf import PdfReader
-            reader = PdfReader(pdf_path)
-            for page in reader.pages:
-                t = page.extract_text() or ""
-                text_pages.append(t)
-                for line in t.split("\n"):
-                    if line.strip():
-                        lines.append(line)
-        except Exception:
-            pass
+        pages = [
+            DocumentPage(f"Página {index}", [{"text": line} for line in (page.extract_text() or "").splitlines() if line.strip()])
+            for index, page in enumerate(PdfReader(pdf_path).pages, 1)
+        ]
+    if not any(page.lines for page in pages):
+        raise DocumentOcrError("Este PDF parece ser uma imagem escaneada ilegível. Envie o extrato original, Excel ou CSV.")
+    return _reviewed_statement(pdf_path, pages, require_review)
 
-    full_text = "\n".join(text_pages)
-    if len(full_text.strip()) < 30:
-        # Fallback automático com OCR para PDFs com fonte em curvas vetoriais (ex.: Itaú BBA) ou escaneados
-        ocr_lines = _ocr_pdf_to_lines(pdf_path)
-        if ocr_lines:
-            lines = ocr_lines
-            full_text = "\n".join(ocr_lines)
 
-    if len(full_text.strip()) < 30:
-        raise ValueError(
-            "Este PDF parece ser uma imagem escaneada ilegível (sem texto selecionável). "
-            "Solicite o extrato PDF original gerado pelo Internet Banking ou envie em Excel/CSV."
-        )
+def _parse_bank_statement_lines(lines: list[str]) -> Dict[str, Any]:
+    full_text = "\n".join(lines)
 
     # Detect Bank (prioritize header lines so a counterparty name like "BANCO DO BRASIL" inside a PIX/TED doesn't hijack an Itaú statement)
     header_upper = "\n".join(lines[:20]).upper()
@@ -296,7 +207,8 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
     initial_balance = Decimal("0.00")
     final_balance = Decimal("0.00")
     has_initial = False
-    has_final = False
+    stated_final = None
+    last_printed_balance = None
 
     # Detect whether this statement already prints explicit '-' signs on debit values.
     # When it does (e.g. Itaú/Santander), positive numbers without '-' MUST remain positive
@@ -376,18 +288,15 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
                     initial_balance = val
                     running_balance = val
                     has_initial = True
-            elif "TOTAL DISPONIVEL" in rest_upper and m_head:
+            elif "SALDO FINAL" in rest_upper and not m_head:
+                stated_final = val
+            elif ("TOTAL DISPONIVEL" in rest_upper or "SALDO FINAL" in rest_upper) and m_head:
                 d_, m_, y_ = m_head.group(1), m_head.group(2), m_head.group(3) or default_year
                 if len(y_) == 2:
                     y_ = "20" + y_
                 reported_daily[f"{y_}-{m_}-{d_}"] = val
-            continue
-
-        # Header "Saldo total" (no date): informational only, may include postings after the period
-        if not m_head and "SALDO TOTAL" in upper:
-            nums = list(CURRENCY_PATTERN.finditer(line))
-            if nums:
-                header_total = parse_bank_number(nums[-1].group(1))
+            elif not m_head and "SALDO TOTAL" in rest_upper:
+                header_total = val
             continue
 
         # Parse transaction line: Date at start
@@ -464,8 +373,10 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
 
         if bal_match is not None and raw_bal_str is not None:
             bal_val = parse_bank_number(raw_bal_str)
+            last_printed_balance = bal_val
             running_balance = bal_val
         else:
+            last_printed_balance = None
             running_balance += signed_amt
             bal_val = running_balance
 
@@ -494,9 +405,14 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
             "internal": internal,
         })
 
-    reported_final = None
-    if reported_daily:
-        reported_final = reported_daily[max(reported_daily)]
+    reported_final = stated_final
+    if reported_final is None:
+        reported_final = last_printed_balance
+    if reported_final is None and reported_daily:
+        last_day = max((tx["trans_date"] for tx in transactions), default="")
+        latest_checkpoint = max(reported_daily)
+        if latest_checkpoint >= last_day:
+            reported_final = reported_daily[latest_checkpoint]
     if transactions or has_initial:
         # Saldo final = saldo inicial + movimentação real (sem totalizadores nem movimentos internos)
         final_balance = transactions[-1]["balance"] if transactions else initial_balance
@@ -510,6 +426,9 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
         "final_balance": final_balance,
         "reported_daily_balances": {k: v for k, v in reported_daily.items()},
         "reported_final_balance": reported_final,
+        "has_reported_initial_balance": has_initial,
+        "has_reported_final_balance": reported_final is not None,
+        "balance_check": _balance_check(initial_balance, transactions, reported_final),
         "header_total_balance": header_total,
         "transactions": transactions
     }
@@ -561,6 +480,9 @@ def extract_transactions_from_spreadsheet(file_path: str) -> Dict[str, Any]:
     transactions: List[Dict[str, Any]] = []
     running_bal = Decimal("0.00")
     initial_bal = Decimal("0.00")
+    has_initial = False
+    stated_final = None
+    last_printed_balance = None
 
     for r in range(header_idx + 1, len(df)):
         row = df.iloc[r]
@@ -575,16 +497,18 @@ def extract_transactions_from_spreadsheet(file_path: str) -> Dict[str, Any]:
         date_str = str(raw_date).strip() if pd.notna(raw_date) else ""
         hist_str = str(raw_hist).strip() if pd.notna(raw_hist) else ""
         val = parse_bank_number(raw_val)
+        reported = parse_bank_number(raw_bal) if pd.notna(raw_bal) and str(raw_bal).strip() else None
 
         hist_up = hist_str.upper().replace("Í", "I").replace("Ç", "C").replace("Ã", "A")
         if hist_up.startswith("SALDO"):
             # Totalizadores (SALDO ANTERIOR / SALDO TOTAL DISPONIVEL DIA / ...) não movimentam o saldo
             if "SALDO ANTERIOR" in hist_up or "SALDO INICIAL" in hist_up:
-                if raw_bal is not None and pd.notna(raw_bal) and str(raw_bal).strip():
-                    initial_bal = parse_bank_number(raw_bal)
-                else:
-                    initial_bal = val
-                running_bal = initial_bal
+                opening = reported if reported is not None else val if pd.notna(raw_val) else None
+                if opening is not None and not transactions and not has_initial:
+                    initial_bal = running_bal = opening
+                    has_initial = True
+            elif "SALDO FINAL" in hist_up:
+                stated_final = reported if reported is not None else val if pd.notna(raw_val) else None
             continue
 
         if not date_str or val == Decimal("0.00"):
@@ -609,6 +533,7 @@ def extract_transactions_from_spreadsheet(file_path: str) -> Dict[str, Any]:
         else:
             bal = running_bal + val
         running_bal = bal
+        last_printed_balance = reported
 
         cp = ""
         if counterparty_col != -1 and counterparty_col < len(row) and pd.notna(row.iloc[counterparty_col]):
@@ -637,6 +562,7 @@ def extract_transactions_from_spreadsheet(file_path: str) -> Dict[str, Any]:
         })
 
     final_bal = transactions[-1]["balance"] if transactions else initial_bal
+    reported_final = stated_final if stated_final is not None else last_printed_balance
 
     return {
         "bank_name": "Extrato Importado",
@@ -645,17 +571,34 @@ def extract_transactions_from_spreadsheet(file_path: str) -> Dict[str, Any]:
         "period": f"{datetime.now().year}",
         "initial_balance": initial_bal,
         "final_balance": final_bal,
+        "reported_final_balance": reported_final,
+        "has_reported_initial_balance": has_initial,
+        "has_reported_final_balance": reported_final is not None,
+        "balance_check": _balance_check(initial_bal, transactions, reported_final),
         "transactions": transactions
     }
 
 
-def parse_bank_statement_file(file_path: str) -> Dict[str, Any]:
-    """Universal parser for bank statements supporting PDF, XLSX, XLS, CSV."""
+def parse_bank_statement_file(
+    file_path: str, *, require_review: bool = False, scan_review: str | None = None,
+) -> Dict[str, Any]:
+    """Parse digital statements and tables recovered from scanned files."""
+    if scan_review:
+        return _reviewed_statement(file_path, review_pages(file_path, scan_review), False)
     suffix = Path(file_path).suffix.lower()
     if suffix == ".pdf":
-        return extract_transactions_from_pdf(file_path)
-    else:
-        return extract_transactions_from_spreadsheet(file_path)
+        return extract_transactions_from_pdf(file_path, require_review=require_review)
+    if suffix in IMAGE_EXTENSIONS:
+        return _reviewed_statement(file_path, read_image_pages(file_path), require_review)
+    try:
+        parsed = extract_transactions_from_spreadsheet(file_path)
+    except ValueError:
+        if suffix in IMAGE_WORKBOOKS and (pages := read_image_pages(file_path)):
+            return _reviewed_statement(file_path, pages, require_review)
+        raise
+    if not parsed["transactions"] and suffix in IMAGE_WORKBOOKS and (pages := read_image_pages(file_path)):
+        return _reviewed_statement(file_path, pages, require_review)
+    return parsed
 
 
 def convert_bank_statement_to_excel(

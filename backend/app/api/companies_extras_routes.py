@@ -7,36 +7,19 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Query
 
 from app.auth import get_current_user
 from app.database import get_connection
+from app.retention import (
+    RETENTION_DAYS as DEFAULT_TTL_DAYS, format_expiration as _fmt_utc_iso,
+    is_expired, parse_expiration as _parse_utc_iso, utc_now as _utc_now,
+)
 
 router = APIRouter(prefix="/api/bank/companies", tags=["Companies Extras"])
-
-DEFAULT_TTL_DAYS = 3
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def _fmt_utc_iso(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_utc_iso(val: str) -> datetime:
-    raw = str(val or "").strip()
-    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
-        try:
-            return datetime.strptime(raw[:26], fmt).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-    return _utc_now()
-
 
 def _serialize_run(row: Any, now_dt: datetime) -> Dict[str, Any]:
     r = dict(row)
@@ -68,17 +51,6 @@ def list_company_runs(
     now_iso = _fmt_utc_iso(now_dt)
     conn = get_connection()
     try:
-        try:
-            has_exp = conn.execute(
-                "SELECT 1 FROM company_routine_runs WHERE expires_at <= ? LIMIT 1",
-                (now_iso,),
-            ).fetchone()
-            if has_exp:
-                with conn:
-                    conn.execute("DELETE FROM company_routine_runs WHERE expires_at <= ?", (now_iso,))
-        except Exception:
-            pass
-
         if company_key:
             rows = conn.execute(
                 """
@@ -115,7 +87,7 @@ def get_company_run(run_id: str, authorization: Optional[str] = Header(None)):
     conn = get_connection()
     try:
         row = conn.execute("SELECT * FROM company_routine_runs WHERE id = ?", (run_id,)).fetchone()
-        if not row:
+        if not row or is_expired(row["expires_at"], now_dt):
             raise HTTPException(404, "Sessão salva não encontrada ou já expirada.")
         if row["user_id"] != auth_u["id"]:
             raise HTTPException(403, "Acesso negado.")
@@ -150,8 +122,12 @@ def save_company_run(body: Dict[str, Any], authorization: Optional[str] = Header
             "SELECT id, user_id, expires_at, extensions_count FROM company_routine_runs WHERE id = ?",
             (run_id,),
         ).fetchone()
+        if existing and existing["user_id"] != auth_u["id"]:
+            raise HTTPException(403, "Acesso negado.")
+        if existing and is_expired(existing["expires_at"], now_dt):
+            raise HTTPException(404, "O prazo de retenção desta sessão expirou.")
         with conn:
-            if existing and existing["user_id"] == auth_u["id"]:
+            if existing:
                 conn.execute(
                     """
                     UPDATE company_routine_runs
@@ -202,7 +178,7 @@ def extend_company_run(
     conn = get_connection()
     try:
         row = conn.execute("SELECT * FROM company_routine_runs WHERE id = ?", (run_id,)).fetchone()
-        if not row:
+        if not row or is_expired(row["expires_at"], now_dt):
             raise HTTPException(404, "Sessão salva não encontrada ou já expirada.")
         if row["user_id"] != auth_u["id"]:
             raise HTTPException(403, "Acesso negado.")

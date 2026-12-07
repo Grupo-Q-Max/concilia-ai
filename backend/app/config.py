@@ -42,7 +42,6 @@ except Exception:
 DB_USER = os.getenv("DB_USER", "").strip().strip("'\"")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "").strip().strip("'\"")
 DB_NAME = os.getenv("DB_NAME", "").strip().strip("'\"")
-SECRET_KEY = os.getenv("SECRET_KEY", "concilia-ai-secret-key-grupo-qmax-2026").strip().strip("'\"")
 
 # Determine base directory:
 # 1. Explicit env override (e.g. CI/tests)
@@ -88,9 +87,6 @@ DEFAULT_SETTINGS = {
     "enable_reversals": True,
     "enable_duplicate_detection": True,
     "balance_convention": "AUTO", # AUTO, MONTHLY_RESET, CUMULATIVE
-    "ai_provider": "HEURISTIC", # HEURISTIC, OPENAI, GEMINI
-    "ai_api_key": "",
-    "ai_model": "gpt-4o-mini",
     "company_display_name": "CONCILIA AI Enterprise",
     "theme": "navy",
     "auto_open_browser": True
@@ -98,23 +94,14 @@ DEFAULT_SETTINGS = {
 
 def load_settings() -> Dict[str, Any]:
     """Reads settings from disk without recursive calls."""
-    if not SETTINGS_FILE.exists():
-        # Write default file directly without calling save_settings
-        try:
-            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-                json.dump(DEFAULT_SETTINGS, f, indent=2, ensure_ascii=False)
-        except Exception:
-            pass
-        return DEFAULT_SETTINGS.copy()
-        
     try:
         with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-            merged = DEFAULT_SETTINGS.copy()
-            merged.update(data)
-            return merged
-    except Exception:
-        return DEFAULT_SETTINGS.copy()
+    except FileNotFoundError:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError("Arquivo de configurações inválido.")
+    return {key: data.get(key, default) for key, default in DEFAULT_SETTINGS.items()}
 
 def save_settings(new_settings: Dict[str, Any]) -> Dict[str, Any]:
 
@@ -150,7 +137,7 @@ def save_settings(new_settings: Dict[str, Any]) -> Dict[str, Any]:
                     "Arquivo de configuracoes invalido."
                 )
 
-            current.update(stored)
+            current.update({key: value for key, value in stored.items() if key in DEFAULT_SETTINGS})
 
         current.update(validated)
 

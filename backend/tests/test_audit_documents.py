@@ -151,10 +151,11 @@ class AuditDocumentsTest(TestCase):
             files = {"file": (path.name, path.read_bytes())}
             self.assertEqual(client.post("/api/audit/documents", files=files).status_code, 401)
             with patch("app.auth.get_current_user", return_value={"id": "test"}):
-                response = client.post("/api/audit/documents", files=files)
+                headers = {"Authorization": "Bearer synthetic"}
+                response = client.post("/api/audit/documents", files=files, headers=headers)
                 self.assertEqual(response.status_code, 200)
                 report = response.json()["reports"][0]
-                pdf = client.post("/api/audit/report-pdf", json={
+                pdf = client.post("/api/audit/report-pdf", headers=headers, json={
                     "filename": path.name, "title": report["title"],
                     "checks": report["audit"]["checks"], "findings": report["audit"]["findings"],
                 })

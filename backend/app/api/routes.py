@@ -12,17 +12,23 @@ import sqlite3
 from pathlib import Path
 from datetime import datetime
 from decimal import Decimal
-from typing import List, Dict, Any, Optional, Tuple
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException, BackgroundTasks, Query, Header
+from typing import List, Dict, Any, Literal, Optional, Tuple
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Query, Header, Depends
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from app.config import UPLOAD_DIR, EXPORT_DIR, load_settings, save_settings
 from app.database import get_connection
+from app.auth import require_admin, require_authenticated_user
+from app.operations_security_v5 import validate_upload_batch, validate_uploaded_file_v5
 from app.engine.parser import parse_accounting_ledger
+from app.engine.ledger_consolidation import consolidate_ledgers
+from app.retention import (RETENTION_DAYS as DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS, delete_jobs,
+                           describe_retention as _enrich_retention_fields, format_expiration as _fmt_utc_iso, parse_expiration,
+                           remove_pending_uploads, utc_now as _utc_now)
 from app.engine.balance_validator import audit_accounting_balance
 from app.engine.reconciler import run_reconciliation
 from app.engine.exporter import export_reconciliation_excel, export_reconciliation_pdf
-from app.schemas import AuditReportRequest, JobSummaryResponse, ManualMatchRequest
+from app.schemas import JobSummaryResponse, ManualMatchRequest
 
 from app.engine.composition import composition, money
 
@@ -92,17 +98,16 @@ def payment_details(transactions, reconciliations):
     )
 
 # CONCILIA_V5_OPENING_INTEGRATION
-def current_composition(conn, job):
+def current_composition(conn, job, transactions=None, reconciliations=None):
 
     from app.engine.opening_storage_v5 import opening_state
     from app.engine.opening_matching_v5 import opening_audit
 
     job = dict(job)
 
-    tx = [
-        dict(r) for r in conn.execute(
-            "SELECT * FROM transactions WHERE job_id=? ORDER BY row_index",
-            (job["id"],)
+    tx = transactions if transactions is not None else [
+        dict(row) for row in conn.execute(
+            "SELECT * FROM transactions WHERE job_id=? ORDER BY row_index", (job["id"],)
         )
     ]
 
@@ -110,12 +115,10 @@ def current_composition(conn, job):
         conn, job["id"]
     )
 
-    reconciliations = [
-        dict(r) for r in conn.execute(
-            "SELECT * FROM reconciliations WHERE job_id=?",
-            (job["id"],)
-        )
-    ]
+    if reconciliations is None:
+        reconciliations = [
+            dict(row) for row in conn.execute("SELECT * FROM reconciliations WHERE job_id=?", (job["id"],))
+        ]
 
     result = composition(job, tx, original)
 
@@ -301,18 +304,18 @@ def current_composition(conn, job):
 
 
 # CONCILIA_V5_LIVE_SUMMARY
-def refresh_live_summary(conn, job_id, summary):
-    from decimal import Decimal
-
-    tx = [dict(r) for r in conn.execute(
-        "SELECT * FROM transactions WHERE job_id=?",
-        (job_id,)
-    )]
-
-    rec = [dict(r) for r in conn.execute(
-        "SELECT * FROM reconciliations WHERE job_id=? AND status='CONFIRMED'",
-        (job_id,)
-    )]
+def refresh_live_summary(conn, job_id, summary, transactions=None, reconciliations=None):
+    tx = transactions if transactions is not None else [
+        dict(row) for row in conn.execute("SELECT * FROM transactions WHERE job_id=?", (job_id,))
+    ]
+    if reconciliations is None:
+        rec = [
+            dict(row) for row in conn.execute(
+                "SELECT * FROM reconciliations WHERE job_id=? AND status='CONFIRMED'", (job_id,)
+            )
+        ]
+    else:
+        rec = [row for row in reconciliations if row["status"] == "CONFIRMED"]
 
     def dec(v):
         return Decimal(str(v or 0))
@@ -568,15 +571,11 @@ def refresh_live_summary(conn, job_id, summary):
 
 router = APIRouter(prefix="/api")
 
-@router.get("/health")
-def health():
-    return {"status": "ok", "app": "CONCILIA AI", "version": "1.0.0"}
-
-@router.get("/settings")
+@router.get("/settings", dependencies=[Depends(require_authenticated_user)])
 def get_system_settings():
     return load_settings()
 
-@router.post("/settings")
+@router.post("/settings", dependencies=[Depends(require_admin)])
 def update_system_settings(payload: Dict[str, Any]):
 
     try:
@@ -601,6 +600,38 @@ def update_system_settings(payload: Dict[str, Any]):
         "success": True,
         "settings": updated
     }
+
+def _source_basename(path):
+    return Path(str(path).replace(chr(92), "/")).name
+
+
+def _ledger_file_hash(path):
+    from hashlib import file_digest
+
+    with path.open("rb") as source:
+        return file_digest(source, "sha256").hexdigest()
+
+
+def _read_stored_ledger(path, mapping):
+    mapping = mapping or {}
+    return parse_accounting_ledger(
+        str(path), header_row=mapping.get("header_row"), column_mapping=mapping.get("mapping"),
+    )
+
+
+def _read_verified_ledger(source, verified_files):
+    path = UPLOAD_DIR / _source_basename(source["file_path"])
+    if not path.is_file():
+        raise HTTPException(409, "Um dos arquivos de origem não está disponível.")
+    digest = _ledger_file_hash(path)
+    if source.get("file_hash") and digest != source["file_hash"]:
+        raise HTTPException(409, "Um dos arquivos de origem foi alterado.")
+    parsed = _read_stored_ledger(path, source.get("mapping"))
+    if _ledger_file_hash(path) != digest:
+        raise HTTPException(409, "Um dos arquivos de origem foi alterado durante a leitura.")
+    verified_files[path] = digest
+    return parsed
+
 
 @router.post("/reconciliation/{job_id}/reprocess")
 def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
@@ -651,71 +682,30 @@ def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
             )
 
 
-        file_path = str(UPLOAD_DIR / os.path.basename(job_data["file_path"]))
-        if not os.path.exists(file_path):
-            raise HTTPException(status_code=400, detail="Arquivo original não encontrado no servidor.")
-
-        import hashlib
-        from pathlib import Path
-
-        source_hash_before = hashlib.sha256(
-            Path(file_path).read_bytes()
-        ).hexdigest()
-
-        stored_metadata = json.loads(
-            job_data.get("metadata_json") or "{}"
-        )
-
-        import_config = stored_metadata.get(
-            "import_mapping_v5"
-        )
-
-        if import_config:
-            from pathlib import Path
-
-            digest = hashlib.sha256(
-                Path(file_path).read_bytes()
-            ).hexdigest()
-
-            if digest != import_config["file_hash"]:
-
-                raise HTTPException(
-                    409,
-                    "Arquivo original alterado. "
-                    "Reprocessamento bloqueado."
+        stored_metadata = json.loads(job_data.get("metadata_json") or "{}")
+        origins = stored_metadata.get("consolidation_sources") or []
+        verified_files = {}
+        if origins:
+            try:
+                metadata, raw_transactions = consolidate_ledgers(
+                    [_read_verified_ledger(source, verified_files) for source in origins],
+                    stored_metadata["consolidation_mode"],
                 )
-
-            parse_result = parse_accounting_ledger(
-                file_path,
-                header_row=import_config["header_row"],
-                column_mapping=import_config["mapping"],
-            )
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
         else:
-            parse_result = parse_accounting_ledger(file_path)
-        source_hash_after = hashlib.sha256(
-            Path(file_path).read_bytes()
-        ).hexdigest()
+            source = stored_metadata.get("import_mapping_v5") or {}
+            path = UPLOAD_DIR / _source_basename(job_data["file_path"])
+            if not path.is_file():
+                raise HTTPException(409, "Origens indisponíveis. Importe novamente os arquivos originais.")
+            parsed = _read_verified_ledger({
+                "file_path": path.name, "file_hash": source.get("file_hash"), "mapping": source,
+            }, verified_files)
+            metadata = parsed["metadata"]
+            raw_transactions = list(parsed["transactions"])
 
-        if source_hash_before != source_hash_after:
-            raise HTTPException(
-                409,
-                "Arquivo alterado durante a leitura."
-            )
-
-        metadata = parse_result["metadata"]
-        raw_transactions = list(parse_result["transactions"])
         for source in stored_metadata.get("continuation_sources", []):
-            continuation_path = UPLOAD_DIR / Path(source["file_path"]).name
-            if not continuation_path.is_file() or hashlib.sha256(continuation_path.read_bytes()).hexdigest() != source["file_hash"]:
-                raise HTTPException(409, "Um Razão anexado não está disponível ou foi alterado.")
-            mapping = source.get("mapping") or {}
-            parsed = parse_accounting_ledger(
-                str(continuation_path),
-                header_row=mapping.get("header_row"),
-                column_mapping=mapping.get("mapping"),
-            )
-            if hashlib.sha256(continuation_path.read_bytes()).hexdigest() != source["file_hash"]:
-                raise HTTPException(409, "Um Razão anexado foi alterado durante a leitura.")
+            parsed = _read_verified_ledger(source, verified_files)
             raw_transactions.extend(
                 dict(row, row_index=source["row_offset"] + i)
                 for i, row in enumerate(parsed["transactions"])
@@ -784,23 +774,15 @@ def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
                 "Os movimentos contabeis diferem do documento original."
             )
 
-        if (
-            strict_money_v5(metadata["initial_balance"])
-            + source_debits
-            - source_credits
-            != strict_money_v5(metadata["final_reported_balance"])
-        ):
-            raise HTTPException(
-                422,
-                "A equacao contabil nao fecha."
-            )
-
+        if not math_audit["is_exact_cumulative_match"]:
+            raise HTTPException(422, "A equação contábil acumulada não fecha.")
 
         def ledger_identity(t):
             balance = t.get("reported_balance")
 
             return (
                 int(t["row_index"]),
+                t.get("source_entity"),
                 str(t["trans_date"]),
                 str(t["history"]),
                 str(t["trans_type"]),
@@ -907,15 +889,15 @@ def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
             INSERT INTO transactions (
                 id, job_id, row_index, trans_date, history, trans_type, amount,
                 reported_balance, extracted_nf, extracted_supplier, cleaned_supplier,
-                category, status, matched_amount, remaining_amount, is_reversal, is_duplicate
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                category, status, matched_amount, remaining_amount, is_reversal, is_duplicate, source_entity
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 t["id"], job_id, t["row_index"], t["trans_date"], t["history"],
                 t["trans_type"], str(t["amount"]),
                 str(t["reported_balance"]) if t["reported_balance"] is not None else None,
                 t["extracted_nf"], t["extracted_supplier"], t["cleaned_supplier"],
                 t["category"], t["status"], str(t["matched_amount"]),
-                str(t["remaining_amount"]), t["is_reversal"], t["is_duplicate"]
+                str(t["remaining_amount"]), t["is_reversal"], t["is_duplicate"], t.get("source_entity")
             ))
 
         for r in reconciliations:
@@ -982,9 +964,7 @@ def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
                 "Falha de integridade referencial."
             )
 
-        if hashlib.sha256(
-            Path(file_path).read_bytes()
-        ).hexdigest() != source_hash_before:
+        if any(not path.is_file() or _ledger_file_hash(path) != digest for path, digest in verified_files.items()):
             raise HTTPException(
                 409,
                 "Arquivo alterado durante o reprocessamento."
@@ -1022,13 +1002,14 @@ def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
         conn.close()
 
 @router.post("/upload")
-async def upload_and_process_ledger(
+def upload_and_process_ledger(
     file: Optional[UploadFile] = File(None),
     files: Optional[List[UploadFile]] = File(None),
     header_row: Optional[int] = Form(None),
     column_mapping: Optional[str] = Form(None),
     mapping_fingerprint: Optional[str] = Form(None),
     continue_job_id: Optional[str] = Form(None),
+    consolidation_mode: Literal["periods", "branches"] = Form("periods"),
     authorization: Optional[str] = Header(None),
 ):
     """
@@ -1040,7 +1021,6 @@ async def upload_and_process_ledger(
     from app.auth import get_current_user, assert_job_owner
     auth_user = get_current_user(authorization)
 
-    from app.operations_security_v5 import validate_uploaded_file_v5
     import hashlib
     import re
     from pathlib import Path
@@ -1063,20 +1043,7 @@ async def upload_and_process_ledger(
     if continue_job_id and len(upload_list) != 1:
         raise HTTPException(400, "Envie um Razão por vez para continuar a conciliação.")
 
-    for f in upload_list:
-        validate_uploaded_file_v5(f)
-
-    if len(upload_list) > 1:
-        unique_uploads: List[UploadFile] = []
-        seen_hashes = set()
-        for f in upload_list:
-            f.file.seek(0)
-            file_digest = hashlib.sha256(f.file.read()).hexdigest()
-            f.file.seek(0)
-            if file_digest not in seen_hashes:
-                seen_hashes.add(file_digest)
-                unique_uploads.append(f)
-        upload_list = unique_uploads
+    validate_upload_batch(upload_list)
 
     job_id = str(uuid.uuid4())
     mapped = any(
@@ -1092,6 +1059,8 @@ async def upload_and_process_ledger(
     conn = None
     committed = False
     saved_path = None
+    created_paths = []
+    consolidation_sources = []
 
     mapping = None
     if mapped:
@@ -1157,6 +1126,7 @@ async def upload_and_process_ledger(
             total = 0
 
             with saved_path.open("xb") as buffer:
+                created_paths.append(saved_path)
                 while True:
                     chunk = single_f.file.read(1024 * 1024)
                     if not chunk:
@@ -1185,97 +1155,41 @@ async def upload_and_process_ledger(
             metadata = parse_result["metadata"]
             raw_transactions = parse_result["transactions"]
         else:
-            # Multi-file upload consolidation
             parsed_ledgers = []
-            file_names = []
-            for idx, mf in enumerate(upload_list):
-                mf_name = Path((mf.filename or f"ledger_{idx}.xls").replace("\\\\", "/")).name
-                mf_suffix = Path(mf_name).suffix.lower()
-                if mf_suffix not in ALLOWED_EXTENSIONS:
-                    raise HTTPException(400, f"Formato de '{mf_name}' nao suportado.")
-                mf_safe = re.sub(r'[^A-Za-z0-9_.-]', '_', mf_name)[:60]
-                file_names.append(mf_name)
-                mf_saved_path = UPLOAD_DIR / f"{job_id}_{idx}_{mf_safe}{mf_suffix}"
+            seen_hashes = set()
+            for index, upload in enumerate(upload_list):
+                name = upload.filename
+                suffix = Path(name).suffix.lower()
+                if suffix not in ALLOWED_EXTENSIONS:
+                    raise HTTPException(400, f"Formato de '{name}' não suportado.")
+                source_path = UPLOAD_DIR / f"{job_id}_{index}{suffix}"
+                with source_path.open("xb") as target:
+                    created_paths.append(source_path)
+                    shutil.copyfileobj(upload.file, target)
+                digest = _ledger_file_hash(source_path)
+                if digest in seen_hashes:
+                    raise HTTPException(409, f"O arquivo '{name}' foi enviado mais de uma vez.")
+                seen_hashes.add(digest)
+                source_mapping = import_config if index == 0 and mapped else None
+                if source_mapping and digest != source_mapping["file_hash"]:
+                    raise HTTPException(409, "O primeiro arquivo foi alterado após a validação.")
+                parsed = _read_stored_ledger(source_path, source_mapping)
+                parsed_ledgers.append(parsed)
+                consolidation_sources.append({
+                    "filename": name,
+                    "file_path": source_path.name,
+                    "file_hash": digest,
+                    "mapping": source_mapping,
+                    "cnpj": parsed["metadata"]["cnpj"],
+                    "account_code": parsed["metadata"]["account_code"],
+                    "period": parsed["metadata"]["period"],
+                    "initial_balance": str(parsed["metadata"]["initial_balance"]),
+                    "final_balance": str(parsed["metadata"]["final_reported_balance"]),
+                })
+            metadata, raw_transactions = consolidate_ledgers(parsed_ledgers, consolidation_mode)
+            filename = f"Consolidado ({len(upload_list)} arquivos): " + ", ".join(source["filename"] for source in consolidation_sources)
+            saved_path = created_paths[0]
 
-                mf.file.seek(0)
-                mf_total = 0
-                with mf_saved_path.open("xb") as buffer:
-                    while True:
-                        chunk = mf.file.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        mf_total += len(chunk)
-                        if mf_total > MAX_BYTES:
-                            raise HTTPException(413, f"Planilha '{mf_name}' acima de 50 MB.")
-                        buffer.write(chunk)
-
-                if not mf_total:
-                    raise HTTPException(400, f"Planilha '{mf_name}' esta vazia.")
-
-                if mapped and mapping:
-                    pres = parse_accounting_ledger(
-                        str(mf_saved_path),
-                        header_row=header_row,
-                        column_mapping=mapping,
-                    )
-                else:
-                    pres = parse_accounting_ledger(str(mf_saved_path))
-                parsed_ledgers.append(pres)
-
-            # Consolidate transactions
-            all_raw_transactions = []
-            row_count = 0
-            total_credits = Decimal('0.00')
-            total_debits = Decimal('0.00')
-
-            for pres in parsed_ledgers:
-                for t in pres["transactions"]:
-                    t_copy = dict(t)
-                    t_copy["id"] = str(uuid.uuid4())
-                    t_copy["row_index"] = row_count
-                    row_count += 1
-                    all_raw_transactions.append(t_copy)
-                    if t["trans_type"] == "CREDIT":
-                        total_credits += Decimal(str(t["amount"]))
-                    else:
-                        total_debits += Decimal(str(t["amount"]))
-
-            first_meta = parsed_ledgers[0]["metadata"]
-            last_meta = parsed_ledgers[-1]["metadata"]
-            first_initial = Decimal(str(first_meta.get("initial_balance") or "0.00"))
-            last_final = Decimal(str(last_meta.get("final_reported_balance") or "0.00"))
-
-            sum_initials = sum(Decimal(str(p["metadata"].get("initial_balance") or "0.00")) for p in parsed_ledgers)
-            sum_finals = sum(Decimal(str(p["metadata"].get("final_reported_balance") or "0.00")) for p in parsed_ledgers)
-
-            if abs(first_initial + total_credits - total_debits - last_final) <= Decimal('0.05'):
-                comb_initial = first_initial
-                comb_final = last_final
-            elif abs(sum_initials + total_credits - total_debits - sum_finals) <= Decimal('0.05'):
-                comb_initial = sum_initials
-                comb_final = sum_finals
-            else:
-                comb_initial = first_initial
-                comb_final = first_initial + total_credits - total_debits
-
-            periods = [str(p["metadata"].get("period") or "").strip() for p in parsed_ledgers if p["metadata"].get("period")]
-            combined_period = " + ".join(dict.fromkeys(periods)) if periods else (first_meta.get("period") or "")
-
-            metadata = {
-                "company_name": first_meta.get("company_name") or "CONSOLIDAÇÃO MULTI-PLANILHAS",
-                "cnpj": first_meta.get("cnpj") or "",
-                "period": combined_period,
-                "account_code": first_meta.get("account_code") or "",
-                "initial_balance": comb_initial,
-                "final_reported_balance": comb_final,
-                "total_credits": total_credits,
-                "total_debits": total_debits,
-                "period_net_movement": total_credits - total_debits,
-            }
-            raw_transactions = all_raw_transactions
-            filename = f"Consolidado ({len(upload_list)} arquivos): " + ", ".join(file_names)[:100]
-            saved_path = UPLOAD_DIR / f"{job_id}_consolidado.xls"
-        
         # 2. Mathematical Audit
         math_audit = audit_accounting_balance(
             metadata["initial_balance"],
@@ -1301,7 +1215,10 @@ async def upload_and_process_ledger(
             previous = dict(previous)
             stored = json.loads(previous.get("metadata_json") or "{}")
             sources = stored.setdefault("continuation_sources", [])
-            if any(source["file_hash"] == file_hash for source in sources):
+            if stored.get("consolidation_mode") == "branches":
+                raise HTTPException(409, "Importe o novo período das filiais em uma conciliação separada.")
+            original_sources = stored.get("consolidation_sources") or []
+            if any(source["file_hash"] == file_hash for source in [*original_sources, *sources]):
                 raise HTTPException(409, "Este Razão já foi anexado à conciliação.")
             existing = [dict(row) for row in conn.execute(
                 "SELECT * FROM transactions WHERE job_id=?", (continue_job_id,)
@@ -1392,6 +1309,13 @@ async def upload_and_process_ledger(
                             "summary": summary,
                             "import_mapping_v5": import_config,
                             "context_info": metadata.get("context_info"),
+                            "reported_balances_verified": bool(
+                                metadata.get("has_explicit_initial_balance")
+                                and raw_transactions[-1].get("reported_balance") is not None
+                                and math_audit["is_exact_cumulative_match"]
+                            ),
+                            "consolidation_sources": consolidation_sources,
+                            "consolidation_mode": consolidation_mode if consolidation_sources else None,
                         },
                         ensure_ascii=False
                     ),
@@ -1405,8 +1329,8 @@ async def upload_and_process_ledger(
                 INSERT INTO transactions (
                     id, job_id, row_index, trans_date, history, trans_type, amount,
                     reported_balance, extracted_nf, extracted_supplier, cleaned_supplier,
-                    category, status, matched_amount, remaining_amount, is_reversal, is_duplicate
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    category, status, matched_amount, remaining_amount, is_reversal, is_duplicate, source_entity
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     t["id"],
                     job_id,
@@ -1424,7 +1348,8 @@ async def upload_and_process_ledger(
                     str(t["matched_amount"]),
                     str(t["remaining_amount"]),
                     t["is_reversal"],
-                    t["is_duplicate"]
+                    t["is_duplicate"],
+                    t.get("source_entity"),
                 ))
                 
             for r in reconciliations:
@@ -1501,58 +1426,18 @@ async def upload_and_process_ledger(
             finally:
                 conn.close()
 
-        if not committed and saved_path is not None:
-            saved_path.unlink(missing_ok=True)
-
-def _enrich_retention_fields(row_dict: Dict[str, Any], now_dt: datetime) -> Dict[str, Any]:
-    from datetime import timedelta as _td
-    exp_raw = row_dict.get("expires_at") or ""
-    if exp_raw:
-        exp_dt = _parse_utc_iso(exp_raw)
-    else:
-        exp_dt = now_dt + _td(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS)
-        exp_raw = _fmt_utc_iso(exp_dt)
-    rem_sec = max(0.0, (exp_dt - now_dt).total_seconds())
-    row_dict["expires_at"] = exp_raw
-    row_dict["extensions_count"] = int(row_dict.get("extensions_count") or 0)
-    row_dict["hours_remaining"] = round(rem_sec / 3600.0, 1)
-    row_dict["days_remaining"] = int(rem_sec // 86400)
-    return row_dict
-
+        if not committed:
+            for path in created_paths:
+                path.unlink(missing_ok=True)
 
 @router.get("/jobs")
 def list_jobs(authorization: Optional[str] = Header(None)):
     from app.auth import get_current_user
-    from datetime import timedelta as _td
     user = get_current_user(authorization)
     now_dt = _utc_now()
     now_iso = _fmt_utc_iso(now_dt)
-    default_exp_iso = _fmt_utc_iso(now_dt + _td(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS))
     conn = get_connection()
     try:
-        try:
-            # Fast read-only check before issuing any write lock on MySQL
-            has_null = conn.execute(
-                "SELECT 1 FROM jobs WHERE expires_at IS NULL OR expires_at = '' LIMIT 1"
-            ).fetchone()
-            if has_null:
-                with conn:
-                    conn.execute(
-                        "UPDATE jobs SET expires_at = ? WHERE (expires_at IS NULL OR expires_at = '')",
-                        (default_exp_iso,),
-                    )
-            has_expired = conn.execute(
-                "SELECT 1 FROM jobs WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ? LIMIT 1",
-                (now_iso,),
-            ).fetchone()
-            if has_expired:
-                with conn:
-                    conn.execute(
-                        "DELETE FROM jobs WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
-                        (now_iso,),
-                    )
-        except Exception:
-            pass
         rows = conn.execute(
             """
             SELECT id, filename, created_at, company_name, cnpj, period, account_code,
@@ -1597,7 +1482,7 @@ def extend_job_retention_endpoint(
         if not row:
             raise HTTPException(404, "Arquivo de razão não encontrado ou já expirado.")
         cur_exp_raw = row["expires_at"] if "expires_at" in row.keys() else None
-        cur_exp = _parse_utc_iso(cur_exp_raw) if cur_exp_raw else now_dt
+        cur_exp = parse_expiration(cur_exp_raw) if cur_exp_raw else now_dt
         base_dt = cur_exp if cur_exp > now_dt else now_dt
         new_exp_iso = _fmt_utc_iso(base_dt + _td(days=req_days))
         cur_ext = int(row["extensions_count"] or 0) if "extensions_count" in row.keys() else 0
@@ -1635,31 +1520,27 @@ def get_job_summary(
         # Load summary & math audit
         math_explanation = json.loads(job_data["math_explanation"]) if job_data["math_explanation"] else {}
         meta = json.loads(job_data["metadata_json"]) if job_data["metadata_json"] else {}
-        summary = refresh_live_summary(conn, job_id, meta.get("summary", {}))
-        summary["composition_v3"] = current_composition(conn, job_data)
+        transactions = [dict(row) for row in conn.execute(
+            "SELECT * FROM transactions WHERE job_id = ? ORDER BY row_index", (job_id,)
+        )]
+        reconciliations = [dict(row) for row in conn.execute(
+            "SELECT * FROM reconciliations WHERE job_id = ?", (job_id,)
+        )]
+        summary = refresh_live_summary(conn, job_id, meta.get("summary", {}), transactions, reconciliations)
+        summary["composition_v3"] = current_composition(conn, job_data, transactions, reconciliations)
 
-        # CONCILIA_V5_CLOSING_29E4
         from app.engine.closing_v5 import closing_summary_v5
-
-        summary["closing_v5"] = closing_summary_v5(
-            job_data, summary["composition_v3"]
-        )
-
-        
-        # Get counts
-        counts = conn.execute("""
-        SELECT 
-            status, COUNT(*) as cnt, SUM(CAST(amount AS REAL)) as total_amt
-        FROM transactions 
-        WHERE job_id = ?
-        GROUP BY status
-        """, (job_id,)).fetchall()
-        
-        # CONCILIA_V5_MONTHLY_29E3B
         from app.engine.monthly_v5 import monthly_evolution_v5
-        monthly_evolution = monthly_evolution_v5(conn, job_id)
-        status_distribution = [dict(c) for c in counts]
-        
+
+        summary["closing_v5"] = closing_summary_v5(job_data, summary["composition_v3"])
+        distribution = {}
+        for tx in transactions:
+            item = distribution.setdefault(tx["status"], {"status": tx["status"], "cnt": 0, "total_amt": Decimal(0)})
+            item["cnt"] += 1
+            item["total_amt"] += Decimal(str(tx["amount"]))
+        status_distribution = [dict(item, total_amt=str(item["total_amt"])) for item in distribution.values()]
+        monthly_evolution = monthly_evolution_v5(conn, job_id, transactions)
+
         result = {
             "job": job_data,
             "summary": summary,
@@ -1976,6 +1857,8 @@ def manual_match(job_id: str, payload: ManualMatchRequest, authorization: Option
 
         inv = dict(inv_row)
         pay = dict(pay_row)
+        if inv.get("source_entity") != pay.get("source_entity"):
+            raise HTTPException(409, "Selecione lançamentos da mesma filial.")
 
         acc_type = job.get("account_type", "PAYABLE")
         if acc_type == "RECEIVABLE":
@@ -2281,11 +2164,11 @@ def manual_match(job_id: str, payload: ManualMatchRequest, authorization: Option
 
 
 @router.get("/reconciliation/{job_id}/export/excel")
-def export_excel(job_id: str, token: Optional[str] = Query(None), authorization: Optional[str] = Header(None)):
+def export_excel(job_id: str, authorization: Optional[str] = Header(None)):
 
     # CONCILIA_V5_FULL_EXCEL_ROUTE_25G
-    from app.auth import get_current_user_or_token, assert_job_owner
-    current_user = get_current_user_or_token(authorization, token)
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
 
     import logging
     import re
@@ -2423,11 +2306,11 @@ def export_excel(job_id: str, token: Optional[str] = Query(None), authorization:
             conn.close()
 
 @router.get("/reconciliation/{job_id}/export/pdf")
-def export_pdf(job_id: str, token: Optional[str] = Query(None), authorization: Optional[str] = Header(None)):
+def export_pdf(job_id: str, authorization: Optional[str] = Header(None)):
 
     # CONCILIA_V5_FULL_PDF_ROUTE_26_TURBO
-    from app.auth import get_current_user_or_token, assert_job_owner
-    current_user = get_current_user_or_token(authorization, token)
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
 
     import logging
     import re
@@ -2551,29 +2434,12 @@ def export_pdf(job_id: str, token: Optional[str] = Query(None), authorization: O
 @router.delete("/history")
 def delete_history_v2(authorization: Optional[str] = Header(None)):
     from app.auth import get_current_user
-    current_user = get_current_user(authorization)
+    user = get_current_user(authorization)
     conn = get_connection()
     try:
-        user_jobs = conn.execute("SELECT id FROM jobs WHERE user_id = ?", (current_user["id"],)).fetchall()
-        job_ids = [r["id"] for r in user_jobs]
-        with conn:
-            for jid in job_ids:
-                conn.execute("DELETE FROM reconciliations WHERE job_id = ?", (jid,))
-                try:
-                    conn.execute("DELETE FROM opening_matches_v5 WHERE job_id = ?", (jid,))
-                except Exception:
-                    pass
-                try:
-                    conn.execute("DELETE FROM opening_compositions WHERE job_id = ?", (jid,))
-                except Exception:
-                    pass
-                try:
-                    conn.execute("DELETE FROM audit_logs WHERE job_id = ?", (jid,))
-                except Exception:
-                    pass
-                conn.execute("DELETE FROM transactions WHERE job_id = ?", (jid,))
-                conn.execute("DELETE FROM jobs WHERE id = ? AND user_id = ?", (jid, current_user["id"]))
-        return {"success": True, "deleted_count": len(job_ids)}
+        count = delete_jobs(conn, owner_id=user["id"])
+        remove_pending_uploads(conn, UPLOAD_DIR)
+        return {"success": True, "deleted_count": count}
     finally:
         conn.close()
 
@@ -2581,39 +2447,20 @@ def delete_history_v2(authorization: Optional[str] = Header(None)):
 @router.delete("/history/{job_id}")
 def delete_history_job_v2(job_id: str, authorization: Optional[str] = Header(None)):
     from app.auth import get_current_user, assert_job_owner
-    current_user = get_current_user(authorization)
+    user = get_current_user(authorization)
     conn = get_connection()
     try:
-        assert_job_owner(conn, job_id, current_user)
-        with conn:
-            conn.execute("DELETE FROM reconciliations WHERE job_id = ?", (job_id,))
-            try:
-                conn.execute("DELETE FROM opening_matches_v5 WHERE job_id = ?", (job_id,))
-            except Exception:
-                pass
-            try:
-                conn.execute("DELETE FROM opening_compositions WHERE job_id = ?", (job_id,))
-            except Exception:
-                pass
-            try:
-                conn.execute("DELETE FROM audit_logs WHERE job_id = ?", (job_id,))
-            except Exception:
-                pass
-            conn.execute("DELETE FROM transactions WHERE job_id = ?", (job_id,))
-            result = conn.execute(
-                "DELETE FROM jobs WHERE id = ? AND user_id = ?", (job_id, current_user["id"])
-            )
-            if result.rowcount == 0:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Documento nao encontrado."
-                )
+        assert_job_owner(conn, job_id, user)
+        if not delete_jobs(conn, owner_id=user["id"], job_id=job_id):
+            raise HTTPException(404, "Documento não encontrado.")
+        remove_pending_uploads(conn, UPLOAD_DIR)
         return {"success": True}
     finally:
         conn.close()
 
+
 @router.post("/reconciliation/{job_id}/opening/preview")
-async def opening_preview(
+def opening_preview(
     job_id: str,
     file: UploadFile = File(...),
     header_row: Optional[int] = Form(None),
@@ -2621,7 +2468,6 @@ async def opening_preview(
 ):
     from app.auth import get_current_user, assert_job_owner
     current_user = get_current_user(authorization)
-    from app.operations_security_v5 import validate_uploaded_file_v5
     validate_uploaded_file_v5(file, allowed={".xls", ".xlsx", ".csv"})
     from app.engine.opening_import import inspect_opening_spreadsheet
     import tempfile
@@ -2644,7 +2490,8 @@ async def opening_preview(
     try:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ('opening' + suffix)
-            path.write_bytes(await file.read())
+            with path.open("wb") as target:
+                shutil.copyfileobj(file.file, target)
             res = inspect_opening_spreadsheet(str(path), custom_header_row=header_row)
             res['filename'] = file.filename
             res['job_initial_balance'] = job_init
@@ -2656,7 +2503,7 @@ async def opening_preview(
 
 
 @router.post("/reconciliation/{job_id}/opening/validate")
-async def opening_validate(
+def opening_validate(
     job_id: str,
     file: UploadFile = File(...),
     header_row: int = Form(...),
@@ -2665,7 +2512,6 @@ async def opening_validate(
 ):
     from app.auth import get_current_user, assert_job_owner
     current_user = get_current_user(authorization)
-    from app.operations_security_v5 import validate_uploaded_file_v5
     validate_uploaded_file_v5(file, allowed={".xls", ".xlsx", ".csv"})
     from app.engine.opening_import import validate_opening_spreadsheet
     import tempfile
@@ -2696,7 +2542,8 @@ async def opening_validate(
     try:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ('opening' + suffix)
-            path.write_bytes(await file.read())
+            with path.open("wb") as target:
+                shutil.copyfileobj(file.file, target)
             res = validate_opening_spreadsheet(str(path), header_row=header_row, column_mapping=mapping, job_initial_balance=job_init, account_type=acc_type)
             return res
     except HTTPException:
@@ -2706,7 +2553,7 @@ async def opening_validate(
 
 
 @router.post("/reconciliation/{job_id}/opening")
-async def attach_opening(
+def attach_opening(
     job_id: str,
     file: UploadFile = File(...),
     header_row: Optional[int] = Form(None),
@@ -2715,7 +2562,6 @@ async def attach_opening(
 ):
     from app.auth import get_current_user, assert_job_owner
     current_user = get_current_user(authorization)
-    from app.operations_security_v5 import validate_uploaded_file_v5
     validate_uploaded_file_v5(file, allowed={".xls", ".xlsx", ".csv"})
     from app.engine.opening_import import read_opening
     from pathlib import Path
@@ -2734,6 +2580,8 @@ async def attach_opening(
                 f"Razão contábil base não encontrado no sistema (ID: {job_id}). "
                 "Para anexar a planilha de saldo anterior, é necessário selecionar ou importar primeiro o Razão Contábil da empresa."
             )
+        if json.loads(job["metadata_json"] or "{}").get("consolidation_mode") == "branches":
+            raise HTTPException(409, "Anexe o saldo anterior na conciliação individual de cada filial.")
         acc_type = job['account_type'] if 'account_type' in job.keys() and job['account_type'] else 'PAYABLE'
         init_val = money(job['initial_balance'])
         if not init_val or init_val == Decimal('0.00'):
@@ -2755,7 +2603,8 @@ async def attach_opening(
     try:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/('opening'+suffix)
-            path.write_bytes(await file.read())
+            with path.open("wb") as target:
+                shutil.copyfileobj(file.file, target)
             rows = read_opening(str(path), None, column_mapping=mapping_dict, header_row=header_row, account_type=acc_type)
             if not rows:
                 raise HTTPException(
@@ -2798,10 +2647,9 @@ async def attach_opening(
     finally: conn.close()
 
 @router.get('/reconciliation/{job_id}/export/tab/{tab}')
-def export_tab(job_id: str, tab: str, token: Optional[str] = Query(None), authorization: Optional[str] = Header(None)):
-    from app.auth import get_current_user_or_token, assert_job_owner
-    effective_auth = authorization or (f"Bearer {token}" if token else None)
-    current_user = get_current_user_or_token(authorization, token)
+def export_tab(job_id: str, tab: str, authorization: Optional[str] = Header(None)):
+    from app.auth import get_current_user, assert_job_owner
+    current_user = get_current_user(authorization)
     from app.engine.tab_export import make_workbook
     from fastapi.responses import StreamingResponse
     conn=get_connection()
@@ -2812,22 +2660,22 @@ def export_tab(job_id: str, tab: str, token: Optional[str] = Query(None), author
         job=dict(job)
     finally: conn.close()
     if tab=='dashboard':
-        data=get_job_summary(job_id, authorization=effective_auth)
+        data=get_job_summary(job_id, authorization=authorization)
         summary=data['summary']
         sheets={'Resumo':[{'Empresa':job['company_name'],'Periodo':job['period'],'Saldo anterior':job['initial_balance'],'Debitos':job['total_debits'],'Creditos':job['total_credits'],'Saldo final':job['final_reported_balance'],**{k:v for k,v in summary.items() if not isinstance(v,(dict,list))}}], 'Evolucao mensal':data['monthly_evolution'],'Status':data['status_distribution']}
     elif tab=='composition':
-        c=get_job_summary(job_id, authorization=effective_auth)['summary']['composition_v3']
+        c=get_job_summary(job_id, authorization=authorization)['summary']['composition_v3']
         sheets={
             'Resumo': [{k:v for k,v in c.items()
                         if k not in ('rows','payment_details')}],
             'Composicao': c['rows'],
             'Detalhamento das Baixas': c['payment_details']
         }
-    elif tab=='reconciled': sheets={'Conciliados':get_reconciled_pairs(job_id, authorization=effective_auth)}
-    elif tab=='open': sheets={'Notas em aberto':get_open_invoices(job_id, authorization=effective_auth)}
+    elif tab=='reconciled': sheets={'Conciliados':get_reconciled_pairs(job_id, authorization=authorization)}
+    elif tab=='open': sheets={'Notas em aberto':get_open_invoices(job_id, authorization=authorization)}
     elif tab=='divergences':
-        d=get_divergences(job_id, authorization=effective_auth); sheets={'Divergencias':d['divergent_pairs'],'Debitos sem provisao':d['unmapped_debits']}
-    elif tab=='manual': sheets={'Notas pendentes':get_open_invoices(job_id, authorization=effective_auth),'Pagamentos pendentes':get_divergences(job_id, authorization=effective_auth)['unmapped_debits']}
+        d=get_divergences(job_id, authorization=authorization); sheets={'Divergencias':d['divergent_pairs'],'Debitos sem provisao':d['unmapped_debits']}
+    elif tab=='manual': sheets={'Notas pendentes':get_open_invoices(job_id, authorization=authorization),'Pagamentos pendentes':get_divergences(job_id, authorization=authorization)['unmapped_debits']}
 
     # CONCILIA_V5_SUGGESTION_EXPORT_24B
     elif tab == 'suggestions':
@@ -2939,8 +2787,8 @@ def export_tab(job_id: str, tab: str, token: Optional[str] = Query(None), author
         finally:
             read_conn.close()
 
-    elif tab=='suppliers': sheets={'Fornecedores':get_supplier_summary(job_id, authorization=effective_auth)}
-    elif tab=='history': sheets={'Historico':[{k:j.get(k) for k in ('filename','company_name','cnpj','period','created_at','status','initial_balance','final_reported_balance')} for j in list_jobs(authorization=effective_auth)]}
+    elif tab=='suppliers': sheets={'Fornecedores':get_supplier_summary(job_id, authorization=authorization)}
+    elif tab=='history': sheets={'Historico':[{k:j.get(k) for k in ('filename','company_name','cnpj','period','created_at','status','initial_balance','final_reported_balance')} for j in list_jobs(authorization=authorization)]}
     else: raise HTTPException(400,'Aba desconhecida')
     return StreamingResponse(make_workbook(sheets),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="ConciliaAI_{tab}_{job_id[:8]}.xlsx"'})
 
@@ -3011,16 +2859,17 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
         alias2 = v5_extended_alias(nf2, year_d)
 
         entry = (pay, b, nf2, alias2)
-        payments_by_amount.setdefault(b, []).append(entry)
+        payments_by_amount.setdefault((pay.get("source_entity"), b), []).append(entry)
         if nf2 and nf2 not in ("S/N", "0"):
-            payments_by_nf.setdefault(nf2, []).append(entry)
+            payments_by_nf.setdefault((pay.get("source_entity"), nf2), []).append(entry)
         if alias2:
-            payments_by_nf.setdefault(alias2, []).append(entry)
+            payments_by_nf.setdefault((pay.get("source_entity"), alias2), []).append(entry)
 
     suggestions = []
     counterparty_txt = "cliente" if account_type == "RECEIVABLE" else "fornecedor"
 
     for inv, a, nf1, alias1 in invoice_meta:
+        entity = inv.get("source_entity")
         candidates_seen = set()
         candidates = []
 
@@ -3028,14 +2877,14 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
         if stage == 1:
             # Stage 1: Exact matches only (same NF and same amount, or same supplier if NF absent)
             if nf1 and nf1 not in ("S/N", "0"):
-                for entry in payments_by_nf.get(nf1, []):
+                for entry in payments_by_nf.get((entity, nf1), []):
                     if entry[1] == a and entry[0]["id"] not in candidates_seen:
                         candidates_seen.add(entry[0]["id"])
                         candidates.append(entry)
                         if len(candidates) >= 5:
                             break
             else:
-                for entry in payments_by_amount.get(a, []):
+                for entry in payments_by_amount.get((entity, a), []):
                     if entry[0]["id"] not in candidates_seen and v5_supplier_match(inv, entry[0]):
                         candidates_seen.add(entry[0]["id"])
                         candidates.append(entry)
@@ -3045,7 +2894,7 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
         elif stage == 2:
             # Stage 2: Fiscal equivalent aliases only
             if alias1:
-                for entry in payments_by_nf.get(alias1, []):
+                for entry in payments_by_nf.get((entity, alias1), []):
                     if entry[0]["id"] not in candidates_seen:
                         candidates_seen.add(entry[0]["id"])
                         candidates.append(entry)
@@ -3055,7 +2904,7 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
         elif stage == 3:
             # Stage 3: Partial payments on same NF (different amounts)
             if nf1 and nf1 not in ("S/N", "0"):
-                for entry in payments_by_nf.get(nf1, []):
+                for entry in payments_by_nf.get((entity, nf1), []):
                     if entry[1] != a and entry[0]["id"] not in candidates_seen:
                         candidates_seen.add(entry[0]["id"])
                         candidates.append(entry)
@@ -3064,7 +2913,7 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
 
         elif stage == 4:
             # Stage 4: Same supplier and same amount, but different NFs
-            for entry in payments_by_amount.get(a, []):
+            for entry in payments_by_amount.get((entity, a), []):
                 nf2 = entry[2]
                 if entry[0]["id"] not in candidates_seen and nf1 and nf2 and nf1 != nf2:
                     if v5_supplier_match(inv, entry[0]):
@@ -3075,7 +2924,7 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
 
         elif stage == 5:
             # Stage 5: Same amount without supplier match (low evidence)
-            for entry in payments_by_amount.get(a, []):
+            for entry in payments_by_amount.get((entity, a), []):
                 if entry[0]["id"] not in candidates_seen and not v5_supplier_match(inv, entry[0]):
                     candidates_seen.add(entry[0]["id"])
                     candidates.append(entry)
@@ -3084,7 +2933,7 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
 
         else:
             # Stage None (All): search all candidates
-            for entry in payments_by_amount.get(a, []):
+            for entry in payments_by_amount.get((entity, a), []):
                 p = entry[0]
                 if p["id"] not in candidates_seen:
                     candidates_seen.add(p["id"])
@@ -3093,7 +2942,7 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
                         break
 
             if nf1 and nf1 not in ("S/N", "0"):
-                for entry in payments_by_nf.get(nf1, []):
+                for entry in payments_by_nf.get((entity, nf1), []):
                     p = entry[0]
                     if p["id"] not in candidates_seen:
                         candidates_seen.add(p["id"])
@@ -3102,7 +2951,7 @@ def build_suggestions_v5(transactions, account_type="PAYABLE", stage=None, limit
                             break
 
             if alias1:
-                for entry in payments_by_nf.get(alias1, []):
+                for entry in payments_by_nf.get((entity, alias1), []):
                     p = entry[0]
                     if p["id"] not in candidates_seen:
                         candidates_seen.add(p["id"])
@@ -3747,12 +3596,11 @@ def get_undo_history_v5(job_id: str, authorization: Optional[str] = Header(None)
 
 # CONCILIA_V5_IMPORT_PREVIEW_API_29D31
 
-@router.post("/import/preview")
+@router.post("/import/preview", dependencies=[Depends(require_authenticated_user)])
 def import_preview_v5(
     file: UploadFile = File(...),
     header_row: Optional[int] = Form(None)
 ):
-    from app.operations_security_v5 import validate_uploaded_file_v5
     validate_uploaded_file_v5(file)
     from app.engine.import_preview_v5 import (
         preview_upload_v5
@@ -3776,13 +3624,12 @@ def import_preview_v5(
         file.file.close()
 
 
-@router.post("/import/validate")
+@router.post("/import/validate", dependencies=[Depends(require_authenticated_user)])
 def import_validate_v5(
     file: UploadFile = File(...),
     header_row: int = Form(...),
     mapping_json: str = Form(...)
 ):
-    from app.operations_security_v5 import validate_uploaded_file_v5
     validate_uploaded_file_v5(file)
     from app.engine.import_preview_v5 import (
         validate_upload_v5
@@ -3809,1572 +3656,3 @@ def import_validate_v5(
 
     finally:
         file.file.close()
-
-
-# ==============================================================================
-# CONCILIA_AI - CONCILIAÇÃO BANCÁRIA & CONVERSÃO DE EXTRATO BANCÁRIO
-# ==============================================================================
-
-@router.post("/bank/convert-pdf-to-excel-batch")
-async def convert_bank_pdfs_batch_to_excel_endpoint(
-    files: List[UploadFile] = File(...)
-):
-    """
-    Converte múltiplos extratos bancários (PDF, Excel ou CSV) de uma vez em um único Excel
-    com aba 'Resumo' + 1 aba estruturada por arquivo.
-    """
-    from app.engine.bank_extractor import (
-        parse_bank_statement_file,
-        convert_multiple_bank_statements_to_excel,
-    )
-    import tempfile
-
-    allowed = (".pdf", ".xls", ".xlsx", ".csv")
-    tmp_paths: List[str] = []
-    parsed_items: List[Tuple[str, Dict[str, Any]]] = []
-    try:
-        for uf in files:
-            if not uf or not uf.filename:
-                continue
-            suffix = Path(uf.filename).suffix.lower()
-            if suffix not in allowed:
-                raise HTTPException(
-                    400,
-                    f"Arquivo '{uf.filename}' não suportado. Envie PDF, Excel (.xlsx, .xls) ou CSV."
-                )
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_in:
-                tmp_in.write(await uf.read())
-                tmp_paths.append(tmp_in.name)
-                parsed = parse_bank_statement_file(tmp_in.name)
-                parsed_items.append((uf.filename, parsed))
-
-        if not parsed_items:
-            raise HTTPException(400, "Envie ao menos um extrato para converter.")
-
-        out_filename = f"Extratos_Convertidos_Lote_{len(parsed_items)}_arquivos.xlsx"
-        EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-        out_path = EXPORT_DIR / f"{uuid.uuid4()}_{out_filename}"
-        convert_multiple_bank_statements_to_excel(parsed_items, str(out_path))
-
-        return FileResponse(
-            path=str(out_path),
-            filename=out_filename,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(400, f"Erro ao converter extratos em lote: {str(exc)}")
-    finally:
-        for tp in tmp_paths:
-            try:
-                os.remove(tp)
-            except OSError:
-                pass
-
-
-@router.post("/bank/convert-pdf-to-excel")
-async def convert_bank_pdf_to_excel_endpoint(
-    file: UploadFile = File(...)
-):
-    """
-    Converte um extrato bancário em PDF ou Excel para a planilha estruturada:
-    Data | Lançamento | Razão Social | CNPJ/CPF | Valor (R$) | Saldo (R$)
-    """
-    from app.engine.bank_extractor import parse_bank_statement_file, convert_bank_statement_to_excel
-    import tempfile
-
-    suffix = Path(file.filename or "extrato.pdf").suffix.lower()
-    if suffix not in (".pdf", ".xls", ".xlsx", ".csv"):
-        raise HTTPException(400, "Formato não suportado. Envie um extrato em PDF, Excel (.xlsx, .xls) ou CSV.")
-
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_in:
-        content = await file.read()
-        tmp_in.write(content)
-        tmp_in_path = tmp_in.name
-
-    try:
-        parsed = parse_bank_statement_file(tmp_in_path)
-        base_name = Path(file.filename or "extrato").stem
-        safe_base = re.sub(r"[^A-Za-z0-9_-]", "_", base_name)[:50]
-        out_filename = f"Extrato_{safe_base}_Estruturado.xlsx"
-        out_path = EXPORT_DIR / f"{uuid.uuid4()}_{out_filename}"
-
-        EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-        convert_bank_statement_to_excel(parsed, str(out_path))
-
-        return FileResponse(
-            path=str(out_path),
-            filename=out_filename,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(400, f"Erro ao processar extrato bancário: {str(exc)}")
-    finally:
-        try:
-            os.remove(tmp_in_path)
-        except OSError:
-            pass
-
-
-@router.post("/bank/reconcile")
-async def bank_reconcile_endpoint(
-    statement_file: UploadFile = File(...),
-    ledger_file: Optional[UploadFile] = File(None),
-    job_id: Optional[str] = Form(None),
-    account_code: Optional[str] = Form("1.1.1.02.000003 – Banco"),
-    company_name: Optional[str] = Form(None),
-    group_ledger_entries: bool = Form(True),
-    authorization: Optional[str] = Header(None)
-):
-    """
-    Realiza a conferência do extrato bancário com o razão contábil da conta bancária:
-    1. Conferência dos saldos (Inicial, Final, Diferença)
-    2. Conferência das movimentações (1:1, N:1, 1:N)
-    3. Pontos de atenção contábil e recomendações
-    4. Posição final e laudo de conciliação
-    """
-    from app.auth import get_current_user, assert_job_owner
-    auth_u = get_current_user(authorization)
-    b_user_id = auth_u["id"]
-
-    from app.engine.bank_extractor import parse_bank_statement_file
-    from app.engine.bank_reconciler import run_bank_reconciliation
-    import tempfile
-
-    conn = None
-    try:
-        # 1. Process Bank Statement
-        st_suffix = Path(statement_file.filename or "statement.pdf").suffix.lower()
-        if st_suffix not in (".pdf", ".xls", ".xlsx", ".csv"):
-            raise HTTPException(400, "Formato do extrato não suportado. Envie PDF, Excel ou CSV.")
-
-        with tempfile.NamedTemporaryFile(delete=False, suffix=st_suffix) as tmp_st:
-            tmp_st.write(await statement_file.read())
-            tmp_st_path = tmp_st.name
-
-        try:
-            parsed_statement = parse_bank_statement_file(tmp_st_path)
-        finally:
-            try:
-                os.remove(tmp_st_path)
-            except OSError:
-                pass
-
-        # 2. Process or Load Ledger
-        conn = get_connection()
-        ledger_txs = []
-        led_init = Decimal("0.00")
-        led_final = Decimal("0.00")
-        comp_name = company_name or parsed_statement.get("company_name") or "EMPRESA"
-        acc_code = account_code or "1.1.1.02.000003"
-        led_filename = ""
-
-        if job_id:
-            assert_job_owner(conn, job_id, auth_u)
-            job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            if not job:
-                raise HTTPException(404, "Razão contábil informado não encontrado.")
-            led_init = Decimal(str(job["initial_balance"] or "0.00"))
-            led_final = Decimal(str(job["final_reported_balance"] or "0.00"))
-            comp_name = company_name or job["company_name"] or comp_name
-            acc_code = account_code or job["account_code"] or acc_code
-            led_filename = job["filename"]
-
-            tx_rows = conn.execute("SELECT * FROM transactions WHERE job_id = ? ORDER BY row_index", (job_id,)).fetchall()
-            for r in tx_rows:
-                ledger_txs.append({
-                    "id": r["id"],
-                    "trans_date": r["trans_date"],
-                    "history": r["history"],
-                    "trans_type": r["trans_type"],
-                    "amount": Decimal(str(r["amount"])),
-                    "extracted_supplier": r["extracted_supplier"],
-                    "extracted_nf": r["extracted_nf"]
-                })
-        elif ledger_file and ledger_file.filename:
-            led_suffix = Path(ledger_file.filename).suffix.lower()
-            with tempfile.NamedTemporaryFile(delete=False, suffix=led_suffix) as tmp_led:
-                tmp_led.write(await ledger_file.read())
-                tmp_led_path = tmp_led.name
-
-            try:
-                from app.engine.parser import parse_accounting_ledger
-                parsed_ledger = parse_accounting_ledger(tmp_led_path)
-                meta = parsed_ledger["metadata"]
-                comp_name = company_name or meta.get("company_name") or comp_name
-                acc_code = account_code or meta.get("account_code") or acc_code
-                led_init = Decimal(str(meta.get("initial_balance") or "0.00"))
-                led_final = Decimal(str(meta.get("final_reported_balance") or "0.00"))
-                ledger_txs = parsed_ledger["transactions"]
-                led_filename = ledger_file.filename
-            finally:
-                try:
-                    os.remove(tmp_led_path)
-                except OSError:
-                    pass
-        else:
-            # Fallback: calculate ledger position directly from statement if comparing internal consistency
-            led_init = parsed_statement.get("initial_balance", Decimal("0.00"))
-            led_final = parsed_statement.get("final_balance", Decimal("0.00"))
-
-        # 3. Run Bank Reconciliation Engine
-        result = run_bank_reconciliation(
-            bank_statement=parsed_statement,
-            ledger_transactions=ledger_txs,
-            ledger_initial_balance=led_init,
-            ledger_final_balance=led_final,
-            account_code=acc_code,
-            company_name=comp_name,
-            group_ledger_entries=group_ledger_entries,
-        )
-
-        # 4. Save into Database
-        reconcile_id = result["id"]
-        now_iso = datetime.now().isoformat()
-        status_str = (
-            result.get("final_position", {}).get("status")
-            or result.get("posicao_final", {}).get("status")
-            or "CONCILIADO"
-        )
-
-        from datetime import timedelta as _td
-        bank_expires_iso = _fmt_utc_iso(_utc_now() + _td(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS))
-
-        with conn:
-            conn.execute("""
-                INSERT INTO bank_reconciliations (
-                    id, job_id, user_id, company_name, bank_name, account_code, period,
-                    statement_filename, ledger_filename, status, result_json, created_at,
-                    expires_at, extensions_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                reconcile_id,
-                job_id,
-                b_user_id,
-                result.get("company_name", comp_name),
-                result.get("bank_name", "Banco"),
-                result.get("account_code", acc_code),
-                result.get("period", ""),
-                statement_file.filename or "extrato.pdf",
-                led_filename or "razao.xlsx",
-                status_str,
-                json.dumps(result, default=str, ensure_ascii=False),
-                now_iso,
-                bank_expires_iso,
-                0
-            ))
-
-        return result
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Falha no processamento da conciliação bancária: {str(exc)}"
-        )
-    finally:
-        if conn is not None:
-            conn.close()
-
-
-@router.get("/bank/reconciliations")
-def list_bank_reconciliations(authorization: Optional[str] = Header(None)):
-    from app.auth import get_current_user
-    from datetime import timedelta as _td
-    auth_u = get_current_user(authorization)
-    now_dt = _utc_now()
-    now_iso = _fmt_utc_iso(now_dt)
-    default_exp_iso = _fmt_utc_iso(now_dt + _td(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS))
-    conn = get_connection()
-    try:
-        try:
-            has_null = conn.execute(
-                "SELECT 1 FROM bank_reconciliations WHERE expires_at IS NULL OR expires_at = '' LIMIT 1"
-            ).fetchone()
-            if has_null:
-                with conn:
-                    conn.execute(
-                        "UPDATE bank_reconciliations SET expires_at = ? WHERE (expires_at IS NULL OR expires_at = '')",
-                        (default_exp_iso,),
-                    )
-            has_expired = conn.execute(
-                "SELECT 1 FROM bank_reconciliations WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ? LIMIT 1",
-                (now_iso,),
-            ).fetchone()
-            if has_expired:
-                with conn:
-                    conn.execute(
-                        "DELETE FROM bank_reconciliations WHERE expires_at IS NOT NULL AND expires_at <> '' AND expires_at <= ?",
-                        (now_iso,),
-                    )
-        except Exception:
-            pass
-        rows = conn.execute("""
-            SELECT id, job_id, user_id, company_name, bank_name, account_code, period,
-                   statement_filename, ledger_filename, status, created_at,
-                   expires_at, extensions_count
-            FROM bank_reconciliations
-            WHERE user_id = ? AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)
-            ORDER BY created_at DESC
-            LIMIT 50
-        """, (auth_u["id"], now_iso)).fetchall()
-        return [_enrich_retention_fields(dict(r), now_dt) for r in rows]
-    finally:
-        conn.close()
-
-
-@router.post("/bank/reconciliations/{reconcile_id}/extend")
-def extend_bank_reconciliation_endpoint(
-    reconcile_id: str,
-    body: Optional[Dict[str, Any]] = None,
-    authorization: Optional[str] = Header(None),
-):
-    """Prorroga o prazo de retenção de uma Conciliação Bancária salva (padrão +3 dias)."""
-    from app.auth import get_current_user
-    from datetime import timedelta as _td
-    auth_u = get_current_user(authorization)
-    now_dt = _utc_now()
-
-    req_days = DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS
-    if body and body.get("days") is not None:
-        try:
-            req_days = max(1, min(30, int(body.get("days"))))
-        except (ValueError, TypeError):
-            req_days = DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS
-
-    conn = get_connection()
-    try:
-        row = conn.execute("SELECT * FROM bank_reconciliations WHERE id = ?", (reconcile_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Conciliação bancária não encontrada ou já expirada.")
-        if row["user_id"] != auth_u["id"]:
-            raise HTTPException(403, "Acesso negado: esta conciliação pertence a outro usuário.")
-        cur_exp_raw = row["expires_at"] if "expires_at" in row.keys() else None
-        cur_exp = _parse_utc_iso(cur_exp_raw) if cur_exp_raw else now_dt
-        base_dt = cur_exp if cur_exp > now_dt else now_dt
-        new_exp_iso = _fmt_utc_iso(base_dt + _td(days=req_days))
-        cur_ext = int(row["extensions_count"] or 0) if "extensions_count" in row.keys() else 0
-        new_ext = cur_ext + 1
-
-        with conn:
-            conn.execute(
-                "UPDATE bank_reconciliations SET expires_at = ?, extensions_count = ? WHERE id = ? AND user_id = ?",
-                (new_exp_iso, new_ext, reconcile_id, auth_u["id"]),
-            )
-        updated = conn.execute(
-            """
-            SELECT id, job_id, user_id, company_name, bank_name, account_code, period,
-                   statement_filename, ledger_filename, status, created_at,
-                   expires_at, extensions_count
-            FROM bank_reconciliations WHERE id = ?
-            """,
-            (reconcile_id,),
-        ).fetchone()
-        return {
-            **_enrich_retention_fields(dict(updated), now_dt),
-            "extended_days": req_days,
-        }
-    finally:
-        conn.close()
-
-
-@router.delete("/bank/reconciliations/{reconcile_id}")
-def delete_bank_reconciliation_endpoint(
-    reconcile_id: str,
-    authorization: Optional[str] = Header(None),
-):
-    """Remove uma Conciliação Bancária salva do usuário."""
-    from app.auth import get_current_user
-    auth_u = get_current_user(authorization)
-    conn = get_connection()
-    try:
-        row = conn.execute("SELECT id, user_id FROM bank_reconciliations WHERE id = ?", (reconcile_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Conciliação bancária não encontrada.")
-        if row["user_id"] != auth_u["id"]:
-            raise HTTPException(403, "Acesso negado: esta conciliação pertence a outro usuário.")
-        with conn:
-            conn.execute("DELETE FROM bank_reconciliations WHERE id = ? AND user_id = ?", (reconcile_id, auth_u["id"]))
-        return {"success": True, "deleted_id": reconcile_id}
-    finally:
-        conn.close()
-
-
-@router.get("/bank/reconcile/{reconcile_id}")
-def get_bank_reconciliation(reconcile_id: str, authorization: Optional[str] = Header(None)):
-    from app.auth import get_current_user
-    auth_u = get_current_user(authorization)
-    conn = get_connection()
-    try:
-        row = conn.execute("SELECT * FROM bank_reconciliations WHERE id = ?", (reconcile_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Conciliação bancária não encontrada.")
-        if row["user_id"] != auth_u["id"]:
-            raise HTTPException(403, "Acesso negado: esta conciliação pertence a outro usuário.")
-        return json.loads(row["result_json"])
-    finally:
-        conn.close()
-
-
-@router.get("/bank/export-excel/{reconcile_id}")
-def export_bank_reconciliation_excel_endpoint(
-    reconcile_id: str,
-    token: Optional[str] = Query(None),
-    authorization: Optional[str] = Header(None)
-):
-    from app.auth import get_current_user_or_token
-    auth_u = get_current_user_or_token(authorization, token)
-    conn = get_connection()
-    try:
-        row = conn.execute("SELECT * FROM bank_reconciliations WHERE id = ?", (reconcile_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Conciliação bancária não encontrada.")
-        if row["user_id"] != auth_u["id"]:
-            raise HTTPException(403, "Acesso negado: esta conciliação pertence a outro usuário.")
-        result_json_str = row["result_json"]
-    finally:
-        conn.close()
-
-    from app.engine.bank_reconciler import export_bank_reconciliation_to_excel
-    data = json.loads(result_json_str)
-    out_filename = f"Conciliacao_Bancaria_{data.get('company_name', 'Empresa')[:30]}_{reconcile_id[:8]}.xlsx"
-    out_filename = re.sub(r"[^A-Za-z0-9_.-]", "_", out_filename)
-    out_path = EXPORT_DIR / out_filename
-
-    export_bank_reconciliation_to_excel(data, str(out_path))
-
-    return FileResponse(
-        path=str(out_path),
-        filename=out_filename,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    )
-
-
-# ==============================================================================
-# EMPRESAS ESPECÍFICAS — CONCILIAÇÃO BANCÁRIA (EX.: ELYON)
-# ==============================================================================
-
-@router.post("/bank/companies/elyon/process")
-async def bank_company_elyon_process_endpoint(
-    workbook_file: Optional[UploadFile] = File(None),
-    pagos_file: Optional[UploadFile] = File(None),
-    recebidos_file: Optional[UploadFile] = File(None),
-    extrato_file: Optional[UploadFile] = File(None),
-    bank_filter: Optional[str] = Form(None),
-):
-    """
-    Executa a regra específica da ELYON (equivalente à macro RelatorioConferenciaUnificado):
-    - Modo 1 arquivo: recebe `workbook_file` (.xlsm/.xlsx/.xls) com abas Pagos, Recebidos e Extrato.
-    - Modo 3 arquivos: recebe `pagos_file`, `recebidos_file` e (opcional) `extrato_file`.
-    - `bank_filter` (opcional): nome do banco da coluna N ('Banco') para filtrar Pagos e Recebidos
-      ou 'ALL' para consolidar todos os bancos. Quando há mais de 1 banco e nenhum foi escolhido,
-      retorna `needs_bank_selection=True` junto com `available_banks`.
-    """
-    import tempfile
-    from app.engine.elyon_processor import process_elyon_workbook, process_elyon_separate_files
-
-    tmp_paths: List[str] = []
-
-    async def save_temp(uf: Optional[UploadFile], default_ext: str = ".xlsx") -> Optional[str]:
-        if uf is None or not uf.filename:
-            return None
-        suf = Path(uf.filename).suffix.lower() or default_ext
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suf) as tf:
-            tf.write(await uf.read())
-            tmp_paths.append(tf.name)
-            return tf.name
-
-    try:
-        if workbook_file is not None and workbook_file.filename:
-            wb_path = await save_temp(workbook_file, ".xlsm")
-            if not wb_path:
-                raise HTTPException(400, "Selecione a planilha ELYON (.xlsm, .xlsx ou .xls).")
-            return process_elyon_workbook(wb_path, bank_filter=bank_filter)
-
-        p_path = await save_temp(pagos_file)
-        r_path = await save_temp(recebidos_file)
-        e_path = await save_temp(extrato_file)
-
-        if not any((p_path, r_path, e_path)):
-            raise HTTPException(
-                400,
-                "Envie a planilha unificada (.xlsm/.xlsx) ou os arquivos separados (Pagos, Recebidos e Extrato)."
-            )
-        return process_elyon_separate_files(
-            pagos_path=p_path,
-            recebidos_path=r_path,
-            extrato_path=e_path,
-            bank_filter=bank_filter,
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(400, f"Erro ao processar arquivos ELYON: {str(exc)}")
-    finally:
-        for tp in tmp_paths:
-            try:
-                os.remove(tp)
-            except OSError:
-                pass
-
-
-@router.post("/bank/companies/elyon/export-excel")
-async def bank_company_elyon_export_excel_endpoint(
-    payload: Dict[str, Any]
-):
-    """Exporta o resultado processado da ELYON (abas Conferencia e Relatório) em Excel (.xlsx)."""
-    from app.engine.elyon_processor import export_elyon_to_excel
-
-    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    sel_bank = str(payload.get("selected_bank") or "").strip()
-    bank_slug = ""
-    if sel_bank and sel_bank.upper() != "ALL":
-        bank_slug = "_" + re.sub(r"[^A-Za-z0-9_-]+", "_", sel_bank).strip("_")[:35]
-    out_filename = f"ELYON{bank_slug}_Relatorio_Conferencia_{uuid.uuid4().hex[:6]}.xlsx"
-    out_path = EXPORT_DIR / out_filename
-
-    try:
-        export_elyon_to_excel(payload, str(out_path))
-        return FileResponse(
-            path=str(out_path),
-            filename=out_filename,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-    except Exception as exc:
-        raise HTTPException(500, f"Erro ao exportar planilha ELYON: {str(exc)}")
-
-
-@router.post("/bank/companies/associacoes/process")
-async def bank_company_associacoes_process_endpoint(
-    files: List[UploadFile] = File(...),
-    extrato_file: Optional[UploadFile] = File(None),
-):
-    """
-    Executa a rotina específica de ASSOCIAÇÕES E CONDOMÍNIO (equivalente às macros
-    ConsolidarMultiplosArquivos + TransformarConsolidado):
-    - Consolida múltiplos arquivos Excel/CSV (todas as abas) em `Consolidado`
-    - Transforma em `Transformado` (`DATA`, `HISTÓRICO`, `VALOR`), prefixando
-      `PAGAMENTO ` (crédito -> negativo) e `RECEBIMENTO ` (débito -> positivo).
-    - Opcionalmente confere os totais diários contra um `extrato_file` (.pdf, .xlsx, .xls, .xlsm, .csv).
-    """
-    import tempfile
-    from app.engine.associacoes_processor import process_associacoes_files
-
-    allowed_exts = (".xlsx", ".xls", ".xlsm", ".csv")
-    allowed_extrato_exts = (".xlsx", ".xls", ".xlsm", ".csv", ".pdf")
-    tmp_specs: List[Tuple[str, str]] = []
-    tmp_extrato: Optional[str] = None
-    try:
-        for uf in files:
-            if not uf or not uf.filename:
-                continue
-            suf = Path(uf.filename).suffix.lower()
-            if suf not in allowed_exts:
-                raise HTTPException(
-                    400,
-                    f"Arquivo '{uf.filename}' com formato não suportado. Envie planilhas Excel (.xlsx, .xls, .xlsm) ou CSV."
-                )
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suf) as tf:
-                tf.write(await uf.read())
-                tmp_specs.append((tf.name, uf.filename))
-
-        if not tmp_specs:
-            raise HTTPException(400, "Envie ao menos um arquivo de extrato para consolidar e transformar.")
-
-        if extrato_file and extrato_file.filename:
-            ext_suf = Path(extrato_file.filename).suffix.lower()
-            if ext_suf not in allowed_extrato_exts:
-                raise HTTPException(
-                    400,
-                    f"Extrato '{extrato_file.filename}' com formato não suportado. Envie PDF, Excel (.xlsx, .xls, .xlsm) ou CSV."
-                )
-            with tempfile.NamedTemporaryFile(delete=False, suffix=ext_suf) as tf_ext:
-                tf_ext.write(await extrato_file.read())
-                tmp_extrato = tf_ext.name
-
-        return process_associacoes_files(tmp_specs, extrato_path=tmp_extrato)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(400, f"Erro ao processar arquivos de Associações e Condomínio: {str(exc)}")
-    finally:
-        for tp, _ in tmp_specs:
-            try:
-                os.remove(tp)
-            except OSError:
-                pass
-        if tmp_extrato:
-            try:
-                os.remove(tmp_extrato)
-            except OSError:
-                pass
-
-
-@router.post("/bank/companies/associacoes/export-excel")
-async def bank_company_associacoes_export_excel_endpoint(
-    payload: Dict[str, Any]
-):
-    """Exporta o resultado consolidado e transformado de Associações e Condomínio (.xlsx)."""
-    from app.engine.associacoes_processor import export_associacoes_to_excel
-
-    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    out_filename = f"Associacoes_Condominio_Transformado_{uuid.uuid4().hex[:6]}.xlsx"
-    out_path = EXPORT_DIR / out_filename
-
-    try:
-        export_associacoes_to_excel(payload, str(out_path))
-        return FileResponse(
-            path=str(out_path),
-            filename=out_filename,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-    except Exception as exc:
-        raise HTTPException(500, f"Erro ao exportar planilha de Associações e Condomínio: {str(exc)}")
-
-
-@router.post("/bank/companies/condominio/process")
-async def bank_company_condominio_process_endpoint(
-    consolidated_file: UploadFile = File(...),
-    extrato_files: List[UploadFile] = File(...),
-    condo_names: Optional[str] = Form(None),
-):
-    """
-    Executa a rotina CONDOMÍNIO:
-    - Recebe 1 Relatório Consolidado (.xls, .xlsx, .xlsm, .csv)
-    - Recebe múltiplos extratos individuais (1 por condomínio: .pdf, .xlsx, .xls, .xlsm, .csv)
-    - Procura cada movimentação de cada extrato no relatório consolidado,
-      separando por condomínio (aba) o que foi encontrado e apontando o que consta
-      no extrato mas não foi encontrado no consolidado.
-    """
-    import json
-    import tempfile
-    from app.engine.condominio_processor import process_condominio_reconciliation
-
-    allowed_cons_exts = (".xlsx", ".xls", ".xlsm", ".csv")
-    allowed_ext_exts = (".xlsx", ".xls", ".xlsm", ".csv", ".pdf")
-
-    parsed_names: List[Optional[str]] = []
-    if condo_names:
-        try:
-            raw = json.loads(condo_names)
-            if isinstance(raw, list):
-                parsed_names = [str(x).strip() if x is not None else None for x in raw]
-        except Exception:
-            parsed_names = []
-
-    tmp_cons: Optional[str] = None
-    tmp_extratos: List[Tuple[str, str, Optional[str]]] = []
-    try:
-        if not consolidated_file or not consolidated_file.filename:
-            raise HTTPException(400, "Envie o arquivo de Relatório Consolidado.")
-        cons_suf = Path(consolidated_file.filename).suffix.lower()
-        if cons_suf not in allowed_cons_exts:
-            raise HTTPException(
-                400,
-                f"Relatório Consolidado '{consolidated_file.filename}' com formato não suportado. "
-                "Envie Excel (.xlsx, .xls, .xlsm) ou CSV."
-            )
-        with tempfile.NamedTemporaryFile(delete=False, suffix=cons_suf) as tf_cons:
-            tf_cons.write(await consolidated_file.read())
-            tmp_cons = tf_cons.name
-
-        for idx, uf in enumerate(extrato_files):
-            if not uf or not uf.filename:
-                continue
-            ext_suf = Path(uf.filename).suffix.lower()
-            if ext_suf not in allowed_ext_exts:
-                raise HTTPException(
-                    400,
-                    f"Extrato '{uf.filename}' com formato não suportado. Envie PDF, Excel (.xlsx, .xls, .xlsm) ou CSV."
-                )
-            with tempfile.NamedTemporaryFile(delete=False, suffix=ext_suf) as tf_ext:
-                tf_ext.write(await uf.read())
-                cname = parsed_names[idx] if idx < len(parsed_names) else None
-                tmp_extratos.append((tf_ext.name, uf.filename, cname))
-
-        if not tmp_extratos:
-            raise HTTPException(400, "Anexe ao menos um extrato bancário de condomínio.")
-
-        return process_condominio_reconciliation(
-            tmp_cons,
-            consolidated_file.filename,
-            tmp_extratos,
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(400, f"Erro ao processar conciliação de Condomínio: {str(exc)}")
-    finally:
-        if tmp_cons:
-            try:
-                os.remove(tmp_cons)
-            except OSError:
-                pass
-        for tp, _, _ in tmp_extratos:
-            try:
-                os.remove(tp)
-            except OSError:
-                pass
-
-
-@router.post("/bank/companies/condominio/export-excel")
-async def bank_company_condominio_export_excel_endpoint(
-    payload: Dict[str, Any]
-):
-    """Exporta o resultado da conciliação de Condomínio em Excel com abas separadas por condomínio (.xlsx)."""
-    from app.engine.condominio_processor import export_condominio_to_excel
-
-    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    out_filename = f"Condominios_Conciliacao_{uuid.uuid4().hex[:6]}.xlsx"
-    out_path = EXPORT_DIR / out_filename
-
-    try:
-        export_condominio_to_excel(payload, str(out_path))
-        return FileResponse(
-            path=str(out_path),
-            filename=out_filename,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-    except Exception as exc:
-        raise HTTPException(500, f"Erro ao exportar planilha de Condomínio: {str(exc)}")
-
-
-@router.post("/bank/companies/maria-do-bolo/process")
-async def bank_company_maria_do_bolo_process_endpoint(
-    pdf_file: UploadFile = File(...),
-    extrato_file: Optional[UploadFile] = File(None),
-):
-    """
-    Executa a rotina MARIA DO BOLO:
-    - Recebe o PDF 'Extrato de Movimentação - Sintético' (DTM)
-    - Converte em DATA | HISTÓRICO (PAGAMENTO/RECEBIMENTO + Descrição + Observação) | VALOR | SALDO
-    - Opcionalmente confere os totais diários contra um extrato bancário (.pdf, .xlsx, .xls, .xlsm, .csv).
-    """
-    import tempfile
-    from app.engine.maria_do_bolo_processor import process_maria_do_bolo
-
-    allowed_ext_exts = (".pdf", ".xlsx", ".xls", ".xlsm", ".csv")
-    tmp_pdf: Optional[str] = None
-    tmp_ext: Optional[str] = None
-    try:
-        if not pdf_file or not pdf_file.filename:
-            raise HTTPException(400, "Envie o arquivo PDF do Extrato de Movimentação (Maria do Bolo).")
-        pdf_suf = Path(pdf_file.filename).suffix.lower()
-        if pdf_suf != ".pdf":
-            raise HTTPException(400, "O relatório da Maria do Bolo deve ser enviado em formato PDF (.pdf).")
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tf_pdf:
-            tf_pdf.write(await pdf_file.read())
-            tmp_pdf = tf_pdf.name
-
-        ext_filename: Optional[str] = None
-        if extrato_file and extrato_file.filename:
-            ext_suf = Path(extrato_file.filename).suffix.lower()
-            if ext_suf not in allowed_ext_exts:
-                raise HTTPException(
-                    400,
-                    f"Extrato '{extrato_file.filename}' com formato não suportado. Envie PDF, Excel (.xlsx, .xls, .xlsm) ou CSV."
-                )
-            with tempfile.NamedTemporaryFile(delete=False, suffix=ext_suf) as tf_ext:
-                tf_ext.write(await extrato_file.read())
-                tmp_ext = tf_ext.name
-                ext_filename = extrato_file.filename
-
-        return process_maria_do_bolo(
-            tmp_pdf,
-            pdf_file.filename,
-            extrato_path=tmp_ext,
-            extrato_filename=ext_filename,
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(400, f"Erro ao processar PDF da Maria do Bolo: {str(exc)}")
-    finally:
-        if tmp_pdf:
-            try:
-                os.remove(tmp_pdf)
-            except OSError:
-                pass
-        if tmp_ext:
-            try:
-                os.remove(tmp_ext)
-            except OSError:
-                pass
-
-
-@router.post("/bank/companies/maria-do-bolo/export-excel")
-async def bank_company_maria_do_bolo_export_excel_endpoint(
-    payload: Dict[str, Any]
-):
-    """Exporta o resultado convertido (e conferência opcional) da Maria do Bolo para Excel (.xlsx)."""
-    from app.engine.maria_do_bolo_processor import export_maria_do_bolo_to_excel
-
-    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    out_filename = f"Maria_do_Bolo_Movimentacao_{uuid.uuid4().hex[:6]}.xlsx"
-    out_path = EXPORT_DIR / out_filename
-
-    try:
-        export_maria_do_bolo_to_excel(payload, str(out_path))
-        return FileResponse(
-            path=str(out_path),
-            filename=out_filename,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-    except Exception as exc:
-        raise HTTPException(500, f"Erro ao exportar planilha da Maria do Bolo: {str(exc)}")
-
-
-# ==============================================================================
-# MÓDULO AUDITORIA
-# ==============================================================================
-
-@router.post("/audit/documents")
-def audit_document_endpoint(
-    file: UploadFile = File(...),
-    chart: Optional[UploadFile] = File(None),
-    authorization: Optional[str] = Header(None),
-):
-    from tempfile import TemporaryDirectory
-
-    from app.auth import get_current_user
-    from app.engine.audit_documents import AUDIT_EXTENSIONS, AuditDocumentError, audit_document
-    from app.operations_security_v5 import validate_uploaded_file_v5
-
-    get_current_user(authorization)
-    if Path(file.filename or "").suffix.lower() not in AUDIT_EXTENSIONS:
-        raise HTTPException(400, "Envie um arquivo PDF ou Excel (.xls ou .xlsx).")
-    upload = validate_uploaded_file_v5(file, allowed=AUDIT_EXTENSIONS)
-    chart_upload = validate_uploaded_file_v5(chart, allowed={".xls", ".xlsx"}) if chart else None
-    if upload["suffix"] == ".pdf":
-        header = file.file.read(1024)
-        file.file.seek(0)
-        if not header.lstrip().startswith(b"%PDF-"):
-            raise HTTPException(400, "Formato PDF inválido.")
-
-    with TemporaryDirectory(prefix="concilia-auditoria-") as directory:
-        path = Path(directory) / f"documento{upload['suffix']}"
-        with path.open("wb") as target:
-            shutil.copyfileobj(file.file, target)
-        chart_path = None
-        if chart_upload:
-            chart_path = Path(directory) / f"plano{chart_upload['suffix']}"
-            with chart_path.open("wb") as target:
-                shutil.copyfileobj(chart.file, target)
-        try:
-            return audit_document(path, chart_path)
-        except AuditDocumentError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(422, "Não foi possível ler o arquivo. Verifique se ele abre e está no formato original.") from exc
-
-
-@router.post("/audit/report-pdf")
-def audit_report_pdf_endpoint(payload: AuditReportRequest, authorization: Optional[str] = Header(None)):
-    from app.auth import get_current_user
-    from app.engine.audit_report import render_audit_report
-
-    get_current_user(authorization)
-    return Response(
-        render_audit_report(payload),
-        media_type="application/pdf",
-        headers={"Content-Disposition": 'attachment; filename="Relatorio_Auditoria.pdf"'},
-    )
-
-
-# ==============================================================================
-# MÓDULO MAPA DE CONCILIAÇÃO CONTÁBIL (BALANCETE Q-MAX)
-# ==============================================================================
-
-@router.post("/balance-sheet/upload")
-async def balance_sheet_upload_endpoint(
-    file: UploadFile = File(...)
-):
-    """
-    Realiza o upload e parsing automático do balancete contábil Q-MAX:
-    - Extrai metadados (Empresa em B1, CNPJ em B2, Período em B3)
-    - Lê tabela de contas a partir da linha 8
-    - Identifica contas analíticas de Ativo (1) e Passivo/PL (2)
-    - Retorna a lista de contas para geração automática das fichas de conciliação
-    """
-    from app.engine.balance_sheet_parser import parse_qmax_balance_sheet
-    import tempfile
-
-    suffix = Path(file.filename or "balancete.xlsx").suffix.lower()
-    if suffix not in (".xlsx", ".xls", ".xlsm", ".csv", ".xml"):
-        raise HTTPException(400, "Formato do balancete não suportado. Envie um arquivo Excel (.xlsx, .xls, .xlsm), XML (.xml) ou CSV.")
-
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_f:
-        content = await file.read()
-        tmp_f.write(content)
-        tmp_path = tmp_f.name
-
-    try:
-        parsed = parse_qmax_balance_sheet(tmp_path)
-        return parsed
-    except Exception as exc:
-        raise HTTPException(400, f"Falha ao ler o balancete: {str(exc)}")
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-
-
-@router.post("/balance-sheet/upload-dywidag")
-async def balance_sheet_upload_dywidag_endpoint(
-    completo_file: UploadFile = File(...),
-    analitico_file: UploadFile = File(...),
-):
-    """
-    Realiza o upload e parsing do Mapa de Conciliação no modo DYWIDAG (2 arquivos):
-    - `completo_file`: Balancete Completo com todas as contas (popula a aba Balancete)
-    - `analitico_file`: Balancete Analítico com as contas que receberão Fichas de Conciliação
-      (usando 'Saldo atual' / 'Saldo base' nos grupos 1 e 2)
-    Aceita XML SpreadsheetML (Protheus), .xlsx, .xls, .xlsm e .csv.
-    """
-    from app.engine.balance_sheet_parser import parse_dywidag_balance_sheets
-    import tempfile
-
-    allowed_exts = (".xml", ".xlsx", ".xls", ".xlsm", ".csv")
-    comp_suffix = Path(completo_file.filename or "completo.xml").suffix.lower()
-    ana_suffix = Path(analitico_file.filename or "analitico.xml").suffix.lower()
-
-    if comp_suffix not in allowed_exts:
-        raise HTTPException(400, "Formato do arquivo COMPLETO não suportado. Envie .xml, .xlsx, .xls, .xlsm ou .csv.")
-    if ana_suffix not in allowed_exts:
-        raise HTTPException(400, "Formato do arquivo ANALÍTICO não suportado. Envie .xml, .xlsx, .xls, .xlsm ou .csv.")
-
-    tmp_comp = ""
-    tmp_ana = ""
-    try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=comp_suffix) as f1:
-            f1.write(await completo_file.read())
-            tmp_comp = f1.name
-        with tempfile.NamedTemporaryFile(delete=False, suffix=ana_suffix) as f2:
-            f2.write(await analitico_file.read())
-            tmp_ana = f2.name
-
-        parsed = parse_dywidag_balance_sheets(tmp_comp, tmp_ana)
-        return parsed
-    except Exception as exc:
-        raise HTTPException(400, f"Falha ao ler os arquivos DYWIDAG: {str(exc)}")
-    finally:
-        for p in (tmp_comp, tmp_ana):
-            if p:
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-
-
-@router.post("/balance-sheet/export-excel")
-async def balance_sheet_export_excel_endpoint(
-    project_data: Dict[str, Any]
-):
-    """
-    Gera a planilha completa em Excel com:
-    - Aba Capa & Informações Gerais
-    - Aba Índice / Painel de Fichas
-    - Aba Balancete com colunas VERIFICAR e DOCS
-    - Uma aba para cada Ficha de Conciliação com fórmulas vivas do Excel
-    """
-    from app.engine.balance_sheet_exporter import export_balance_sheet_map_to_excel
-
-    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    meta = project_data.get("metadata", {})
-    comp = meta.get("company_name", "Empresa")[:30]
-    safe_comp = re.sub(r"[^A-Za-z0-9_-]", "_", comp)
-    out_filename = f"Mapa_Conciliacao_{safe_comp}_{uuid.uuid4().hex[:6]}.xlsx"
-    out_path = EXPORT_DIR / out_filename
-
-    try:
-        export_balance_sheet_map_to_excel(project_data, str(out_path))
-        return FileResponse(
-            path=str(out_path),
-            filename=out_filename,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        )
-    except Exception as exc:
-        raise HTTPException(500, f"Erro ao gerar planilha do Mapa de Conciliação: {str(exc)}")
-
-
-@router.post("/balance-sheet/export-zip")
-async def balance_sheet_export_zip_endpoint(
-    project_data: Dict[str, Any]
-):
-    """
-    Gera um pacote .ZIP contendo:
-    - O arquivo Excel (.xlsx) completo com todas as fichas e fórmulas
-    - Pasta 'documentos_suporte/' organizada com os comprovantes anexados
-    """
-    import zipfile
-    from app.engine.balance_sheet_exporter import export_balance_sheet_map_to_excel
-    import base64
-
-    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    meta = project_data.get("metadata", {})
-    comp = meta.get("company_name", "Empresa")[:30]
-    safe_comp = re.sub(r"[^A-Za-z0-9_-]", "_", comp)
-    zip_filename = f"Mapa_Conciliacao_{safe_comp}_{uuid.uuid4().hex[:6]}.zip"
-    zip_path = EXPORT_DIR / zip_filename
-
-    xlsx_path = EXPORT_DIR / f"temp_{uuid.uuid4().hex}.xlsx"
-
-    try:
-        export_balance_sheet_map_to_excel(project_data, str(xlsx_path))
-
-        with zipfile.ZipFile(str(zip_path), "w", zipfile.ZIP_DEFLATED) as zf:
-            # 1. Adiciona o Excel
-            zf.write(str(xlsx_path), arcname=f"Mapa_Conciliacao_{safe_comp}.xlsx")
-
-            # 2. Adiciona os documentos suporte
-            fichas = project_data.get("fichas", [])
-            for f in fichas:
-                c_code = f.get("code", "")
-                c_class = f.get("classification", "")
-                folder = f"documentos_suporte/{c_code}_{re.sub(r'[^A-Za-z0-9_.-]', '_', c_class)}"
-
-                for d in f.get("documents", []):
-                    d_name = d.get("name", "documento.pdf")
-                    d_b64 = d.get("base64", "")
-                    if d_b64:
-                        try:
-                            # Remove header se houver
-                            if "," in d_b64:
-                                d_b64 = d_b64.split(",", 1)[1]
-                            b_data = base64.b64decode(d_b64)
-                            zf.writestr(f"{folder}/{d_name}", b_data)
-                        except Exception:
-                            pass
-
-        return FileResponse(
-            path=str(zip_path),
-            filename=zip_filename,
-            media_type="application/zip"
-        )
-    except Exception as exc:
-        raise HTTPException(500, f"Erro ao gerar pacote ZIP: {str(exc)}")
-    finally:
-        try:
-            if xlsx_path.exists():
-                os.remove(str(xlsx_path))
-        except OSError:
-            pass
-
-
-# ==============================================================================
-# PERSISTÊNCIA DE MAPAS DE CONCILIAÇÃO (RETENÇÃO DE 3 DIAS + PRORROGAÇÃO)
-# ==============================================================================
-
-DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS = 3
-
-
-def _utc_now() -> datetime:
-    from datetime import timezone
-    return datetime.now(timezone.utc)
-
-
-def _fmt_utc_iso(dt: datetime) -> str:
-    from datetime import timezone
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_utc_iso(ts: str) -> datetime:
-    from datetime import timezone
-    raw = str(ts or "").strip()
-    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-        try:
-            return datetime.strptime(raw, fmt).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-    return _utc_now()
-
-
-def _purge_expired_bs_maps(conn, now_iso: str) -> None:
-    try:
-        with conn:
-            conn.execute("DELETE FROM balance_sheet_maps WHERE expires_at <= ?", (now_iso,))
-    except Exception:
-        pass
-
-
-def _serialize_bs_map_summary(row: Any, now_dt: datetime) -> Dict[str, Any]:
-    r = dict(row)
-    exp_dt = _parse_utc_iso(r.get("expires_at", ""))
-    rem_sec = max(0.0, (exp_dt - now_dt).total_seconds())
-    return {
-        "id": r["id"],
-        "company_name": r.get("company_name") or "",
-        "cnpj": r.get("cnpj") or "",
-        "period": r.get("period") or "",
-        "filename": r.get("filename") or "",
-        "source_mode": r.get("source_mode") or "STANDARD",
-        "accounts_count": int(r.get("accounts_count") or 0),
-        "fichas_count": int(r.get("fichas_count") or 0),
-        "reconciled_count": int(r.get("reconciled_count") or 0),
-        "created_at": r.get("created_at") or "",
-        "updated_at": r.get("updated_at") or "",
-        "expires_at": r.get("expires_at") or "",
-        "extensions_count": int(r.get("extensions_count") or 0),
-        "hours_remaining": round(rem_sec / 3600.0, 1),
-        "days_remaining": int(rem_sec // 86400),
-    }
-
-
-def _compute_bs_map_stats(accounts: List[Dict[str, Any]], fichas: Dict[str, Any]) -> Tuple[int, int, int]:
-    ana_accounts = [
-        a for a in accounts
-        if a.get("is_analytical")
-        and int(a.get("group") or 0) in (1, 2)
-        and round(float(a.get("final_balance") or 0.0), 2) != 0
-    ]
-    reconciled = 0
-    for acc in ana_accounts:
-        code = str(acc.get("code") or "")
-        f = fichas.get(code) if isinstance(fichas, dict) else None
-        if not f:
-            continue
-        items = f.get("items") or []
-        sum_d = sum(float(it.get("debit") or 0.0) for it in items)
-        sum_c = sum(float(it.get("credit") or 0.0) for it in items)
-        ficha_bal = sum_d - sum_c
-        bs_bal = float(acc.get("final_balance") or 0.0)
-        is_bal = abs(ficha_bal - bs_bal) < 0.01
-        has_support = bool(f.get("documents")) or bool(str(f.get("support_doc_note") or "").strip()) or bool(str(f.get("observations") or "").strip())
-        if is_bal and has_support:
-            reconciled += 1
-    return len(accounts), len(ana_accounts), reconciled
-
-
-@router.get("/balance-sheet/maps")
-def list_balance_sheet_maps_endpoint(authorization: Optional[str] = Header(None)):
-    """Lista os Mapas de Conciliação salvos do usuário (retidos por 3 dias, prorrogáveis)."""
-    from app.auth import get_current_user
-    auth_u = get_current_user(authorization)
-    now_dt = _utc_now()
-    now_iso = _fmt_utc_iso(now_dt)
-
-    conn = get_connection()
-    try:
-        _purge_expired_bs_maps(conn, now_iso)
-        rows = conn.execute(
-            """
-            SELECT id, user_id, company_name, cnpj, period, filename, source_mode,
-                   accounts_count, fichas_count, reconciled_count,
-                   created_at, updated_at, expires_at, extensions_count
-            FROM balance_sheet_maps
-            WHERE user_id = ? AND expires_at > ?
-            ORDER BY updated_at DESC
-            LIMIT 50
-            """,
-            (auth_u["id"], now_iso),
-        ).fetchall()
-        return [_serialize_bs_map_summary(r, now_dt) for r in rows]
-    finally:
-        conn.close()
-
-
-@router.get("/balance-sheet/maps/{map_id}")
-def get_balance_sheet_map_endpoint(map_id: str, authorization: Optional[str] = Header(None)):
-    """Carrega um Mapa de Conciliação salvo completo pelo ID."""
-    from app.auth import get_current_user
-    auth_u = get_current_user(authorization)
-    now_dt = _utc_now()
-    now_iso = _fmt_utc_iso(now_dt)
-
-    conn = get_connection()
-    try:
-        _purge_expired_bs_maps(conn, now_iso)
-        row = conn.execute(
-            "SELECT * FROM balance_sheet_maps WHERE id = ?",
-            (map_id,),
-        ).fetchone()
-        if not row:
-            raise HTTPException(404, "Mapa de conciliação não encontrado ou já expirado.")
-        if row["user_id"] != auth_u["id"]:
-            raise HTTPException(403, "Acesso negado: este mapa pertence a outro usuário.")
-        summary = _serialize_bs_map_summary(row, now_dt)
-        try:
-            payload = json.loads(row["payload_json"])
-        except Exception:
-            payload = {}
-        return {**summary, "payload": payload}
-    finally:
-        conn.close()
-
-
-@router.post("/balance-sheet/maps")
-def save_balance_sheet_map_endpoint(
-    body: Dict[str, Any],
-    authorization: Optional[str] = Header(None),
-):
-    """
-    Salva (cria ou atualiza) um Mapa de Conciliação do usuário.
-    Novos mapas ficam salvos por 3 dias; atualizações preservam o prazo vigente.
-    """
-    from app.auth import get_current_user
-    from datetime import timedelta
-    auth_u = get_current_user(authorization)
-    now_dt = _utc_now()
-    now_iso = _fmt_utc_iso(now_dt)
-
-    map_id = str(body.get("id") or "").strip()
-    metadata = body.get("metadata") or {}
-    accounts = body.get("accounts") or []
-    fichas = body.get("fichas") or {}
-    filename = str(body.get("filename") or body.get("uploadedFilename") or "").strip()
-    selected_code = str(body.get("selectedAccountCode") or "").strip()
-
-    company_name = str(metadata.get("company_name") or "").strip() or "EMPRESA CONTÁBIL"
-    cnpj = str(metadata.get("cnpj") or "").strip()
-    period = str(metadata.get("period") or "").strip()
-    source_mode = str(metadata.get("source_mode") or "STANDARD").strip().upper()
-    if source_mode not in ("STANDARD", "DYWIDAG"):
-        source_mode = "STANDARD"
-
-    accounts_count, fichas_count, reconciled_count = _compute_bs_map_stats(accounts, fichas)
-    payload_obj = {
-        "metadata": metadata,
-        "accounts": accounts,
-        "fichas": fichas,
-        "selectedAccountCode": selected_code,
-        "uploadedFilename": filename,
-    }
-    payload_json = json.dumps(payload_obj, ensure_ascii=False)
-
-    conn = get_connection()
-    try:
-        _purge_expired_bs_maps(conn, now_iso)
-        existing = None
-        if map_id:
-            existing = conn.execute(
-                "SELECT * FROM balance_sheet_maps WHERE id = ?",
-                (map_id,),
-            ).fetchone()
-            if existing and existing["user_id"] != auth_u["id"]:
-                raise HTTPException(403, "Acesso negado: este mapa pertence a outro usuário.")
-
-        if existing:
-            with conn:
-                conn.execute(
-                    """
-                    UPDATE balance_sheet_maps
-                    SET company_name = ?, cnpj = ?, period = ?, filename = ?, source_mode = ?,
-                        accounts_count = ?, fichas_count = ?, reconciled_count = ?,
-                        payload_json = ?, updated_at = ?
-                    WHERE id = ? AND user_id = ?
-                    """,
-                    (
-                        company_name,
-                        cnpj,
-                        period,
-                        filename,
-                        source_mode,
-                        accounts_count,
-                        fichas_count,
-                        reconciled_count,
-                        payload_json,
-                        now_iso,
-                        map_id,
-                        auth_u["id"],
-                    ),
-                )
-            row = conn.execute("SELECT * FROM balance_sheet_maps WHERE id = ?", (map_id,)).fetchone()
-            return _serialize_bs_map_summary(row, now_dt)
-        else:
-            new_id = f"bsmap_{uuid.uuid4().hex[:12]}"
-            expires_iso = _fmt_utc_iso(now_dt + timedelta(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS))
-            with conn:
-                conn.execute(
-                    """
-                    INSERT INTO balance_sheet_maps (
-                        id, user_id, company_name, cnpj, period, filename, source_mode,
-                        accounts_count, fichas_count, reconciled_count, payload_json,
-                        created_at, updated_at, expires_at, extensions_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                    """,
-                    (
-                        new_id,
-                        auth_u["id"],
-                        company_name,
-                        cnpj,
-                        period,
-                        filename,
-                        source_mode,
-                        accounts_count,
-                        fichas_count,
-                        reconciled_count,
-                        payload_json,
-                        now_iso,
-                        now_iso,
-                        expires_iso,
-                    ),
-                )
-            row = conn.execute("SELECT * FROM balance_sheet_maps WHERE id = ?", (new_id,)).fetchone()
-            return _serialize_bs_map_summary(row, now_dt)
-    finally:
-        conn.close()
-
-
-@router.post("/balance-sheet/maps/{map_id}/extend")
-def extend_balance_sheet_map_endpoint(
-    map_id: str,
-    body: Optional[Dict[str, Any]] = None,
-    authorization: Optional[str] = Header(None),
-):
-    """Prorroga o prazo de retenção de um Mapa de Conciliação salvo (padrão +3 dias)."""
-    from app.auth import get_current_user
-    from datetime import timedelta
-    auth_u = get_current_user(authorization)
-    now_dt = _utc_now()
-    now_iso = _fmt_utc_iso(now_dt)
-
-    req_days = DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS
-    if body and body.get("days") is not None:
-        try:
-            req_days = max(1, min(30, int(body.get("days"))))
-        except (ValueError, TypeError):
-            req_days = DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS
-
-    conn = get_connection()
-    try:
-        _purge_expired_bs_maps(conn, now_iso)
-        row = conn.execute("SELECT * FROM balance_sheet_maps WHERE id = ?", (map_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Mapa de conciliação não encontrado ou já expirado.")
-        if row["user_id"] != auth_u["id"]:
-            raise HTTPException(403, "Acesso negado: este mapa pertence a outro usuário.")
-
-        cur_exp = _parse_utc_iso(row["expires_at"])
-        base_dt = cur_exp if cur_exp > now_dt else now_dt
-        new_exp_dt = base_dt + timedelta(days=req_days)
-        new_exp_iso = _fmt_utc_iso(new_exp_dt)
-        new_ext_count = int(row["extensions_count"] or 0) + 1
-
-        with conn:
-            conn.execute(
-                """
-                UPDATE balance_sheet_maps
-                SET expires_at = ?, extensions_count = ?, updated_at = ?
-                WHERE id = ? AND user_id = ?
-                """,
-                (new_exp_iso, new_ext_count, now_iso, map_id, auth_u["id"]),
-            )
-        updated = conn.execute("SELECT * FROM balance_sheet_maps WHERE id = ?", (map_id,)).fetchone()
-        return {
-            **_serialize_bs_map_summary(updated, now_dt),
-            "extended_days": req_days,
-        }
-    finally:
-        conn.close()
-
-
-@router.delete("/balance-sheet/maps/{map_id}")
-def delete_balance_sheet_map_endpoint(map_id: str, authorization: Optional[str] = Header(None)):
-    """Remove um Mapa de Conciliação salvo do usuário."""
-    from app.auth import get_current_user
-    auth_u = get_current_user(authorization)
-
-    conn = get_connection()
-    try:
-        row = conn.execute("SELECT id, user_id FROM balance_sheet_maps WHERE id = ?", (map_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Mapa de conciliação não encontrado.")
-        if row["user_id"] != auth_u["id"]:
-            raise HTTPException(403, "Acesso negado: este mapa pertence a outro usuário.")
-        with conn:
-            conn.execute("DELETE FROM balance_sheet_maps WHERE id = ? AND user_id = ?", (map_id, auth_u["id"]))
-        return {"success": True, "deleted_id": map_id}
-    finally:
-        conn.close()
-
-
-# ==============================================================================
-# MÓDULO DE AUTENTICAÇÃO E CONTROLE DE ACESSO (MULTI-USUÁRIO)
-# ==============================================================================
-
-@router.post("/auth/login")
-async def login_endpoint(payload: Dict[str, Any]):
-    """Autentica o usuário com e-mail e senha, retornando token JWT e perfil."""
-    from app.auth import verify_password, create_access_token
-    email = str(payload.get("email", "")).strip().lower()
-    password = str(payload.get("password", ""))
-
-    if not email or not password:
-        raise HTTPException(400, "E-mail e senha são obrigatórios.")
-
-    conn = get_connection()
-    try:
-        user = conn.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
-    finally:
-        conn.close()
-    if not user:
-        raise HTTPException(401, "E-mail ou senha incorretos.")
-
-    if not user["is_active"]:
-        raise HTTPException(403, "Acesso desativado. Contate o administrador do sistema.")
-
-    if not verify_password(password, user["password_hash"]):
-        raise HTTPException(401, "E-mail ou senha incorretos.")
-
-    u_data = {
-        "id": user["id"],
-        "name": user["name"],
-        "email": user["email"],
-        "role": user["role"]
-    }
-    token = create_access_token(u_data)
-    try:
-        from app.api.activity_routes import touch_online_user, record_user_activity_async
-        touch_online_user(u_data, current_module="Login")
-        record_user_activity_async(u_data, "LOGIN", "SISTEMA", "Entrou no sistema")
-    except Exception:
-        pass
-    return {
-        "access_token": token,
-        "token_type": "bearer",
-        "user": u_data
-    }
-
-
-@router.get("/auth/me")
-async def get_me_endpoint(authorization: Optional[str] = Header(None)):
-    """Retorna os dados do usuário autenticado a partir do token."""
-    from app.auth import get_current_user
-    return get_current_user(authorization)
-
-
-@router.get("/auth/users")
-async def list_users_endpoint(authorization: Optional[str] = Header(None)):
-    """Lista todos os usuários cadastrados (apenas para perfil ADMIN)."""
-    from app.auth import get_current_user
-    current = get_current_user(authorization)
-    if current.get("role") != "ADMIN":
-        raise HTTPException(403, "Acesso restrito ao Administrador.")
-
-    conn = get_connection()
-    try:
-        rows = conn.execute("SELECT id, name, email, role, is_active, created_at FROM users ORDER BY name ASC").fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
-
-
-@router.post("/auth/users")
-async def create_user_endpoint(payload: Dict[str, Any], authorization: Optional[str] = Header(None)):
-    """Cria um novo usuário no sistema (apenas para perfil ADMIN)."""
-    from app.auth import get_current_user, hash_password
-    current = get_current_user(authorization)
-    if current.get("role") != "ADMIN":
-        raise HTTPException(403, "Apenas o Administrador pode cadastrar novos usuários.")
-
-    name = str(payload.get("name", "")).strip()
-    email = str(payload.get("email", "")).strip().lower()
-    password = str(payload.get("password", ""))
-    role = str(payload.get("role", "ANALYST")).strip().upper()
-    if role not in ("ADMIN", "ANALYST"):
-        role = "ANALYST"
-
-    if not name or not email or not password:
-        raise HTTPException(400, "Nome, e-mail e senha inicial são obrigatórios.")
-    if len(password) < 6:
-        raise HTTPException(400, "A senha deve ter no mínimo 6 caracteres.")
-
-    conn = get_connection()
-    try:
-        exists = conn.execute("SELECT id FROM users WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
-        if exists:
-            raise HTTPException(400, f"O e-mail '{email}' já está em uso por outro usuário.")
-
-        uid = f"user_{uuid.uuid4().hex[:12]}"
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        pwd_hash = hash_password(password)
-
-        with conn:
-            conn.execute(
-                "INSERT INTO users (id, name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
-                (uid, name, email, pwd_hash, role, now)
-            )
-    finally:
-        conn.close()
-
-    return {
-        "success": True,
-        "message": f"Usuário '{name}' criado com sucesso!",
-        "user": {
-            "id": uid,
-            "name": name,
-            "email": email,
-            "role": role,
-            "is_active": True,
-            "created_at": now
-        }
-    }
-
-
-@router.patch("/auth/users/{user_id}")
-async def update_user_endpoint(user_id: str, payload: Dict[str, Any], authorization: Optional[str] = Header(None)):
-    """Altera dados, status ou senha de um usuário (apenas para perfil ADMIN)."""
-    from app.auth import get_current_user, hash_password
-    current = get_current_user(authorization)
-    if current.get("role") != "ADMIN":
-        raise HTTPException(403, "Apenas o Administrador pode editar usuários.")
-
-    conn = get_connection()
-    try:
-        target = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        if not target:
-            raise HTTPException(404, "Usuário não encontrado.")
-
-        if current["id"] == user_id and payload.get("is_active") is False:
-            raise HTTPException(400, "Você não pode desativar o seu próprio acesso de administrador.")
-
-        with conn:
-            if "name" in payload and payload["name"]:
-                conn.execute("UPDATE users SET name = ? WHERE id = ?", (str(payload["name"]).strip(), user_id))
-            if "role" in payload and str(payload["role"]).upper() in ("ADMIN", "ANALYST"):
-                conn.execute("UPDATE users SET role = ? WHERE id = ?", (str(payload["role"]).upper(), user_id))
-            if "is_active" in payload:
-                conn.execute("UPDATE users SET is_active = ? WHERE id = ?", (1 if payload["is_active"] else 0, user_id))
-            if "password" in payload and payload["password"]:
-                if len(str(payload["password"])) < 6:
-                    raise HTTPException(400, "A nova senha deve ter no mínimo 6 caracteres.")
-                new_hash = hash_password(str(payload["password"]))
-                conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user_id))
-    finally:
-        conn.close()
-
-    return {"success": True, "message": "Usuário atualizado com sucesso."}
-
-
-@router.post("/auth/change-password")
-async def change_password_endpoint(payload: Dict[str, Any], authorization: Optional[str] = Header(None)):
-    """Permite ao usuário autenticado alterar sua própria senha."""
-    from app.auth import get_current_user, verify_password, hash_password
-    current = get_current_user(authorization)
-    old_pwd = str(payload.get("old_password", ""))
-    new_pwd = str(payload.get("new_password", ""))
-
-    if not old_pwd or not new_pwd:
-        raise HTTPException(400, "Senha atual e nova senha são obrigatórias.")
-    if len(new_pwd) < 6:
-        raise HTTPException(400, "A nova senha deve ter no mínimo 6 caracteres.")
-
-    conn = get_connection()
-    try:
-        row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (current["id"],)).fetchone()
-        if not verify_password(old_pwd, row["password_hash"]):
-            raise HTTPException(400, "A senha atual informada está incorreta.")
-
-        with conn:
-            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new_pwd), current["id"]))
-    finally:
-        conn.close()
-
-    return {"success": True, "message": "Sua senha foi alterada com sucesso!"}
-
-
-

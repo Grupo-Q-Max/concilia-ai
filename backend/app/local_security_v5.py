@@ -70,7 +70,6 @@ def valid_local_host(value):
 
         return (
             host in LOCAL_HOSTS
-            or host.endswith(".azurewebsites.net")
             and parsed.username is None
             and parsed.password is None
             and not parsed.path
@@ -217,6 +216,15 @@ class LocalSecurityMiddlewareV5:
         if is_api and "cross-site" in fetch_sites:
 
             await reject(403, "Requisicao externa bloqueada.")
+            return
+
+        if (
+            is_api and scope.get("method") != "OPTIONS"
+            and path not in {"/api/health", "/api/auth/login"}
+            and not any(key.lower() == b"authorization" and value.lower().startswith(b"bearer ")
+                        for key, value in raw_headers)
+        ):
+            await reject(401, "Sessão não informada. Faça login para continuar.")
             return
 
         await self.app(scope, receive, secure_send)

@@ -1,175 +1,57 @@
-# CONCILIA AI — Sistema Profissional de Conciliação Contábil Automática
+# Concilia AI
 
-> **CONCILIA AI** é uma plataforma corporativa completa desenvolvida para automatizar, auditar e conciliar razões contábeis com rigor matemático, rastreabilidade ponta a ponta e inteligência artificial para resolução de fornecedores e documentos.
+Aplicação de conciliação contábil e bancária, auditoria de documentos e geração de mapas de balancete. O FastAPI serve a API e o frontend estático compilado com Next.js. O motor local usa regras determinísticas, valores monetários decimais e OCR em CPU para PDFs escaneados e imagens.
 
----
+## Executar localmente
 
-## 1. Visão Geral e Arquitetura
+Use **Python 3.12** e **Node.js 22 ou superior**. As configurações padrão usam SQLite e escutam apenas em loopback.
 
-O sistema foi arquitetado com separação clara de responsabilidades, garantindo performance, segurança e precisão contábil com **Decimal determinístico**:
-
-* **Frontend:** Next.js 14 (App Router), React 18, TypeScript, Tailwind CSS, Lucide Icons. Interface moderna, executiva e responsiva em tons de azul-marinho (`#0b132b`), branco, cinza, verde (`#10b981`), amarelo (`#f59e0b`) e vermelho (`#ef4444`).
-* **Backend:** Python 3, FastAPI, Uvicorn, Pydantic v2.
-* **Banco de Dados:** SQLite com precisão monetária (Decimal) e suporte a histórico e rastreabilidade total.
-* **Motor Contábil & Parser:** Pandas, OpenPyXL, xlrd (capaz de ler `.xls`, `.xlsx` e `.csv` de múltiplos softwares contábeis, descobrindo cabeçalhos dinamicamente).
-* **Exportação Profissional:** OpenPyXL (Planilha Excel com 8 abas analíticas estilizadas) e ReportLab (Laudo Executivo em PDF).
-* **Auditoria Matemática:** Validação obrigatória da equação contábil de passivo e reconciliação com o saldo informado no arquivo.
-
----
-
-## 2. Resultados da Demonstração Real: `Razão.xls`
-
-O arquivo de teste `Razão.xls` foi processado integralmente pelo motor. Abaixo está o relatório consolidado da conciliação:
-
-| Indicador Contábil | Valor Auditado | Observações |
-| :--- | :--- | :--- |
-| **Empresa Auditada** | `ASSOCIAÇÃO DA INSTITUIDORA E DOS LOCATÁRIOS DO PARQUE LOGÍSTICO GUARULHOS III` | Detectada no cabeçalho |
-| **CNPJ** | `66.404.820/0001-57` | Extraído via regex |
-| **Período** | `01/01/2026 - 30/09/2026` | 9 meses de movimentação |
-| **Conta Contábil** | `2.1.30.100.000` | Passivo / Fornecedores |
-| **Total Faturado (Créditos)** | **R$ 1.452.557,16** | 94 notas de entrada / provisões |
-| **Total Baixado (Débitos)** | **R$ 1.323.356,46** | 88 baixas e pagamentos bancários |
-| **Variação Líquida do Período** | **R$ 129.200,70** | Posição líquida credora |
-| **Saldo Informado no Razão** | **R$ 15.583,16** | **Saldo da última movimentação (2026-09-30)** |
-| **Total Conciliado em Títulos** | **R$ 1.323.356,46** | 86 pares exatos 1-para-1 |
-| **Divergências de Centavos** | **R$ 0,02** | 2 notas com R$ 0,01 de resíduo |
-| **Posição Final em Aberto** | **R$ 129.200,68** | 6 notas fiscais a pagar |
-
-### Origem Matemática do Saldo de R$ 15.583,16
-Conforme investigado minuciosamente na estrutura analítica do relatório:
-1. No software contábil de origem (**Q-MAX CONTÁBIL LTDA**), a coluna **"Saldo"** funciona como um **acumulador analítico mensal**, sendo reiniciada a zero no primeiro dia útil de cada mês.
-2. Na competência de Setembro/2026:
-   $$\text{Débitos de Setembro (R\$ 554.569,38)} - \text{Créditos de Setembro (R\$ 538.986,22)} = \mathbf{R\$\ 15.583,16}$$
-3. O saldo informado na última linha do razão contábil (**R$ 15.583,16**) corresponde exatamente a essa movimentação líquida da competência final.
-4. Por sua vez, a posição de títulos a pagar no fechamento contábil é comprovada sem nenhum centavo de erro:
-   $$\text{Títulos em Aberto (R\$ 129.200,68)} + \text{Divergência Centavos (R\$ 0,02)} = \text{Movimento Líquido do Período (R\$ 129.200,70)}$$
-
----
-
-## 3. Títulos em Aberto e Divergências Identificadas
-
-### Notas Fiscais em Aberto (Total: R$ 129.200,68)
-1. **NF 132753** — CUSHMAN & WAKEFIELD: R$ 8.899,22 (10/09/2026)
-2. **NF 132763** — CUSHMAN & WAKEFIELD: R$ 40.598,38 (10/09/2026)
-3. **NF 132891** — CUSHMAN & WAKEFIELD: R$ 69.449,00 (15/09/2026)
-4. **NF 20833** — UPS TECNOLOGIA LTDA: R$ 429,08 (24/09/2026)
-5. **NF 20834** — UPS TECNOLOGIA LTDA: R$ 410,00 (24/09/2026)
-6. **NF 25769** — APOIO TINTAS CENTER MATERIAIS: R$ 9.415,00 (12/06/2026)
-
-### Divergências de Centavos Identificadas (Total: R$ 0,02)
-1. **NF 54994** — Provisão R$ 6.492,96 vs Pagamento R$ 6.492,95 $\rightarrow$ Diferença residual de **+R$ 0,01**
-2. **NF 56421** — Provisão R$ 10.018,73 vs Pagamento R$ 10.018,72 $\rightarrow$ Diferença residual de **+R$ 0,01**
-
----
-
-## 4. Estrutura do Projeto
-
-```
-concilia-ai/
-├── Razão.xls                  # Arquivo contábil de referência
-├── seed_database.py           # Script de carga inicial do Razão.xls no banco
-├── run_system.py              # Inicializador unificado (Backend + Frontend)
-├── start.bat                  # Atalho Windows para execução em 1 clique
-├── backend/
-│   ├── app/
-│   │   ├── main.py            # Entrypoint FastAPI e CORS
-│   │   ├── config.py          # Configurações de diretórios e tolerâncias
-│   │   ├── database.py        # SQLite com rastreabilidade
-│   │   ├── schemas.py         # Modelos Pydantic v2
-│   │   ├── api/
-│   │   │   └── routes.py      # Endpoints REST (upload, conciliação, exports)
-│   │   └── engine/
-│   │       ├── parser.py      # Importador inteligente de múltiplos layouts
-│   │       ├── extractor.py   # Extração regex/heurística de NFs e Fornecedores
-│   │       ├── ai_matcher.py  # Similaridade fuzzy de nomes corporativos
-│   │       ├── reconciler.py  # Motor determinístico com Decimal (multi-pass)
-│   │       ├── balance_validator.py # Auditoria matemática do razão
-│   │       └── exporter.py    # Gerador de Excel 8 abas e PDF ReportLab
-│   ├── tests/
-│   │   └── test_reconciler_edge_cases.py # Testes de parciais, agrupados, centavos, etc.
-│   └── requirements.txt       # Dependências Python
-└── frontend/
-    ├── package.json
-    ├── tsconfig.json
-    ├── tailwind.config.ts
-    └── src/
-        ├── app/
-        │   ├── layout.tsx
-        │   └── page.tsx       # Interface SPA com navegação por abas
-        ├── components/
-        │   ├── Header.tsx     # Cabeçalho corporativo com exportações
-        │   ├── Sidebar.tsx    # Menu com badges dinâmicos de contagem
-        │   ├── Dashboard.tsx  # Gráficos, KPIs e memórias
-        │   ├── ReconciledTable.tsx    # Tabela de conciliadas com busca
-        │   ├── OpenInvoicesTable.tsx  # Títulos em aberto a pagar
-        │   ├── DivergencesTable.tsx   # Divergências de centavos e desvios
-        │   ├── ManualMatchModal.tsx   # Conciliação assistida interativa
-        │   ├── SupplierSummaryTable.tsx # Posição financeira por parceiro
-        │   ├── MathAuditModal.tsx     # Modal de memória de cálculo
-        │   └── UploadModal.tsx        # Drag-and-drop de novos arquivos
-        └── lib/
-            └── api.ts         # Cliente HTTP TypeScript
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Push-Location backend
+..\.venv\Scripts\python.exe -m app.admin --email admin@example.test --name "Administrador"
+Pop-Location
+.\.venv\Scripts\python.exe run_system.py --build
 ```
 
----
+Abra [http://127.0.0.1:8000](http://127.0.0.1:8000). Após compilar a interface, use `start.bat` ou `python run_system.py` com o Python do ambiente virtual. No Linux, o script `startup.sh` serve a interface já compilada e a API.
 
-## 5. Como Executar o Sistema
+O provisionamento solicita uma senha de pelo menos 12 caracteres. Para recuperar um administrador existente, use `python -m app.admin --email SEU_EMAIL --reset` a partir de `backend`. A recuperação preserva o identificador do usuário e seus documentos. As contas administrativas criadas pela versão anterior com formato de senha legado exigem essa redefinição. Tokens antigos expiram, e uma troca de senha revoga os tokens da conta.
 
-### Opção 1: Executável Standalone Windows (Recomendado — Zero Instalação!)
-Basta dar um duplo clique diretamente no arquivo executável:
-```cmd
-ConciliaAI.exe
+Para desenvolvimento do frontend em modo interativo, rode `npm run dev` em `frontend` e configure `NEXT_PUBLIC_API_URL=http://localhost:8000/api` para o backend local. No build de produção, a API usa o mesmo endereço da interface.
+
+## Configuração e implantação
+
+- Copie `.env.example` para `.env` para mudar a configuração local. Use `DB_TYPE=mysql` com os dados de conexão ou `DB_TYPE=postgresql` com `DATABASE_URL`. Em produção, configure TLS para a conexão com o banco.
+- Configure **`SECRET_KEY` com uma chave aleatória e exclusiva** antes de iniciar a nova versão em produção. Troque qualquer configuração baseada na chave padrão antiga. Se uma chave de provedor de IA foi salva nas configurações antigas, rotacione-a no provedor.
+- Use armazenamento persistente para `CONCILIA_DATA_DIR`. No Azure App Service, o padrão é `/home/data`. No Docker, monte um volume em `/data` e forneça `SECRET_KEY` como variável de ambiente. Para provisionar no contêiner em execução, rode `docker exec -it <contêiner> python -m app.admin --email SEU_EMAIL --name "Administrador"`.
+- No Azure, use `sh startup.sh` como comando de inicialização. O endpoint `/api/health` retorna HTTP 503 se a conexão com o banco falhar.
+- Defina `ALLOWED_HOSTS` para domínios próprios. Entre rotas protegidas, use o cabeçalho `Authorization: Bearer <token>`. Configurações globais exigem perfil administrativo para edição.
+- Os documentos e resultados têm retenção padrão de três dias. O usuário pode prorrogar antes do vencimento. A manutenção executa a cada 15 minutos e remove as origens dos razões excluídos ou expirados. Exporte os resultados que precisem ser arquivados antes de vencer.
+
+## Importação e conferência
+
+Para agregar competências, inclua razões do mesmo CNPJ, mesma conta e períodos consecutivos. O saldo de encerramento de um arquivo precisa coincidir com o saldo de abertura do seguinte. Na consolidação de filiais, use CNPJs distintos com a mesma raiz, conta e período. As baixas e sugestões ficam restritas ao CNPJ de origem.
+
+Na conciliação bancária, confira o extrato e o razão de origem. O sistema indica separadamente divergência de saldo e pendências de lançamentos. Valores e datas ambíguos vão para conferência. Nos arquivos escaneados, confirme a leitura do OCR antes de fechar. Um saldo que o sistema não conseguiu identificar aparece como pendência de conferência.
+
+O upload aceita até 50 MB por arquivo, 24 arquivos por lote e 128 MB por requisição. Arquivos maiores precisam ser divididos. Use arquivos sintéticos ou anonimizados ao reportar erros.
+
+## Testes
+
+Com as dependências de execução instaladas, rode a suíte do backend em um banco temporário:
+
+```sh
+python -m pip install httpx==0.28.1
+cd backend
+python -m unittest discover -s tests -t .
 ```
-*(Também localizado em `dist/ConciliaAI.exe`)*
 
-**Vantagens do Executável Standalone:**
-* **Zero Dependências:** Não precisa ter Python, Node.js ou npm instalados no computador.
-* **Tudo Embutido:** O backend FastAPI, banco SQLite, motor contábil e a interface Next.js já estão empacotados dentro do arquivo `.exe`.
-* **Abertura Automática:** Ao ser iniciado, abre automaticamente seu navegador padrão na tela do sistema (`http://localhost:8000`).
-* **Portabilidade:** Você pode copiar este único arquivo `ConciliaAI.exe` e levar para qualquer colega, cliente ou máquina Windows!
+No frontend, use `npm ci`, `npm run typecheck` e `npm run build`. O GitHub Actions verifica o backend em Linux e Windows, compila a interface e testa a imagem Docker, o MySQL e o PostgreSQL. O deploy em Azure só ocorre no ramo principal após as verificações.
 
-### Opção 2: Inicialização via Script Batch
-Dê um duplo clique no arquivo:
-```cmd
-start.bat
+Para atualizar o lock Python após alterar `backend/requirements.in`:
+
+```sh
+uv pip compile backend/requirements.in --python-version 3.12 --universal --output-file backend/requirements.txt
 ```
-Ou no terminal PowerShell / CMD:
-```cmd
-python run_system.py
-```
-O script iniciará automaticamente:
-* O Backend FastAPI em `http://localhost:8000`
-* O Frontend Next.js em `http://localhost:3000`
-
-### Opção 2: Inicialização Manual dos Serviços
-
-**1. Backend (FastAPI):**
-```bash
-python -m uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000 --reload
-```
-Acesse a documentação interativa da API (Swagger): `http://localhost:8000/docs`
-
-**2. Frontend (Next.js):**
-```bash
-cd frontend
-npm run start
-# ou para desenvolvimento com hot-reload:
-npm run dev
-```
-Acesse o aplicativo no navegador: `http://localhost:3000`
-
----
-
-## 6. Testes Automatizados Executados
-
-Execute a suíte de testes com:
-```bash
-python backend/tests/test_reconciler_edge_cases.py
-```
-Testes integrados cobrem:
-* **Conciliação exata 1-para-1:** Validação por NF e fornecedor.
-* **Diferenças de centavos:** Casos de tolerância de arredondamento ($\le$ R$ 0,05).
-* **Pagamentos parciais:** Amortização progressiva com guarda do saldo restante a pagar.
-* **Pagamentos agrupados:** Múltiplas notas quitadas em lote pelo mesmo pagamento.
-* **Estornos e cancelamentos:** Compensação mútua imediata sem duplicar baixas.
-* **Auditoria de saldos:** Validação da convenção de sinais e equação do razão contábil.

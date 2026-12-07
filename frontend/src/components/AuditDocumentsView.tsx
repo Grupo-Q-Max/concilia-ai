@@ -1,14 +1,16 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { AuditBalanceLine, AccountingAuditReport, AuditSeverity, AuditTotal, AuditValidation, downloadAuditPdf, uploadAuditDocument } from "@/lib/api";
+import { AuditBalanceLine, AccountingAuditReport, AuditSeverity, AuditTotal, AuditValidation, downloadAuditPdf, uploadAuditDocument, ScanReviewRequired, type ReviewedDocument } from "@/lib/api";
 import { ClipboardCheck, Download, FileText, Loader2, UploadCloud, X } from "lucide-react";
+import DocumentScanReview from "./DocumentScanReview";
 
 type Attachment = {
   id: number;
   file: File;
   reports?: AccountingAuditReport[];
   error?: string;
+  scanReview?: ReviewedDocument;
 };
 
 const reportTitle = { balancete: "Balancete", balanco: "Balanço patrimonial", dre: "DRE", razao: "Livro Razão" };
@@ -315,6 +317,7 @@ export default function AuditDocumentsView() {
   const [dragging, setDragging] = useState(false);
   const [chart, setChart] = useState<File | null>(null);
   const [processingId, setProcessingId] = useState<number | null>(null);
+  const [scanPrompt, setScanPrompt] = useState<{ attachment: Attachment; review: ReviewedDocument; remaining: Attachment[] } | null>(null);
   const busy = processingId !== null;
   const pending = attachments.filter((entry) => !entry.reports);
 
@@ -326,16 +329,21 @@ export default function AuditDocumentsView() {
 
   const updateChart = (file: File | null) => {
     setChart(file);
-    setAttachments((current) => current.map(({ id, file }) => ({ id, file })));
+    setAttachments((current) => current.map(({ id, file, scanReview }) => ({ id, file, scanReview })));
   };
 
-  const audit = async () => {
-    for (const attachment of pending) {
+  const audit = async (queue = pending) => {
+    for (let index = 0; index < queue.length; index += 1) {
+      const attachment = queue[index];
       setProcessingId(attachment.id);
       let outcome: Pick<Attachment, "reports" | "error">;
       try {
-        outcome = { ...(await uploadAuditDocument(attachment.file, chart)), error: undefined };
+        outcome = { ...(await uploadAuditDocument(attachment.file, chart, attachment.scanReview)), error: undefined };
       } catch (error) {
+        if (error instanceof ScanReviewRequired) {
+          setScanPrompt({ attachment, review: error.review, remaining: queue.slice(index + 1) });
+          break;
+        }
         outcome = { error: error instanceof Error ? error.message : "Erro ao auditar o arquivo." };
       }
       setAttachments((current) => current.map((entry) => entry.id === attachment.id ? { ...entry, ...outcome } : entry));
@@ -345,6 +353,19 @@ export default function AuditDocumentsView() {
 
   return (
     <div className="space-y-5">
+      {scanPrompt && (
+        <DocumentScanReview
+          file={scanPrompt.attachment.file}
+          review={scanPrompt.review}
+          onCancel={() => setScanPrompt(null)}
+          onApply={(review) => {
+            const attachment = { ...scanPrompt.attachment, scanReview: review, reports: undefined, error: undefined };
+            setAttachments((current) => current.map((entry) => entry.id === attachment.id ? attachment : entry));
+            setScanPrompt(null);
+            void audit([attachment, ...scanPrompt.remaining]);
+          }}
+        />
+      )}
       <div className="flex items-center gap-3">
         <div className="rounded-xl bg-blue-100 p-2.5 text-blue-700"><ClipboardCheck className="h-6 w-6" /></div>
         <div>
@@ -380,14 +401,14 @@ export default function AuditDocumentsView() {
         >
           <div>
             <h2 className="text-sm font-semibold text-slate-900">Arquivos para auditar</h2>
-            <p className="mt-0.5 text-xs text-slate-600">Arraste para cá arquivos PDF com texto ou planilhas .xls e .xlsx.</p>
+            <p className="mt-0.5 text-xs text-slate-600">Arraste arquivos PDF, planilhas Excel ou imagens PNG, JPG e TIFF.</p>
           </div>
           <div className="flex flex-wrap gap-2">
             <input
               ref={fileInput}
               type="file"
               multiple
-              accept=".pdf,.xls,.xlsx"
+              accept=".pdf,.xls,.xlsx,.xlsm,.png,.jpg,.jpeg,.tif,.tiff"
               className="hidden"
               aria-label="Selecionar arquivos para auditoria"
               disabled={busy}
@@ -444,7 +465,7 @@ export default function AuditDocumentsView() {
         </div>
         {attachments.length > 0 && (
           <ul className="divide-y divide-slate-100 border-t border-slate-200" aria-live="polite">
-            {attachments.map(({ id, file, reports, error }) => (
+            {attachments.map(({ id, file, reports, error, scanReview }) => (
               <li key={id} className="flex items-start gap-3 px-4 py-3 sm:px-5">
                 <FileText className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
                 <div className="min-w-0 flex-1">
@@ -452,6 +473,13 @@ export default function AuditDocumentsView() {
                   <p className={`mt-0.5 text-xs ${error && processingId !== id ? "text-rose-700" : "text-slate-600"}`}>
                     {processingId === id ? "Em processamento" : error || (reports ? "Resultado disponível" : "Aguardando auditoria")}
                   </p>
+                  {scanReview && (
+                    <button type="button" disabled={busy}
+                      onClick={() => setScanPrompt({ attachment: { id, file }, review: scanReview, remaining: [] })}
+                      className="mt-1 text-xs font-bold text-blue-700 underline">
+                      Revisar leitura novamente
+                    </button>
+                  )}
                 </div>
                 <button
                   type="button"

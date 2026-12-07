@@ -5,6 +5,25 @@
 // Uses relative path if in browser, otherwise fallback to localhost
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "/api";
 
+export type ScanCell = { text: string; x0: number; x1: number; confidence?: number | null };
+export type ScanPage = { label: string; scanned: boolean; rows: ScanCell[][] };
+export type ReviewedDocument = { fingerprint: string; pages: ScanPage[] };
+export type ScanBalanceCheck = { reported: string | null; calculated: string; difference: string | null };
+
+export class ScanReviewRequired extends Error {
+  constructor(public readonly review: ReviewedDocument, public readonly balanceCheck?: ScanBalanceCheck) {
+    super("Confira a leitura das imagens antes de continuar.");
+  }
+}
+
+async function checkScanReview(response: Response) {
+  if (response.status !== 409) return;
+  const { detail } = await response.clone().json().catch(() => ({}));
+  if (detail?.code === "scan_review_required") {
+    throw new ScanReviewRequired(detail.review, detail.balance_check);
+  }
+}
+
 export class JobReadError extends Error {
   constructor(public readonly status: number, section: string) {
     super(`Falha ao carregar ${section} (HTTP ${status}).`);
@@ -161,7 +180,7 @@ export const api = {
 
   async getSettings() {
     const res = await authFetch(`${API_BASE}/settings`);
-    return res.json();
+    return readSafeResponseV5(res, "Carregar configurações");
   },
 
   async updateSettings(settings: any) {
@@ -213,7 +232,7 @@ export const api = {
       );
     }
 
-    const res = await fetch(
+    const res = await authFetch(
       `${API_BASE}/import/preview`,
       {
         method: "POST",
@@ -311,7 +330,7 @@ export const api = {
       JSON.stringify(mapping)
     );
 
-    const res = await fetch(
+    const res = await authFetch(
       `${API_BASE}/import/validate`,
       {
         method: "POST",
@@ -344,6 +363,7 @@ export const api = {
     file: File | File[],
     validation: ImportValidationV5,
     continueJobId?: string,
+    consolidationMode: "periods" | "branches" = "periods",
   ): Promise<ImportConfirmationV5> {
 
     const fileList = Array.isArray(file) ? file : [file];
@@ -367,12 +387,14 @@ export const api = {
 
     const form = new FormData();
 
-    form.append("file", primaryFile);
     if (continueJobId) form.append("continue_job_id", continueJobId);
     if (fileList.length > 1) {
+      form.append("consolidation_mode", consolidationMode);
       for (const f of fileList) {
         form.append("files", f);
       }
+    } else {
+      form.append("file", primaryFile);
     }
 
     form.append(
@@ -522,21 +544,15 @@ export const api = {
   },
 
   getTabExportUrl(jobId: string, tab: string) {
-    const token = getStoredAuthToken();
-    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
-    return `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/export/tab/${encodeURIComponent(tab)}${qs}`;
+    return `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/export/tab/${encodeURIComponent(tab)}`;
   },
 
   getExcelExportUrl(jobId: string) {
-    const token = getStoredAuthToken();
-    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
-    return `${API_BASE}/reconciliation/${jobId}/export/excel${qs}`;
+    return `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/export/excel`;
   },
 
   getPdfExportUrl(jobId: string) {
-    const token = getStoredAuthToken();
-    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
-    return `${API_BASE}/reconciliation/${jobId}/export/pdf${qs}`;
+    return `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/export/pdf`;
   }
 };
 
@@ -988,6 +1004,7 @@ export interface BankReconciliationReport {
     total_items: number;
     conciliated_items: number;
     pending_items: number;
+    pending_ledger_items?: number;
     rate_pct: number;
   };
   daily_movements?: BankDailyMovementRow[];
@@ -1006,7 +1023,7 @@ export interface BankReconciliationReport {
 export async function convertBankPdfToExcel(file: File): Promise<Blob> {
   const form = new FormData();
   form.append("file", file);
-  const res = await fetch(`${API_BASE}/bank/convert-pdf-to-excel`, {
+  const res = await authFetch(`${API_BASE}/bank/convert-pdf-to-excel`, {
     method: "POST",
     body: form,
   });
@@ -1048,9 +1065,12 @@ export async function runBankReconciliation(params: {
   accountCode?: string;
   companyName?: string;
   groupLedgerEntries?: boolean;
+  scanReview?: ReviewedDocument;
 }): Promise<BankReconciliationReport> {
   const form = new FormData();
   form.append("statement_file", params.statementFile);
+  form.append("require_scan_review", "true");
+  if (params.scanReview) form.append("scan_review", JSON.stringify(params.scanReview));
   if (params.ledgerFile) {
     form.append("ledger_file", params.ledgerFile);
   }
@@ -1072,6 +1092,7 @@ export async function runBankReconciliation(params: {
     method: "POST",
     body: form,
   });
+  await checkScanReview(res);
   if (!res.ok) {
     const errText = await res.text();
     let detail = errText;
@@ -1712,11 +1733,14 @@ export type AccountingAuditReport =
   | { kind: "razao"; title: string; rows: AuditLedgerLine[]; audit: AuditValidation }
   | { kind: "dre"; title: string; rows: (AuditReportLine & { total: number | null })[]; totals?: AuditTotal[] };
 
-export async function uploadAuditDocument(file: File, chart: File | null): Promise<{ reports: AccountingAuditReport[] }> {
+export async function uploadAuditDocument(file: File, chart: File | null, scanReview?: ReviewedDocument): Promise<{ reports: AccountingAuditReport[] }> {
   const form = new FormData();
   form.append("file", file);
+  form.append("require_scan_review", "true");
+  if (scanReview) form.append("scan_review", JSON.stringify(scanReview));
   if (chart) form.append("chart", chart);
   const response = await authFetch(`${API_BASE}/audit/documents`, { method: "POST", body: form });
+  await checkScanReview(response);
   return readSafeResponseV5(response, "Auditoria do documento");
 }
 

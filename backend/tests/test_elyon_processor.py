@@ -100,6 +100,7 @@ class TestElyonProcessor(unittest.TestCase):
     def test_process_three_separate_files_and_api_endpoints(self):
         from fastapi.testclient import TestClient
         from app.main import app
+        from tests.support import auth_headers, create_test_user
 
         wb_pag = openpyxl.Workbook()
         ws_p = wb_pag.active
@@ -118,7 +119,7 @@ class TestElyonProcessor(unittest.TestCase):
         rec_buf = io.BytesIO()
         wb_rec.save(rec_buf)
 
-        client = TestClient(app)
+        client = TestClient(app, headers=auth_headers(create_test_user()))
         resp = client.post(
             "/api/bank/companies/elyon/process",
             files={
@@ -143,6 +144,7 @@ class TestElyonProcessor(unittest.TestCase):
         """Verifies ELYON detects multiple banks in Col N, asks user to choose, and filters strictly by chosen bank."""
         from fastapi.testclient import TestClient
         from app.main import app
+        from tests.support import auth_headers, create_test_user
 
         wb = openpyxl.Workbook()
         ws_ext = wb.active
@@ -163,7 +165,7 @@ class TestElyonProcessor(unittest.TestCase):
         wb.save(buf)
         raw_xlsx = buf.getvalue()
 
-        client = TestClient(app)
+        client = TestClient(app, headers=auth_headers(create_test_user()))
 
         # 1. First call without bank_filter -> detects 3 banks and sets needs_bank_selection = True
         r1 = client.post(
@@ -196,6 +198,7 @@ class TestElyonProcessor(unittest.TestCase):
         """Tests ASSOCIAÇÕES E CONDOMÍNIO multi-file consolidation, PAGAMENTO(-)/RECEBIMENTO(+) transformation, and Excel export."""
         from fastapi.testclient import TestClient
         from app.main import app
+        from tests.support import auth_headers, create_test_user
 
         # File 1: Excel with 2 sheets (Col A=HISTÓRICO, B=DATA, C=DÉBITO, D=CRÉDITO)
         wb1 = openpyxl.Workbook()
@@ -214,7 +217,7 @@ class TestElyonProcessor(unittest.TestCase):
         # File 2: CSV statement
         csv2 = "HISTÓRICO;DATA;DÉBITO;CRÉDITO\nMANUTENCAO ELEVADOR;15/02/2026;0,00;300,00\n"
 
-        client = TestClient(app)
+        client = TestClient(app, headers=auth_headers(create_test_user()))
         resp = client.post(
             "/api/bank/companies/associacoes/process",
             files=[

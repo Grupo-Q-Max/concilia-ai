@@ -788,6 +788,18 @@ def run_reconciliation(
     - RECEIVABLE: Invoices are DEBIT, Payments are CREDIT.
     """
     settings = load_settings()
+    groups = {}
+    for entry in raw_transactions:
+        groups.setdefault(entry.get("source_entity"), []).append(entry)
+    transactions, reconciliations = [], []
+    for group in groups.values():
+        branch_transactions, branch_matches = _reconcile_ledger(job_id, group, account_type, settings)
+        transactions.extend(branch_transactions)
+        reconciliations.extend(branch_matches)
+    return _reconciliation_summary(transactions, reconciliations, account_type)
+
+
+def _reconcile_ledger(job_id, raw_transactions, account_type, settings):
     cent_tol = Decimal(str(settings.get("cent_tolerance", 0.05)))
     min_similarity = float(settings.get("supplier_similarity_threshold", 0.55))
     
@@ -810,6 +822,7 @@ def run_reconciliation(
             "id": trans_id,
             "job_id": job_id,
             "row_index": t.get("row_index", i),
+            "source_entity": t.get("source_entity"),
             "trans_date": t["trans_date"],
             "history": t["history"],
             "trans_type": t["trans_type"], # CREDIT (Invoice if Payable, Payment if Receivable)
@@ -1164,7 +1177,12 @@ def run_reconciliation(
         account_type=account_type
     )
 
-    # 8. Compute Summary KPIs
+    return transactions, reconciliations
+
+
+def _reconciliation_summary(transactions, reconciliations, account_type):
+    inv_trans_type = "DEBIT" if account_type == "RECEIVABLE" else "CREDIT"
+    pay_trans_type = "CREDIT" if account_type == "RECEIVABLE" else "DEBIT"
     tot_credits = sum((t["amount"] for t in transactions if t["trans_type"] == "CREDIT"), Decimal('0.00'))
     tot_debits = sum((t["amount"] for t in transactions if t["trans_type"] == "DEBIT"), Decimal('0.00'))
     tot_reconciled = sum((Decimal(r["reconciled_amount"]) for r in reconciliations), Decimal('0.00'))

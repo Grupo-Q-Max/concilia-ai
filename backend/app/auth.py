@@ -1,147 +1,149 @@
-"""
-CONCILIA AI - Authentication & Multi-User Security Module
-Provides PBKDF2-HMAC-SHA256 password hashing, signed session tokens,
-and role-based authorization (ADMIN / ANALYST).
-"""
-import os
-import time
-import json
-import uuid
-import hmac
-import hashlib
-import base64
-import sqlite3
-from typing import Optional, Dict, Any, List
-from fastapi import HTTPException, Header, Depends
-from app.config import DATA_DIR, SECRET_KEY
+"""Password hashing, signed sessions and authorization for Concilia AI."""
 
-JWT_SECRET = os.getenv("SECRET_KEY") or os.getenv("CONCILIA_SECRET_KEY") or SECRET_KEY or "concilia_ai_secure_secret_key_v1_2026_qmax"
+import base64
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+from functools import lru_cache
+from typing import Any, Dict, Optional
+
+from fastapi import Header, HTTPException
+
+PASSWORD_MIN_LENGTH = 12
+PASSWORD_ITERATIONS = 600_000
+SESSION_DURATION = 8 * 60 * 60
+_LEGACY_ADMIN_IDS = {"user_fernando_sousa_admin", "user_rodrigo_penhalves_admin"}
+
+
+@lru_cache(maxsize=1)
+def session_secret() -> bytes:
+    """Require an explicit shared key in production and use an ephemeral key locally."""
+    configured = (os.getenv("SECRET_KEY") or os.getenv("CONCILIA_SECRET_KEY") or "").strip()
+    production = os.getenv("ENVIRONMENT", "").lower() == "production" or os.getenv("WEBSITE_SITE_NAME")
+    if configured:
+        digest = hashlib.sha256(configured.encode()).hexdigest()
+        if len(configured) < 32 or digest in _LEGACY_SECRET_DIGESTS:
+            raise RuntimeError("Configure SECRET_KEY com uma chave aleatória de pelo menos 32 caracteres.")
+        return configured.encode()
+    if production:
+        raise RuntimeError("Configure SECRET_KEY antes de iniciar o Concilia AI em produção.")
+    return secrets.token_bytes(32)
+
+
+_LEGACY_SECRET_DIGESTS = frozenset({
+    "870bc611af68a3e8e970a2561730191ec09e13689cc45d64c075bdd91258b3f6",
+    "2d7f907fe59fa22c2a291be692ed3145898f74c00b93feefe9293359c30188d1",
+})
+
 
 def hash_password(password: str) -> str:
-    """Generates a secure PBKDF2-HMAC-SHA256 hash with a unique random salt."""
-    salt = os.urandom(16).hex()
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
-    return f"{salt}:{dk.hex()}"
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), PASSWORD_ITERATIONS)
+    return f"pbkdf2_sha256${PASSWORD_ITERATIONS}${salt}${digest.hex()}"
+
 
 def verify_password(password: str, hashed: str) -> bool:
-    """Verifies a plain text password against a stored PBKDF2 hash."""
     try:
-        salt, h = hashed.split(":", 1)
-        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
-        return hmac.compare_digest(h, dk.hex())
-    except Exception:
+        if hashed.startswith("pbkdf2_sha256$"):
+            _, iterations, salt, expected = hashed.split("$", 3)
+            rounds = int(iterations)
+        else:
+            salt, expected = hashed.split(":", 1)
+            rounds = 100_000
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), rounds)
+        return hmac.compare_digest(expected, digest.hex())
+    except (AttributeError, TypeError, ValueError):
         return False
 
-def create_access_token(user_data: Dict[str, Any], expires_in_seconds: int = 60 * 60 * 24 * 7) -> str:
-    """Creates a signed HMAC-SHA256 token valid for 7 days."""
+
+def account_requires_reset(user: Dict[str, Any]) -> bool:
+    return user["id"] in _LEGACY_ADMIN_IDS and not user["password_hash"].startswith("pbkdf2_sha256$")
+
+
+def _session_version(password_hash: str) -> str:
+    return hmac.new(session_secret(), password_hash.encode(), hashlib.sha256).hexdigest()
+
+
+def create_access_token(user_data: Dict[str, Any], expires_in_seconds: int = SESSION_DURATION) -> str:
     payload = {
         "sub": user_data["id"],
         "name": user_data["name"],
         "email": user_data["email"],
         "role": user_data["role"],
-        "exp": int(time.time()) + expires_in_seconds
+        "exp": int(time.time()) + expires_in_seconds,
+        "version": _session_version(user_data["password_hash"]),
     }
-    payload_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
-    b64_payload = base64.urlsafe_b64encode(payload_bytes).decode("utf-8").rstrip("=")
-    sig = hmac.new(JWT_SECRET.encode("utf-8"), b64_payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{b64_payload}.{sig}"
+    encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    signature = hmac.new(session_secret(), encoded.encode(), hashlib.sha256).hexdigest()
+    return f"{encoded}.{signature}"
+
 
 def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
-    """Decodes and verifies a token signature and expiration."""
+    if len(token) > 8192:
+        return None
     try:
-        b64_payload, sig = token.split(".", 1)
-        expected_sig = hmac.new(JWT_SECRET.encode("utf-8"), b64_payload.encode("utf-8"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected_sig):
+        encoded, signature = token.split(".", 1)
+        expected = hmac.new(session_secret(), encoded.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(signature, expected):
             return None
-        padded = b64_payload + "=" * ((4 - len(b64_payload) % 4) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(padded.encode("utf-8")).decode("utf-8"))
-        if payload.get("exp", 0) < int(time.time()):
+        payload = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        if payload["exp"] <= int(time.time()) or not isinstance(payload["version"], str):
             return None
         return payload
-    except Exception:
+    except (KeyError, TypeError, ValueError):
         return None
+
 
 def get_current_user(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
-    """FastAPI dependency to extract and validate the authenticated user from the Authorization header."""
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Sessão não informada. Faça login para continuar.")
-    
-    token = authorization
-    if token.lower().startswith("bearer "):
-        token = token[7:].strip()
-        
-    payload = decode_access_token(token)
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(401, "Sessão não informada. Faça login para continuar.")
+    payload = decode_access_token(authorization[7:].strip())
     if not payload:
-        raise HTTPException(status_code=401, detail="Sessão inválida ou expirada. Faça login novamente.")
-        
+        raise HTTPException(401, "Sessão inválida ou expirada. Faça login novamente.")
+
     from app.database import get_connection
+
     conn = get_connection()
     try:
-        row = conn.execute("SELECT id, name, email, role, is_active FROM users WHERE id = ?", (payload["sub"],)).fetchone()
+        row = conn.execute(
+            "SELECT id, name, email, role, is_active, password_hash FROM users WHERE id = ?",
+            (payload["sub"],),
+        ).fetchone()
     finally:
         conn.close()
-    if not row or not row["is_active"]:
-        raise HTTPException(status_code=401, detail="Usuário inativo ou inexistente.")
-        
+    if (
+        not row or not row["is_active"] or account_requires_reset(row)
+        or not hmac.compare_digest(payload["version"], _session_version(row["password_hash"]))
+    ):
+        raise HTTPException(401, "Sessão inválida ou expirada. Faça login novamente.")
     return {
-        "id": row["id"],
-        "name": row["name"],
-        "email": row["email"],
-        "role": row["role"],
-        "is_active": bool(row["is_active"])
+        "id": row["id"], "name": row["name"], "email": row["email"],
+        "role": row["role"], "is_active": True,
     }
 
-def get_optional_user(authorization: Optional[str] = Header(None)) -> Optional[Dict[str, Any]]:
-    """Optional user dependency for non-breaking backward compatibility."""
-    if not authorization:
-        return None
-    try:
-        return get_current_user(authorization)
-    except HTTPException:
-        return None
+
+def require_authenticated_user(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    return get_current_user(authorization)
 
 
-def get_current_user_or_token(authorization: Optional[str] = None, token: Optional[str] = None) -> Dict[str, Any]:
-    """Resolves the authenticated user from either the Authorization header or ?token= query parameter."""
-    effective_auth = authorization or (f"Bearer {token}" if token else None)
-    return get_current_user(effective_auth)
+def require_admin(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    user = get_current_user(authorization)
+    if user["role"] != "ADMIN":
+        raise HTTPException(403, "Acesso restrito ao Administrador.")
+    return user
 
 
 def assert_job_owner(conn, job_id: str, user: Dict[str, Any]):
-    """Ensures the requested job exists and belongs strictly to the authenticated user."""
-    row = conn.execute("SELECT id, user_id FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    row = conn.execute("SELECT id, user_id, expires_at FROM jobs WHERE id = ?", (job_id,)).fetchone()
     if not row:
-        raise HTTPException(status_code=404, detail="Documento não encontrado.")
+        raise HTTPException(404, "Documento não encontrado.")
     if row["user_id"] != user["id"]:
-        raise HTTPException(status_code=403, detail="Acesso negado: este documento pertence a outro usuário.")
-    return row
+        raise HTTPException(403, "Acesso negado: este documento pertence a outro usuário.")
+    from app.retention import is_expired
 
-def seed_default_users(conn: sqlite3.Connection):
-    """Ensures Fernando and Rodrigo have admin accounts created on startup."""
-    default_users = [
-        {
-            "id": "user_fernando_sousa_admin",
-            "name": "Fernando de Sousa Silva",
-            "email": "fernando.sousa@grupoqmax.com.br",
-            "password": "QMax@2026",
-            "role": "ADMIN"
-        },
-        {
-            "id": "user_rodrigo_penhalves_admin",
-            "name": "Rodrigo Penhalves",
-            "email": "rodrigo@grupoqmax.com.br",
-            "password": "QMax@2026",
-            "role": "ADMIN"
-        }
-    ]
-    
-    for u in default_users:
-        existing = conn.execute("SELECT id FROM users WHERE LOWER(email) = LOWER(?)", (u["email"],)).fetchone()
-        if not existing:
-            now = time.strftime("%Y-%m-%d %H:%M:%S")
-            pwd_hash = hash_password(u["password"])
-            conn.execute(
-                "INSERT INTO users (id, name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
-                (u["id"], u["name"], u["email"].lower(), pwd_hash, u["role"], now)
-            )
-            conn.commit()
+    if is_expired(row["expires_at"]):
+        raise HTTPException(404, "O prazo de retenção deste documento expirou.")
+    return row

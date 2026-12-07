@@ -33,6 +33,8 @@ class BankExtractorPdfFixesTests(unittest.TestCase):
     def test_boleto_recebido_positive_and_wrapped_description_reassembled(self):
         fake_page = MagicMock()
         fake_page.extract_text.return_value = SAMPLE_ITAU_PDF_TEXT
+        fake_page.images = []
+        fake_page.curves = []
         fake_pdf = MagicMock()
         fake_pdf.__enter__.return_value = fake_pdf
         fake_pdf.__exit__.return_value = None
@@ -64,17 +66,18 @@ class BankExtractorPdfFixesTests(unittest.TestCase):
     def test_scanned_pdf_raises_clear_message(self):
         fake_page = MagicMock()
         fake_page.extract_text.return_value = "   "
+        fake_page.images = [{}]
         fake_pdf = MagicMock()
         fake_pdf.__enter__.return_value = fake_pdf
         fake_pdf.__exit__.return_value = None
         fake_pdf.pages = [fake_page]
 
         with patch("pdfplumber.open", return_value=fake_pdf), patch(
-            "app.engine.bank_extractor._ocr_pdf_to_lines", return_value=[]
+            "app.engine.document_ocr._scan_pdf_page", return_value=[]
         ):
             with self.assertRaises(ValueError) as ctx:
                 extract_transactions_from_pdf("scanned.pdf")
-        self.assertIn("imagem escaneada", str(ctx.exception).lower())
+        self.assertIn("página 1 ilegível", str(ctx.exception).lower())
 
     def test_batch_excel_export_and_divergent_items_sheet(self):
         import os, tempfile, openpyxl

@@ -2,24 +2,16 @@ import unittest
 from fastapi.testclient import TestClient
 
 from app.api.activity_routes import _write_activity_sync
-from app.auth import create_access_token
-from app.database import get_connection
+from tests.support import auth_headers, create_test_user
 from app.main import app
 
 
 class TestActivityMonitor(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
-        conn = get_connection()
-        try:
-            row = conn.execute("SELECT id, name, email, role FROM users WHERE role = 'ADMIN' LIMIT 1").fetchone()
-            self.admin = dict(row)
-        finally:
-            conn.close()
-        self.admin_headers = {"Authorization": f"Bearer {create_access_token(self.admin)}"}
-        self.analyst_headers = {
-            "Authorization": f"Bearer {create_access_token({'id': 'u_analyst_test', 'name': 'Analista', 'email': 'analista@test.com', 'role': 'ANALYST'})}"
-        }
+        self.admin = create_test_user("ADMIN")
+        self.admin_headers = auth_headers(self.admin)
+        self.analyst_headers = auth_headers(create_test_user())
 
     def test_heartbeat_online_and_admin_logs(self):
         hb = self.client.post(
@@ -47,26 +39,8 @@ class TestActivityMonitor(unittest.TestCase):
         logs_data = logs_res.json()
         self.assertTrue(any(l["details"] == "Teste de atividade Condomínio" for l in logs_data["logs"]))
 
-        # Analyst cannot access /api/activity/logs (403)
-        conn = get_connection()
-        try:
-            with conn:
-                conn.execute(
-                    "INSERT OR REPLACE INTO users (id, name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, 'ANALYST', 1, '2026-01-01')",
-                    ("u_analyst_test", "Analista", "analista@test.com", "x"),
-                )
-        finally:
-            conn.close()
-        try:
-            denied = self.client.get("/api/activity/logs", headers=self.analyst_headers)
-            self.assertEqual(denied.status_code, 403)
-        finally:
-            conn = get_connection()
-            try:
-                with conn:
-                    conn.execute("DELETE FROM users WHERE id = 'u_analyst_test'")
-            finally:
-                conn.close()
+        denied = self.client.get("/api/activity/logs", headers=self.analyst_headers)
+        self.assertEqual(denied.status_code, 403)
 
 
 if __name__ == "__main__":
