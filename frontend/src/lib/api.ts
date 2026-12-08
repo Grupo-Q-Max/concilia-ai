@@ -1740,9 +1740,47 @@ export type AccountingAuditReport =
       totals?: AuditTotal[];
     };
 
-export async function uploadAuditDocument(file: File, chart: File | null, scanReview?: ReviewedDocument): Promise<{ reports: AccountingAuditReport[] }> {
+export interface AuditHistoryEntry {
+  id: string;
+  filename: string;
+  chart_filename: string | null;
+  created_at: string;
+  expires_at: string;
+}
+
+export type SavedAudit = AuditHistoryEntry & { reports: AccountingAuditReport[] };
+
+export interface AuditDocumentResult {
+  reports: AccountingAuditReport[];
+  saved?: AuditHistoryEntry;
+  history_error?: string;
+}
+
+async function auditHistoryRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await authFetch(API_BASE + "/audit/history" + path, { cache: "no-store", ...init });
+  return readSafeResponseV5(response, "Histórico de auditorias");
+}
+
+export function listAuditHistory(signal?: AbortSignal) {
+  return auditHistoryRequest<AuditHistoryEntry[]>("", { signal });
+}
+
+export function getSavedAudit(id: string) {
+  return auditHistoryRequest<SavedAudit>("/" + encodeURIComponent(id));
+}
+
+export function extendSavedAudit(id: string) {
+  return auditHistoryRequest<AuditHistoryEntry>("/" + encodeURIComponent(id) + "/extend", { method: "POST" });
+}
+
+export function deleteSavedAudit(id: string) {
+  return auditHistoryRequest<{ success: boolean }>("/" + encodeURIComponent(id), { method: "DELETE" });
+}
+
+export async function uploadAuditDocument(file: File, chart: File | null, scanReview?: ReviewedDocument): Promise<AuditDocumentResult> {
   const form = new FormData();
   form.append("file", file);
+  form.append("save_history", "true");
   form.append("require_scan_review", "true");
   if (scanReview) form.append("scan_review", JSON.stringify(scanReview));
   if (chart) form.append("chart", chart);

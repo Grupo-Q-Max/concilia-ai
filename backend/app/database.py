@@ -244,6 +244,21 @@ def _ensure_schema_unlocked(conn):
     from app.engine.opening_storage_v5 import ensure_opening_storage
     ensure_opening_storage(conn)
 
+    is_mysql_conn = conn.__class__.__name__ == "MySQLConnection"
+    audit_text = "LONGTEXT" if is_mysql_conn else "TEXT"
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS audit_document_runs (
+            id VARCHAR(36) PRIMARY KEY,
+            user_id VARCHAR(255) NOT NULL,
+            filename VARCHAR(255) NOT NULL,
+            chart_filename VARCHAR(255),
+            created_at VARCHAR(20) NOT NULL,
+            expires_at VARCHAR(20) NOT NULL,
+            reports_json {audit_text} NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+    """)
+
     additions = (
         ("jobs", "account_type", "VARCHAR(50) DEFAULT 'PAYABLE'"),
         ("jobs", "user_id", "VARCHAR(255)"),
@@ -265,9 +280,11 @@ def _ensure_schema_unlocked(conn):
         ("idx_bank_expiration", "bank_reconciliations(expires_at)"),
         ("idx_maps_expiration", "balance_sheet_maps(expires_at)"),
         ("idx_routines_expiration", "company_routine_runs(expires_at)"),
+        ("idx_audit_runs_user_created", "audit_document_runs(user_id, created_at)"),
+        ("idx_audit_runs_expires", "audit_document_runs(expires_at)"),
     )
 
-    if conn.__class__.__name__ == "MySQLConnection":
+    if is_mysql_conn:
         rows = conn.execute(
             "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE()"
         )

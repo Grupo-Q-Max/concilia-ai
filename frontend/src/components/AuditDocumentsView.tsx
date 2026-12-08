@@ -1,9 +1,10 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { AuditBalanceLine, AccountingAuditReport, AuditSeverity, AuditTotal, AuditValidation, downloadAuditPdf, uploadAuditDocument, ScanReviewRequired, type ReviewedDocument } from "@/lib/api";
+import { AuditBalanceLine, AccountingAuditReport, AuditSeverity, AuditTotal, AuditValidation, type AuditHistoryEntry, type SavedAudit, downloadAuditPdf, uploadAuditDocument, ScanReviewRequired, type ReviewedDocument } from "@/lib/api";
 import { ClipboardCheck, Download, FileText, Loader2, UploadCloud, X } from "lucide-react";
 import DocumentScanReview from "./DocumentScanReview";
+import AuditHistoryPanel from "./AuditHistoryPanel";
 
 type Attachment = {
   id: number;
@@ -11,6 +12,8 @@ type Attachment = {
   reports?: AccountingAuditReport[];
   error?: string;
   scanReview?: ReviewedDocument;
+  saved?: AuditHistoryEntry;
+  history_error?: string;
 };
 
 const reportTitle = { balancete: "Balancete", balanco: "Balanço patrimonial", dre: "DRE", razao: "Livro Razão" };
@@ -326,6 +329,8 @@ export default function AuditDocumentsView() {
   const [chart, setChart] = useState<File | null>(null);
   const [processingId, setProcessingId] = useState<number | null>(null);
   const [scanPrompt, setScanPrompt] = useState<{ attachment: Attachment; review: ReviewedDocument; remaining: Attachment[] } | null>(null);
+  const [historyRevision, setHistoryRevision] = useState(0);
+  const [restored, setRestored] = useState<SavedAudit | null>(null);
   const busy = processingId !== null;
   const pending = attachments.filter((entry) => !entry.reports);
 
@@ -341,12 +346,14 @@ export default function AuditDocumentsView() {
   };
 
   const audit = async (queue = pending) => {
+    let saved = false;
     for (let index = 0; index < queue.length; index += 1) {
       const attachment = queue[index];
       setProcessingId(attachment.id);
-      let outcome: Pick<Attachment, "reports" | "error">;
+      let outcome: Pick<Attachment, "reports" | "error" | "saved" | "history_error">;
       try {
         outcome = { ...(await uploadAuditDocument(attachment.file, chart, attachment.scanReview)), error: undefined };
+        if (outcome.saved) saved = true;
       } catch (error) {
         if (error instanceof ScanReviewRequired) {
           setScanPrompt({ attachment, review: error.review, remaining: queue.slice(index + 1) });
@@ -357,6 +364,12 @@ export default function AuditDocumentsView() {
       setAttachments((current) => current.map((entry) => entry.id === attachment.id ? { ...entry, ...outcome } : entry));
     }
     setProcessingId(null);
+    if (saved) setHistoryRevision((current) => current + 1);
+  };
+
+  const onDeleteSaved = (id: string) => {
+    setRestored((current) => current?.id === id ? null : current);
+    setAttachments((current) => current.filter((entry) => entry.saved?.id !== id));
   };
 
   return (
@@ -381,6 +394,22 @@ export default function AuditDocumentsView() {
           <p className="mt-0.5 text-sm text-slate-600">Balancete, balanço patrimonial, DRE e Livro Razão</p>
         </div>
       </div>
+
+      <AuditHistoryPanel revision={historyRevision} disabled={busy} onOpen={setRestored} onDelete={onDeleteSaved} />
+      {restored && (
+        <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="break-words text-base font-bold text-slate-900">{restored.filename}</h2>
+              {restored.chart_filename && <p className="text-xs text-slate-600">Plano usado · {restored.chart_filename}</p>}
+            </div>
+            <button type="button" onClick={() => setRestored(null)} className="rounded-md border border-slate-200 px-2 py-1 text-xs">
+              Fechar resultado salvo
+            </button>
+          </div>
+          {restored.reports.map((report, index) => <AuditReport key={restored.id + ":" + index} filename={restored.filename} report={report} />)}
+        </section>
+      )}
 
       <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
         <div
@@ -473,13 +502,13 @@ export default function AuditDocumentsView() {
         </div>
         {attachments.length > 0 && (
           <ul className="divide-y divide-slate-100 border-t border-slate-200" aria-live="polite">
-            {attachments.map(({ id, file, reports, error, scanReview }) => (
+            {attachments.map(({ id, file, reports, error, saved, history_error, scanReview }) => (
               <li key={id} className="flex items-start gap-3 px-4 py-3 sm:px-5">
                 <FileText className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
                 <div className="min-w-0 flex-1">
                   <p className="break-words text-sm font-medium text-slate-900">{file.name}</p>
                   <p className={`mt-0.5 text-xs ${error && processingId !== id ? "text-rose-700" : "text-slate-600"}`}>
-                    {processingId === id ? "Em processamento" : error || (reports ? "Resultado disponível" : "Aguardando auditoria")}
+                    {processingId === id ? "Em processamento" : error || (saved ? "Resultado salvo no histórico" : reports ? "Resultado disponível" : "Aguardando auditoria")}
                   </p>
                   {scanReview && (
                     <button type="button" disabled={busy}
@@ -488,6 +517,7 @@ export default function AuditDocumentsView() {
                       Revisar leitura novamente
                     </button>
                   )}
+                  {history_error && <p role="alert" className="mt-1 text-xs text-amber-800">{history_error}</p>}
                 </div>
                 <button
                   type="button"
@@ -504,7 +534,7 @@ export default function AuditDocumentsView() {
         )}
       </section>
 
-      {attachments.map(({ id, file, reports }) => reports && (
+      {attachments.map(({ id, file, reports, saved }) => reports && (!saved || saved.id !== restored?.id) && (
         <section key={id} className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
           <h2 className="break-words text-base font-bold text-slate-900">{file.name}</h2>
           {reports.map((report, index) => <AuditReport key={index} filename={file.name} report={report} />)}

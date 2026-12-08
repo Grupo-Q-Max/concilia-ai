@@ -132,7 +132,7 @@ def run_maintenance() -> None:
     try:
         delete_jobs(conn, expired_before=cutoff)
         with conn:
-            for table in ("bank_reconciliations", "balance_sheet_maps", "company_routine_runs"):
+            for table in ("bank_reconciliations", "balance_sheet_maps", "company_routine_runs", "audit_document_runs"):
                 conn.execute(f"DELETE FROM {table} WHERE expires_at <> '' AND expires_at <= ?", (cutoff,))
         remove_pending_uploads(conn)
     finally:
