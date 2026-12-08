@@ -9,6 +9,7 @@ import openpyxl
 from app.engine.condominio_processor import (
     export_condominio_to_excel,
     infer_condo_name_from_filename,
+    label_condominio_histories,
     process_condominio_reconciliation,
 )
 
@@ -55,12 +56,18 @@ class TestCondominioProcessor(unittest.TestCase):
             sheet = workbook.active
             sheet.append(["HISTÓRICO", "DATA", "DÉBITO", "CRÉDITO"])
             components = [
-                ("Taxa condomínio", 696.73), ("Consumo de água", 112.57),
-                ("Energia elétrica", 82.66), ("Demais recebimentos", 7764.12),
+                ("Taxa Condominio - Geral-Ref. Outubro/2026", 696.73),
+                ("Utilidades / Consumo Água/saneamento Cond Geral-Utilidades - Consumo de água área comum", 112.57),
+                ("Utilidades / Consumo energia elétrica Cond Geral-Utilidades - Energia elétrica área comum", 82.66),
+                ("Cota Condominial", 12.34),
+                ("Outras cobranças / Fundo de reserva", 7751.78),
             ]
-            for history, amount in components:
-                sheet.append([f"Boleto: 1234 / {history} - Unidade: Condomínio América Business Park / 409",
-                              date(2026, 10, 1), amount, 0])
+            originals = [
+                f"Boleto: 1234 / {history} - Unidade: Condomínio América Business Park / 409 - Obs: Cota Condomínio"
+                for history, _ in components
+            ]
+            for history, (_, amount) in zip(originals, components):
+                sheet.append([history, date(2026, 10, 1), amount, 0])
             sheet.append(["Boleto: 4321 / Outra data - Unidade: Condomínio América Business Park / 100",
                           date(2026, 10, 2), 8656.08, 0])
             sheet.append(["Boleto: 1234 / Outra unidade - Unidade: Condomínio Delta / 100",
@@ -74,13 +81,36 @@ class TestCondominioProcessor(unittest.TestCase):
             self.assertEqual(condo["summary"]["encontrados_count"], 1)
             self.assertEqual(condo["summary"]["valor_encontrados"], 8656.08)
             match = condo["encontrados"][0]
-            self.assertEqual(match["consolidated_items_count"], 4)
-            self.assertEqual([row["amount"] for row in match["consolidated_items"]], [amount for _, amount in components])
+            self.assertEqual(match["consolidated_items_count"], 5)
+            labels = [
+                "Taxa de condomínio", "Consumo de água da área comum", "Energia elétrica da área comum",
+                "Taxa de condomínio", "Fundo de reserva",
+            ]
+            items = match["consolidated_items"]
+            self.assertEqual([row["amount"] for row in items], [amount for _, amount in components])
+            self.assertEqual([row["history_label"] for row in items], labels)
+            recorded_histories = [f"RECEBIMENTO {original}" for original in originals]
+            self.assertEqual([row["history"] for row in items], recorded_histories)
+            for row in items:
+                del row["history_label"]
+            label_condominio_histories(result)
+            self.assertEqual([row["history_label"] for row in items], labels)
             export_condominio_to_excel(result, output)
             exported = openpyxl.load_workbook(output, read_only=True)
-            recorded = [row[3] for row in exported["Lançamento"].iter_rows(min_row=4, values_only=True)]
-            self.assertEqual(recorded, [amount for _, amount in components])
-            exported.close()
+            try:
+                recorded = list(exported["Lançamento"].iter_rows(min_row=4, values_only=True))
+                self.assertEqual([row[3] for row in recorded], [amount for _, amount in components])
+                self.assertEqual([row[2] for row in recorded], recorded_histories)
+                self.assertEqual([row[-1] for row in recorded], labels)
+                by_history = {row[3]: (row[5], row[6]) for row in exported["Por histórico"].iter_rows(min_row=2, values_only=True)}
+                self.assertEqual(by_history, {
+                    "Taxa de condomínio": (2, 709.07),
+                    "Consumo de água da área comum": (1, 112.57),
+                    "Energia elétrica da área comum": (1, 82.66),
+                    "Fundo de reserva": (1, 7751.78),
+                })
+            finally:
+                exported.close()
 
     def test_infer_condo_name_from_filename(self):
         self.assertEqual(
@@ -195,7 +225,7 @@ class TestCondominioProcessor(unittest.TestCase):
             wb = openpyxl.load_workbook(out_xlsx)
             self.assertEqual(
                 wb.sheetnames,
-                ["Resumo", "Lançamento", "Philadelphia", "Atlanta", "Não Encontrados (Todos)"],
+                ["Resumo", "Lançamento", "Por histórico", "Philadelphia", "Atlanta", "Não Encontrados (Todos)"],
             )
             ws_lanc = wb["Lançamento"]
             lanc_hists = [ws_lanc.cell(r, 3).value for r in range(4, ws_lanc.max_row + 1)]

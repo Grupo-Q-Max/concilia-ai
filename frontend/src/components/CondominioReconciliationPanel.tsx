@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import {
   AccountingMappingRule,
+  CondominioEncontradoRow,
   CondominioItemResult,
   CondominioProcessResult,
   exportCondominioExcel,
@@ -40,6 +41,64 @@ const fmtMoney = (val: string | number) => {
   const n = Number(val || 0);
   return n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 };
+
+function HistoryBreakdown({ entries }: { entries: CondominioEncontradoRow[] }) {
+  const groups = new Map<string, { date: string; dateLabel: string; label: string; kind: string; count: number; cents: number }>();
+  for (const entry of entries) {
+    const items = entry.consolidated_items?.length ? entry.consolidated_items : [{
+      amount: entry.amount,
+      history: entry.consolidated_history,
+      history_label: entry.consolidated_items_count > 1 ? "Composição sem detalhes" : undefined,
+    }];
+    for (const item of items) {
+      const label = item.history_label || item.history || "Histórico não identificado";
+      const cents = Math.round(item.amount * 100);
+      const kind = cents < 0 ? "Saída" : "Entrada";
+      const normalized = label.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+      const key = JSON.stringify([entry.date, normalized, kind]);
+      const group = groups.get(key) ?? { date: entry.date, dateLabel: entry.date_br, label, kind, count: 0, cents: 0 };
+      group.count += 1;
+      group.cents += cents;
+      groups.set(key, group);
+    }
+  }
+  const rows = Array.from(groups.entries()).sort(([, a], [, b]) => (
+    a.date.localeCompare(b.date) || a.label.localeCompare(b.label, "pt-BR") || a.kind.localeCompare(b.kind)
+  ));
+  return (
+    <section className="overflow-hidden rounded-xl border border-slate-200">
+      <h5 className="border-b border-slate-200 bg-slate-50 px-4 py-3 text-xs font-bold text-slate-900">
+        Composição conciliada por histórico
+      </h5>
+      {rows.length ? (
+        <div className="overflow-x-auto">
+          <table aria-label="Composição conciliada por histórico" className="w-full text-left text-xs">
+            <thead className="bg-slate-50 text-slate-600">
+              <tr>
+                <th scope="col" className="px-4 py-2">Data do extrato</th>
+                <th scope="col" className="px-4 py-2">Histórico resumido</th>
+                <th scope="col" className="px-4 py-2">Tipo</th>
+                <th scope="col" className="px-4 py-2 text-right">Itens</th>
+                <th scope="col" className="px-4 py-2 text-right">Subtotal</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {rows.map(([key, row]) => (
+                <tr key={key}>
+                  <td className="whitespace-nowrap px-4 py-2.5">{row.dateLabel}</td>
+                  <td className="px-4 py-2.5 font-semibold text-slate-900">{row.label}</td>
+                  <td className="px-4 py-2.5">{row.kind}</td>
+                  <td className="px-4 py-2.5 text-right">{row.count}</td>
+                  <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono font-semibold">{fmtMoney(row.cents / 100)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : <p className="p-4 text-xs text-slate-600">A composição por histórico aparece quando há itens conciliados.</p>}
+    </section>
+  );
+}
 
 function inferCondoName(filename: string): string {
   const base = filename.replace(/\.[^/.]+$/, "");
@@ -135,7 +194,7 @@ export default function CondominioReconciliationPanel() {
   const [runsRefresh, setRunsRefresh] = useState(0);
   const [mappingRules, setMappingRules] = useState<AccountingMappingRule[]>([]);
   const [activeTab, setActiveTab] = useState<string>("RESUMO");
-  const [sectionFilter, setSectionFilter] = useState<"ALL" | "FOUND" | "PROPOSALS" | "MISSING">("ALL");
+  const [sectionFilter, setSectionFilter] = useState<"ALL" | "FOUND" | "PROPOSALS" | "MISSING" | "HISTORY">("ALL");
   const [expandedPropId, setExpandedPropId] = useState<string | null>(null);
 
   const handleAddExtratoFiles = (fileList: FileList | File[]) => {
@@ -937,6 +996,14 @@ export default function CondominioReconciliationPanel() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => setSectionFilter("HISTORY")}
+                      aria-pressed={sectionFilter === "HISTORY"}
+                      className={`rounded-md px-2.5 py-1 transition ${sectionFilter === "HISTORY" ? "bg-white text-indigo-700 shadow-2xs" : "text-slate-600"}`}
+                    >
+                      Por histórico
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setSectionFilter("MISSING")}
                       className={`rounded-md px-2.5 py-1 transition ${
                         sectionFilter === "MISSING" ? "bg-white text-rose-700 shadow-2xs" : "text-slate-600"
@@ -946,6 +1013,8 @@ export default function CondominioReconciliationPanel() {
                     </button>
                   </div>
                 </div>
+
+                {sectionFilter === "HISTORY" && <HistoryBreakdown entries={selectedCondo.encontrados} />}
 
                 {/* Seção 0: PROPOSTAS PARA APROVAÇÃO (combinações em outra data) */}
                 {(sectionFilter === "ALL" || sectionFilter === "PROPOSALS") &&
@@ -1038,7 +1107,12 @@ export default function CondominioReconciliationPanel() {
                                       {prop.proposed_items.map((pi, piIdx) => (
                                         <tr key={piIdx}>
                                           <td className="py-1 pr-2 font-mono whitespace-nowrap">{pi.date_br}</td>
-                                          <td className="py-1 px-2 text-slate-700">{pi.history}</td>
+                                          <td className="py-1 px-2 text-slate-700">
+                                            {pi.history_label && pi.history_label !== pi.history && (
+                                              <p className="font-semibold text-slate-900">{pi.history_label}</p>
+                                            )}
+                                            {pi.history}
+                                          </td>
                                           <td className="py-1 pl-2 text-right font-mono font-bold whitespace-nowrap">
                                             {fmtMoney(pi.amount)}
                                           </td>
@@ -1109,7 +1183,12 @@ export default function CondominioReconciliationPanel() {
                                     <ul className="divide-y divide-slate-100">
                                       {row.consolidated_items.map((item, index) => (
                                         <li key={index} className="flex items-start justify-between gap-3 py-1.5">
-                                          <span><span className="mr-2 whitespace-nowrap font-medium">{item.date_br}</span>{item.history}</span>
+                                          <div>
+                                            {item.history_label && item.history_label !== item.history && (
+                                              <p className="font-semibold text-slate-900">{item.history_label}</p>
+                                            )}
+                                            <span className="mr-2 whitespace-nowrap font-medium">{item.date_br}</span>{item.history}
+                                          </div>
                                           <span className="whitespace-nowrap font-mono font-semibold text-slate-800">{fmtMoney(item.amount)}</span>
                                         </li>
                                       ))}
