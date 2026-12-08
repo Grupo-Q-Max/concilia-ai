@@ -5,6 +5,8 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from app.engine.audit_input import normalize
+
 if TYPE_CHECKING:
     from app.engine.audit_documents import BalanceEntry
 
@@ -21,6 +23,72 @@ RULES = {
 }
 
 _RESULT_GROUPS = {"Receitas", "Despesas", "Custos", "Custos e Despesas"}
+_NATURE_LABELS = {"C": "credor", "D": "devedor"}
+_DRE_GROUPS = (
+    ("Deduções da receita", "D", re.compile(r"(?:deducoes?|abatimentos?|devolucoes?|impostos? sobre (?:a )?(?:receitas?|vendas))\b")),
+    ("Custos", "D", re.compile(r"custos?\b")),
+    ("Despesas", "D", re.compile(r"(?:outras? )?despesas?\b")),
+    ("Receitas", "C", re.compile(r"(?:outras? )?(?:receitas?|faturamento|vendas)\b")),
+)
+_DRE_SECTION_LABEL = re.compile(r"(?:custos|despesas|receitas|receita(?: operacional)? bruta|deducoes da receita)")
+_DRE_SUBTOTAL = re.compile(
+    r"^(?:total|subtotal|margem|ebitda|ebit)\b|^receitas?(?: operaciona(?:l|is))? liquidas?\b|"
+    r"^(?:resultado|lucro|prejuizo)(?:$| (?:brut[oa]|liquid[oa]|(?:nao )?operacional|antes|apos|(?:do|no) (?:exercicio|periodo))\b)"
+)
+
+
+def dre_name(description: str) -> str:
+    return re.sub(r"^\(\s*[+\-=]\s*\)\s*", "", normalize(description))
+
+
+def dre_group(name: str) -> tuple[str, str] | None:
+    return next(((label, nature) for label, nature, pattern in _DRE_GROUPS if pattern.match(name)), None)
+
+
+def validate_dre(rows: list[dict], names: list[str]) -> dict:
+    label, suggestion = RULES["natureza"]
+    findings = []
+    checked = unclassified = 0
+    section = None
+    for index, (row, name) in enumerate(zip(rows, names)):
+        own_group = dre_group(name)
+        has_children = index + 1 < len(rows) and rows[index + 1]["_indent"] > row["_indent"]
+        amount = row["_nature_amount"]
+        row.update(nature=None, expected_nature=None, group=None)
+
+        if _DRE_SUBTOTAL.match(name):
+            section = None
+            continue
+        if has_children or amount is None or _DRE_SECTION_LABEL.fullmatch(name):
+            if own_group or not has_children:
+                section = own_group
+            continue
+
+        group = section or own_group
+        if group is None:
+            unclassified += 1
+            continue
+        group_name, expected = group
+        actual = "D" if amount < 0 else "C" if amount > 0 else None
+        row.update(nature=actual, expected_nature=expected, group=group_name)
+        checked += 1
+        if actual and actual != expected:
+            sign = "negativo" if actual == "D" else "positivo"
+            findings.append({
+                "rule_id": "natureza", "rule": label, "severity": "atencao",
+                "account": row["description"], "source": row["source"], "amount": amount,
+                "detail": (f"Saldo {sign} ({_NATURE_LABELS[actual]}) em {group_name}. "
+                           f"Esperava-se saldo {_NATURE_LABELS[expected]}."),
+                "suggestion": suggestion,
+            })
+
+    detail = f"{checked} conta(s) analítica(s) conferida(s)." if checked else "A conferência exige saldos analíticos em grupos identificados."
+    if unclassified:
+        detail += f" {unclassified} saldo(s) sem grupo identificado."
+    audit = build_audit_result({"natureza": RULES["natureza"]}, findings, {"natureza": detail})
+    if not checked:
+        audit["severity"] = audit["checks"][0]["severity"] = "atencao"
+    return audit
 
 
 def format_audit_amount(value: Decimal) -> str:
@@ -84,8 +152,7 @@ def validate_balance(
         if cls in synthetic_classes:
             row.update(status="sintetica", expected_nature=None, reason=None)
         elif cls and (row["status"] == "divergente" or (row["status"] == "indefinido" and row["group"])):
-            nature = {"C": "credor", "D": "devedor"}
-            detail = (f"Saldo {nature[row['nature']]} em grupo de saldo {nature[row['expected_nature']]}."
+            detail = (f"Saldo {_NATURE_LABELS[row['nature']]} em grupo de saldo {_NATURE_LABELS[row['expected_nature']]}."
                       if row["status"] == "divergente" else row["reason"])
             if row["status"] == "divergente" and row["description"].startswith("(-)"):
                 detail += " A descrição indica uma possível conta redutora."

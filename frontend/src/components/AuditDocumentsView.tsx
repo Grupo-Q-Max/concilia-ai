@@ -206,6 +206,7 @@ function AuditReport({ filename, report }: { filename: string; report: Accountin
     return (
       <div className="space-y-3">
         <AuditTotals totals={report.totals} title="Totais da DRE" />
+        {report.audit && <ValidationReport filename={filename} title={report.title || title} audit={report.audit} />}
         <section className="rounded-xl border border-slate-200">
         <h3 className="border-b border-slate-200 px-4 py-3 text-sm font-semibold text-slate-900">{title}</h3>
         <div className="overflow-x-auto">
@@ -215,6 +216,8 @@ function AuditReport({ filename, report }: { filename: string; report: Accountin
                 <th scope="col" className={headingCell}>Descrição</th>
                 <th scope="col" className={`${headingCell} text-right`}>Saldo</th>
                 <th scope="col" className={`${headingCell} text-right`}>Total</th>
+                <th scope="col" className={headingCell}>Natureza</th>
+                <th scope="col" className={headingCell}>Esperada</th>
                 <th scope="col" className={headingCell}>Origem</th>
               </tr>
             </thead>
@@ -224,6 +227,10 @@ function AuditReport({ filename, report }: { filename: string; report: Accountin
                   <td className="min-w-48 px-4 py-3">{row.description}</td>
                   <td className={amountCell}>{formatAmount(row.balance)}</td>
                   <td className={amountCell}>{formatAmount(row.total)}</td>
+                  <td className={row.nature && row.nature !== row.expected_nature ? "px-4 py-3 font-semibold text-amber-800" : "px-4 py-3"}>
+                    {row.nature ? natureLabel[row.nature] : "—"}
+                  </td>
+                  <td className="px-4 py-3">{row.expected_nature ? natureLabel[row.expected_nature] : "—"}</td>
                   <td className="whitespace-nowrap px-4 py-3 text-xs font-normal text-slate-500">{[report.title, row.source].filter(Boolean).join(" · ")}</td>
                 </tr>
               ))}
