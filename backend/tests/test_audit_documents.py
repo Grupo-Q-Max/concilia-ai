@@ -69,6 +69,59 @@ class AuditDocumentsTest(TestCase):
         self.assertEqual(totals["Custos"], -50)
         self.assertEqual(totals["Resultado do exercício"], 50)
 
+    def test_dre_balance_nature_uses_signed_details_and_skips_totals(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "dre.xlsx"
+            write_workbook(path, "D.R.E.", [
+                ["Descrição", None, "Saldo", "D/C", "Total"],
+                ["Receita bruta", None, -50, None, 150],
+                [None, "Venda regular", 150],
+                [None, "Receita com saldo devedor", -20],
+                [None, "Receita com indicador credor", -12, "C"],
+                [None, "Receita com saldo zero", 0],
+                ["(-) Deduções da receita"],
+                [None, "ISS", -5],
+                ["Receita líquida", None, -100],
+                ["Custos", None, 15],
+                [None, "Custo com saldo credor", 8],
+                [None, "Custo com indicador devedor", "12,00D"],
+                ["Resultado bruto", None, -110],
+                ["Despesas financeiras", None, None, None, -2],
+                [None, "Tarifas regulares", "(2,00)"],
+                [None, "Despesa com saldo credor", "15,00C"],
+                ["Resultado antes do IR", None, -90],
+                [None, "Ajuste sem grupo", 5],
+            ])
+            report = audit_document(path)["reports"][0]
+
+        audit = report["audit"]
+        self.assertEqual(audit["severity"], "atencao")
+        self.assertEqual(audit["checks"][0]["id"], "natureza")
+        findings = audit["findings"]
+        self.assertEqual(
+            [(row["account"], row["amount"]) for row in findings],
+            [("Receita com saldo devedor", -20), ("Custo com saldo credor", 8), ("Despesa com saldo credor", 15)],
+        )
+        rows = {row["description"]: row for row in report["rows"]}
+        self.assertEqual((rows["Venda regular"]["nature"], rows["ISS"]["nature"]), ("C", "D"))
+        self.assertEqual(rows["Receita com indicador credor"]["balance"], 12)
+        self.assertEqual(rows["Custo com indicador devedor"]["balance"], -12)
+        for name in ("Receita bruta", "Receita líquida", "Custos", "Resultado bruto", "Ajuste sem grupo"):
+            self.assertIsNone(rows[name]["expected_nature"])
+
+    def test_dre_with_only_totals_cannot_report_nature_as_ok(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "dre.xlsx"
+            write_workbook(path, "D.R.E.", [
+                ["Descrição", "Saldo", "Total"],
+                ["Despesas operacionais", None, 100],
+                ["Resultado do exercício", None, -100],
+            ])
+            report = audit_document(path)["reports"][0]
+
+        self.assertEqual(report["audit"]["checks"][0]["severity"], "atencao")
+        self.assertEqual(report["audit"]["findings"], [])
+
     def test_balanced_trial_balance_includes_open_result_once(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "balancete.xlsx"

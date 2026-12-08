@@ -12,7 +12,7 @@ from pdfplumber.utils import extract_words
 from app.engine.audit_input import AuditDocumentError, cell_at as _cell, normalize as _normalize, read_amount as _amount
 from app.engine.audit_ledger import LedgerReader, read_ledger_pdf_page, read_ledger_sheet
 from app.engine.audit_ledger_rules import audit_ledger
-from app.engine.audit_rules import validate_balance
+from app.engine.audit_rules import dre_group, dre_name, validate_balance, validate_dre
 from app.engine.balance_sheet_parser import (
     _apply_dc_indicator,
     _clean_code,
@@ -156,8 +156,28 @@ def _audit_balance(entries: list[BalanceEntry], title: str, kind: str, chart: di
     return {"kind": kind, "title": title, "rows": rows, "audit": audit, "totals": totals}
 
 
-def _dre_line(description: str, balance: Any, total: Any, source: str) -> dict:
-    return {"description": description, "balance": _amount(balance), "total": _amount(total), "source": source}
+def _dre_amount(value: Any, indicator: Any = None) -> Decimal | None:
+    amount = _amount(value)
+    if amount is None:
+        return None
+    explicit = _normalize(indicator)
+    if explicit not in {"d", "db", "deb", "devedor", "c", "cr", "cred", "credor"}:
+        suffix = re.search(r"(?<=[\d)])\s*([DC])(?:[BR])?$", str(value).strip(), re.I)
+        if suffix is None:
+            return amount
+        explicit = suffix[1]
+    # The statement presents debits as deductions and credits as additions.
+    return -_apply_dc_indicator(amount, explicit)
+
+
+def _dre_line(description: str, balance: Any, total: Any, source: str, *,
+              indent: int, balance_column: bool = True, indicator: Any = None) -> dict:
+    saldo = _dre_amount(balance, indicator if balance_column else None)
+    total_amount = _dre_amount(total, indicator if not balance_column else None)
+    return {
+        "description": description, "balance": saldo, "total": total_amount, "source": source,
+        "_indent": indent, "_nature_amount": saldo if balance_column else total_amount,
+    }
 
 
 def _dre_report(title: str, rows: list[dict]) -> dict:
@@ -174,7 +194,7 @@ def _dre_report(title: str, rows: list[dict]) -> dict:
         ("Resultado operacional", r"(?:lucro|prejuizo|resultado) operacional"),
         ("Resultado do exercício", r"(?:lucro|prejuizo|resultado)(?: liquido)? (?:do|no) (?:exercicio|periodo)|resultado liquido"),
     )
-    names = [re.sub(r"^\([+\-=]\)\s*", "", _normalize(row["description"])) for row in rows]
+    names = [dre_name(row["description"]) for row in rows]
     totals = []
     for label, pattern in named_totals:
         matches = [index for index, name in enumerate(names) if re.fullmatch(pattern, name)]
@@ -192,7 +212,11 @@ def _dre_report(title: str, rows: list[dict]) -> dict:
                 values.add(sum(details, Decimal(0)))
         if len(values) == 1:
             totals.append({"label": label, "value": values.pop()})
-    return {"kind": "dre", "title": title, "rows": rows, "totals": totals}
+    audit = validate_dre(rows, names)
+    for row in rows:
+        row.pop("_indent")
+        row.pop("_nature_amount")
+    return {"kind": "dre", "title": title, "rows": rows, "audit": audit, "totals": totals}
 
 
 def _sheet_reports(path: Path, chart: dict[str, str] | None) -> list[dict]:
@@ -264,14 +288,23 @@ def _sheet_dre(rows: list[list], header: int, columns: list[str]) -> list[dict]:
     description = columns.index("descricao")
     balance = columns.index("saldo") if "saldo" in columns else None
     total = columns.index("total") if "total" in columns else None
-    amount_columns = [column for column in (balance, total) if column is not None]
+    first_amount = min(column for column in (balance, total) if column is not None)
+    indicator = next((i for i, label in enumerate(columns) if label in {"d/c", "d / c", "dc", "natureza"}), None)
     entries = []
     for index, row in enumerate(rows[header + 1:], header + 2):
-        label = " ".join(str(cell).strip() for cell in row[description:min(amount_columns)] if _normalize(cell))
+        labels = [(i, str(cell)) for i, cell in enumerate(row[description:first_amount]) if _normalize(cell)]
+        if not labels:
+            continue
+        label = " ".join(value.strip() for _, value in labels)
         if _end_of_table(label):
             break
-        entry = _dre_line(label, _cell(row, balance), _cell(row, total), f"Linha {index}")
-        if label and (_group(label) or entry["balance"] is not None or entry["total"] is not None):
+        column, first_label = labels[0]
+        indent = 100 * column + len(first_label) - len(first_label.lstrip())
+        entry = _dre_line(
+            label, _cell(row, balance), _cell(row, total), f"Linha {index}",
+            indent=indent, balance_column=balance is not None, indicator=_cell(row, indicator),
+        )
+        if dre_group(dre_name(label)) or entry["balance"] is not None or entry["total"] is not None:
             entries.append(entry)
     return entries
 
@@ -357,16 +390,21 @@ def _pdf_dre(lines: list[dict], header: dict, source: str) -> list[dict]:
         if _end_of_table(line["text"]):
             break
         description, balance, totals = [], [], []
+        origin = None
         for word in extract_words(line["chars"], x_tolerance=1.5):
             if word["x1"] > saldo["x1"] + half_gap:
                 totals.append(word["text"])
             elif word["x1"] > saldo["x1"] - half_gap:
                 balance.append(word["text"])
             else:
+                if origin is None:
+                    origin = word["x0"]
                 description.append(word["text"])
+        if origin is None:
+            continue
         label = " ".join(description)
-        entry = _dre_line(label, " ".join(balance), " ".join(totals), source)
-        if label and (_group(label) or entry["balance"] is not None or entry["total"] is not None):
+        entry = _dre_line(label, " ".join(balance), " ".join(totals), source, indent=round(origin / 3))
+        if dre_group(dre_name(label)) or entry["balance"] is not None or entry["total"] is not None:
             entries.append(entry)
     return entries
 

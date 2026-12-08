@@ -1711,7 +1711,13 @@ export interface AuditTotal {
 export type AccountingAuditReport =
   | { kind: "balancete" | "balanco"; title: string; rows: AuditBalanceLine[]; audit: AuditValidation; totals?: AuditTotal[] }
   | { kind: "razao"; title: string; rows: AuditLedgerLine[]; audit: AuditValidation }
-  | { kind: "dre"; title: string; rows: (AuditReportLine & { total: number | null })[]; totals?: AuditTotal[] };
+  | {
+      kind: "dre";
+      title: string;
+      rows: (AuditReportLine & Pick<AuditBalanceLine, "group" | "nature" | "expected_nature"> & { total: number | null })[];
+      audit?: AuditValidation;
+      totals?: AuditTotal[];
+    };
 
 export async function uploadAuditDocument(file: File, chart: File | null): Promise<{ reports: AccountingAuditReport[] }> {
   const form = new FormData();
