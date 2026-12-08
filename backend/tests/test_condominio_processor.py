@@ -440,6 +440,85 @@ class TestCondominioProcessor(unittest.TestCase):
             self.assertIn("Aprovado", approved_row[5])
             wb.close()
 
+    def test_day08_multi_boleto_collection_with_duplicate_unit_amounts_and_noise(self):
+        with tempfile.TemporaryDirectory() as directory:
+            consolidated = os.path.join(directory, "consolidado.xlsx")
+            statement = os.path.join(directory, "10_2026 extratos cc e invest. cond. geral.xlsx")
+            output = os.path.join(directory, "resultado.xlsx")
+
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.append(["HISTÓRICO", "DATA", "DÉBITO", "CRÉDITO"])
+            # Exact Day 08 rows: Boleto 1072363 (9 rows = 2595.45) + Boleto 1072364 (3 rows = 868.03) = 3463.48
+            day08_expected = [
+                ("Boleto: 1072363 / Taxa Condominio - Geral-Ref. Outubro/2026 - Unidade: Condomínio América Business Park / E-505- Obs: Cota Condomínio Geral Ref. Outubro/2026 / Pagador: Banco Santander (Brasil) S.A.", 678.05),
+                ("Boleto: 1072363 / Taxa Condominio - Geral-Ref. Outubro/2026 - Unidade: Condomínio América Business Park / E-506- Obs: Cota Condomínio Geral Ref. Outubro/2026 / Pagador: Banco Santander (Brasil) S.A.", 674.65),
+                ("Boleto: 1072363 / Taxa Condominio - Geral-Ref. Outubro/2026 - Unidade: Condomínio América Business Park / E-507- Obs: Cota Condomínio Geral Ref. Outubro/2026 / Pagador: Banco Santander (Brasil) S.A.", 674.65),
+                ("Boleto: 1072363 / Utilidades / Consumo Água/saneamento Cond Geral-Utilidades - Consumo de água área comum - Unidade: Condomínio América Business Park / E-505- Obs: Cota Condomínio Geral Ref. Outubro/2026 / Pagador: Banco Santander (Brasil) S.A.", 109.55),
+                ("Boleto: 1072363 / Utilidades / Consumo Água/saneamento Cond Geral-Utilidades - Consumo de água área comum - Unidade: Condomínio América Business Park / E-506- Obs: Cota Condomínio Geral Ref. Outubro/2026 / Pagador: Banco Santander (Brasil) S.A.", 109.01),
+                ("Boleto: 1072363 / Utilidades / Consumo Água/saneamento Cond Geral-Utilidades - Consumo de água área comum - Unidade: Condomínio América Business Park / E-507- Obs: Cota Condomínio Geral Ref. Outubro/2026 / Pagador: Banco Santander (Brasil) S.A.", 109.01),
+                ("Boleto: 1072363 / Utilidades / Consumo energia elétrica Cond Geral-Utilidades - Energia elétrica área comum - Unidade: Condomínio América Business Park / E-505- Obs: Cota Condomínio Geral Ref. Outubro/2026 / Pagador: Banco Santander (Brasil) S.A.", 80.43),
+                ("Boleto: 1072363 / Utilidades / Consumo energia elétrica Cond Geral-Utilidades - Energia elétrica área comum - Unidade: Condomínio América Business Park / E-506- Obs: Cota Condomínio Geral Ref. Outubro/2026 / Pagador: Banco Santander (Brasil) S.A.", 80.05),
+                ("Boleto: 1072363 / Utilidades / Consumo energia elétrica Cond Geral-Utilidades - Energia elétrica área comum - Unidade: Condomínio América Business Park / E-507- Obs: Cota Condomínio Geral Ref. Outubro/2026 / Pagador: Banco Santander (Brasil) S.A.", 80.05),
+                ("Boleto: 1072364 / Taxa Condominio - Geral-Ref. Outubro/2026 - Unidade: Condomínio América Business Park / E-508- Obs: Cota Condomínio Geral Ref. Outubro/2026 / Pagador: Banco Santander (Brasil) S.A.", 678.04),
+                ("Boleto: 1072364 / Utilidades / Consumo Água/saneamento Cond Geral-Utilidades - Consumo de água área comum - Unidade: Condomínio América Business Park / E-508- Obs: Cota Condomínio Geral Ref. Outubro/2026 / Pagador: Banco Santander (Brasil) S.A.", 109.55),
+                ("Boleto: 1072364 / Utilidades / Consumo energia elétrica Cond Geral-Utilidades - Energia elétrica área comum - Unidade: Condomínio América Business Park / E-508- Obs: Cota Condomínio Geral Ref. Outubro/2026 / Pagador: Banco Santander (Brasil) S.A.", 80.44),
+            ]
+            for hist, amt in day08_expected:
+                ws.append([hist, date(2026, 10, 8), amt, 0])
+            # Extra same-day Boleto with identical unit amounts (674.65 / 109.01 / 80.05) that would make row-level matching ambiguous
+            ws.append(["Boleto: 1072365 / Taxa Condominio - Geral-Ref. Outubro/2026 - Unidade: Condomínio América Business Park / E-509", date(2026, 10, 8), 674.65, 0])
+            ws.append(["Boleto: 1072365 / Utilidades / Consumo Água/saneamento Cond Geral-Utilidades - Consumo de água área comum - Unidade: Condomínio América Business Park / E-509", date(2026, 10, 8), 109.01, 0])
+            ws.append(["Boleto: 1072365 / Utilidades / Consumo energia elétrica Cond Geral-Utilidades - Energia elétrica área comum - Unidade: Condomínio América Business Park / E-509", date(2026, 10, 8), 80.05, 0])
+            wb.save(consolidated)
+
+            _make_extrato_xlsx(
+                statement,
+                [
+                    ("08/10/2026", "Mov Tít Cob Disp 08/10S", 3463.48),
+                    ("08/10/2026", "Tar/Custas Cobrança", -9.84),
+                    ("08/10/2026", "Res Aplic Aut Mais", 101002.86),
+                    ("08/10/2026", "Rend Pago Aplic Aut Mais", 17.59),
+                ],
+            )
+
+            res = process_condominio_reconciliation(
+                consolidated,
+                "consolidado.xlsx",
+                [(statement, "10_2026 extratos cc e invest. cond. geral.xlsx", None)],
+            )
+            condo = res["condominios"][0]
+            self.assertEqual(condo["summary"]["encontrados_count"], 1)
+            self.assertEqual(condo["summary"]["nao_encontrados_count"], 0)
+            self.assertEqual(condo["summary"]["rendimentos_count"], 3)
+            match = condo["encontrados"][0]
+            self.assertEqual(match["amount"], 3463.48)
+            self.assertEqual(match["consolidated_items_count"], 12)
+            self.assertEqual(round(sum(i["amount"] for i in match["consolidated_items"]), 2), 3463.48)
+
+            export_condominio_to_excel(res, output)
+            exported = openpyxl.load_workbook(output, read_only=True)
+            try:
+                lanc_found = [
+                    r for r in exported["Lançamento"].iter_rows(min_row=4, values_only=True)
+                    if r[4] == "ENCONTRADO"
+                ]
+                self.assertEqual(len(lanc_found), 12)
+                by_history = {
+                    r[3]: (r[5], round(float(r[6]), 2))
+                    for r in exported["Por histórico"].iter_rows(min_row=2, values_only=True)
+                }
+                self.assertEqual(
+                    by_history,
+                    {
+                        "Taxa de condomínio": (4, 2705.39),
+                        "Consumo de água da área comum": (4, 437.12),
+                        "Energia elétrica da área comum": (4, 320.97),
+                    },
+                )
+            finally:
+                exported.close()
+
 
 if __name__ == "__main__":
     unittest.main()

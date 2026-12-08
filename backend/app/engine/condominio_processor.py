@@ -46,7 +46,10 @@ from app.engine.elyon_processor import (
 _BOLETO_RE = re.compile(r"boleto:\s*(\d+)", re.IGNORECASE)
 _CUSTAS_RE = re.compile(r"\btar\.?\s*[/.-]?\s*custas\b|\bcustas cobranca\b")
 _CUSTAS_HISTORY = "PAGAMENTO Tar/Custas Cobrança"
-_DAILY_COLLECTION = re.compile(r"\bmov(?:imento)?\.?\s+tit(?:ulos?)?\.?\s+cob(?:r(?:ancas?)?)?\.?\s+disp", re.I)
+_DAILY_COLLECTION = re.compile(
+    r"\bmov(?:imento)?(?:\.\s*|\s+)tit(?:ulos?)?(?:\.\s*|\s+)cob(?:r(?:ancas?)?)?(?:\.\s*|\s+)disp",
+    re.I,
+)
 _GENERAL_STATEMENT_WORDS = {
     "geral", "consolidado", "consolidada", "extrato", "bancario", "bancaria",
     "conta", "corrente", "movimentacao", "cobranca", "recebimentos", "investimentos", "invest", "com",
@@ -200,6 +203,79 @@ def _found_receipts(transaction, indices, rows, amounts, label):
 def _unit_name(history):
     match = _UNIT.search(_norm_text(history))
     return match[1].strip() if match else ""
+
+
+def _select_daily_collection_items(
+    target: int,
+    candidates: List[int],
+    cons_rows: List[Dict[str, Any]],
+    cons_cents: List[int],
+) -> Tuple[List[int], Optional[str]]:
+    """Select the unique same-day receipt composition matching `target` (in cents).
+
+    Groups candidate rows by Boleto first so multi-boleto daily credits (e.g.
+    `Mov Tít Cob Disp 08/10S` covering Boletos 1072363 + 1072364) resolve without
+    combinatorial explosion or duplicate-line-amount ambiguity, falling back to
+    individual-row matching when needed.
+    """
+    eligible = [idx for idx in candidates if cons_cents[idx] <= target]
+    if not eligible:
+        return [], "Nenhuma composição de recebimentos do mesmo dia confere com o crédito."
+
+    amounts = [cons_cents[idx] for idx in eligible]
+    if sum(amounts) == target:
+        return eligible, None
+
+    # 1. Try atomic Boleto-level grouping (each Boleto is paid as a whole)
+    boleto_order: List[Tuple[str, str]] = []
+    boleto_buckets: Dict[Tuple[str, str], List[int]] = {}
+    ungrouped: List[List[int]] = []
+    for idx in eligible:
+        m = _BOLETO_RE.search(cons_rows[idx].get("history") or "")
+        if m:
+            bkey = (m.group(1), _unit_name(cons_rows[idx].get("history") or ""))
+            if bkey not in boleto_buckets:
+                boleto_buckets[bkey] = []
+                boleto_order.append(bkey)
+            boleto_buckets[bkey].append(idx)
+        else:
+            ungrouped.append([idx])
+
+    units: List[Tuple[List[int], int]] = []
+    for bkey in boleto_order:
+        idxs = boleto_buckets[bkey]
+        u_cents = sum(cons_cents[i] for i in idxs)
+        if u_cents <= target:
+            units.append((idxs, u_cents))
+    for idxs in ungrouped:
+        u_cents = cons_cents[idxs[0]]
+        if u_cents <= target:
+            units.append((idxs, u_cents))
+
+    boleto_issue: Optional[str] = None
+    if units and len(units) < len(eligible):
+        unit_amounts = [u_cents for _, u_cents in units]
+        if sum(unit_amounts) == target:
+            return [i for idxs, _ in units for i in idxs], None
+        exact_units = [idxs for idxs, u_cents in units if u_cents == target]
+        if len(exact_units) == 1:
+            return exact_units[0], None
+        if len(unit_amounts) > 1:
+            positions, _rem, boleto_issue = unique_group(target, unit_amounts, GROUP_WORK_BUDGET)
+            if positions:
+                return [i for pos in positions for i in units[pos][0]], None
+
+    # 2. Fallback: individual-row unique combination (per-lot budget, never starved by earlier days)
+    if len(amounts) > 1:
+        positions, _rem, issue = unique_group(target, amounts, GROUP_WORK_BUDGET)
+        if positions:
+            return [eligible[pos] for pos in positions], None
+        if issue:
+            return [], f"Composição do mesmo dia pendente: {issue}."
+
+    if boleto_issue:
+        return [], f"Composição do mesmo dia pendente: {boleto_issue}."
+    return [], "Nenhuma composição de recebimentos do mesmo dia confere com o crédito."
 
 
 def _daily_candidates(indices, condo_name, rows, single_statement):
@@ -562,7 +638,6 @@ def process_condominio_reconciliation(
     # Finish automatic matches in every statement before reserving rows for proposals.
     proposed_indices: Set[int] = set()
     prop_seq = 0
-    budget = GROUP_WORK_BUDGET
     lot_failures = {}
     for condo, pending in pending_statements:
         lot_counts = Counter((tx["date"], tx["amount"]) for tx in pending if _collection_lot(tx))
@@ -574,20 +649,12 @@ def process_condominio_reconciliation(
                 [index for index in positive_by_date.get(tx["date"], ()) if index not in claimed_indices],
                 condo["name"], cons_rows, len(condominios_out) == 1,
             )
-            candidates = [index for index in candidates if cons_cents[index] <= target]
-            amounts = [cons_cents[index] for index in candidates]
-            reason = "Nenhuma composição de recebimentos do mesmo dia confere com o crédito."
-            selected = []
+            selected: List[int] = []
+            reason: Optional[str] = None
             if lot_counts[tx["date"], tx["amount"]] > 1:
                 reason = "Existem créditos de cobrança com a mesma data e valor. A composição precisa ser conferida."
-            elif amounts and sum(amounts) == target:
-                selected = candidates
-            elif len(amounts) > 1 and budget > 0:
-                positions, budget, issue = unique_group(target, amounts, budget)
-                if positions:
-                    selected = [candidates[position] for position in positions]
-                elif issue:
-                    reason = f"Composição do mesmo dia pendente: {issue}."
+            else:
+                selected, reason = _select_daily_collection_items(target, candidates, cons_rows, cons_cents)
             if selected:
                 claimed_indices.update(selected)
                 condo["encontrados"].append(_found_receipts(
