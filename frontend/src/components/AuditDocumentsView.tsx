@@ -18,6 +18,7 @@ const statusLabel = {
   divergente: "Natureza divergente",
   zerado: "Saldo zerado",
   indefinido: "Conferência manual",
+  sintetica: "Conta sintética",
 };
 const natureLabel = { D: "Devedor", C: "Credor" };
 const severityStyles = {
@@ -233,7 +234,7 @@ function AuditReport({ filename, report }: { filename: string; report: Accountin
   }
 
   const rows = report.rows;
-  const needsReview = rows.filter((row) => row.status === "divergente" || row.status === "indefinido");
+  const needsReview = rows.filter((row) => row.classification && (row.status === "divergente" || row.status === "indefinido"));
   const sameHierarchy = rows.filter((row) => row.hierarchy_note);
   const visibleRows = accountFilter === "hierarchy" ? sameHierarchy : accountFilter === "review" && needsReview.length ? needsReview : rows;
 

@@ -1669,7 +1669,7 @@ export interface AuditBalanceLine extends AuditReportLine {
   group: string | null;
   nature: "D" | "C" | null;
   expected_nature: "D" | "C" | null;
-  status: "regular" | "divergente" | "zerado" | "indefinido";
+  status: "regular" | "divergente" | "zerado" | "indefinido" | "sintetica";
   reason: string | null;
   hierarchy_note?: string;
 }
