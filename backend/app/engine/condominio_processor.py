@@ -46,7 +46,11 @@ from app.engine.elyon_processor import (
 _BOLETO_RE = re.compile(r"boleto:\s*(\d+)", re.IGNORECASE)
 _CUSTAS_RE = re.compile(r"\btar\.?\s*[/.-]?\s*custas\b|\bcustas cobranca\b")
 _CUSTAS_HISTORY = "PAGAMENTO Tar/Custas Cobrança"
-_DAILY_COLLECTION = re.compile(r"\bmov(?:imento)?\s+tit(?:ulos?)?\.?\s+cob(?:ranca)?\.?\s+disp", re.I)
+_DAILY_COLLECTION = re.compile(r"\bmov(?:imento)?\.?\s+tit(?:ulos?)?\.?\s+cob(?:r(?:ancas?)?)?\.?\s+disp", re.I)
+_GENERAL_STATEMENT_WORDS = {
+    "geral", "consolidado", "consolidada", "extrato", "bancario", "bancaria",
+    "conta", "corrente", "movimentacao", "cobranca", "recebimentos", "investimentos", "invest", "com",
+}
 _UNIT = re.compile(r"\bunidade\s*:\s*([^/]+)", re.I)
 _HISTORY_METADATA = re.compile(r"\b(?:unidade|obs\.?|observaç(?:ão|ões)|pagador|competência)\s*:\s*|\bref(?:\.|erência\b)", re.I)
 _HISTORY_BOLETO = re.compile(r"^(?:recebimento\s+)?boleto\s*:\s*\d+\s*/?\s*", re.I)
@@ -200,6 +204,9 @@ def _unit_name(history):
 
 def _daily_candidates(indices, condo_name, rows, single_statement):
     tokens = set(_condo_tokens(condo_name))
+    if single_statement and tokens and tokens <= _GENERAL_STATEMENT_WORDS:
+        return indices
+
     named, unnamed = [], []
     for index in indices:
         history = rows[index]["history"]
@@ -562,12 +569,13 @@ def process_condominio_reconciliation(
         for tx in pending:
             if not _collection_lot(tx):
                 continue
+            target = round(tx["amount"] * 100)
             candidates = _daily_candidates(
                 [index for index in positive_by_date.get(tx["date"], ()) if index not in claimed_indices],
                 condo["name"], cons_rows, len(condominios_out) == 1,
             )
+            candidates = [index for index in candidates if cons_cents[index] <= target]
             amounts = [cons_cents[index] for index in candidates]
-            target = round(tx["amount"] * 100)
             reason = "Nenhuma composição de recebimentos do mesmo dia confere com o crédito."
             selected = []
             if lot_counts[tx["date"], tx["amount"]] > 1:
