@@ -243,6 +243,19 @@ def _ensure_schema_unlocked(conn):
         pass
 
     is_mysql_conn = conn.__class__.__name__ == "MySQLConnection"
+    audit_text = "LONGTEXT" if is_mysql_conn else "TEXT"
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS audit_document_runs (
+            id VARCHAR(36) PRIMARY KEY,
+            user_id VARCHAR(255) NOT NULL,
+            filename VARCHAR(255) NOT NULL,
+            chart_filename VARCHAR(255),
+            created_at VARCHAR(20) NOT NULL,
+            expires_at VARCHAR(20) NOT NULL,
+            reports_json {audit_text} NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+    """)
 
     if is_mysql_conn:
         # Fast, lock-free schema introspection on MySQL so we NEVER run redundant ALTER TABLE
@@ -305,6 +318,8 @@ def _ensure_schema_unlocked(conn):
             ("idx_jobs_user_created", "CREATE INDEX idx_jobs_user_created ON jobs(user_id, created_at)"),
             ("idx_bank_rec_user", "CREATE INDEX idx_bank_rec_user ON bank_reconciliations(user_id, created_at)"),
             ("idx_bs_maps_user_expires", "CREATE INDEX idx_bs_maps_user_expires ON balance_sheet_maps(user_id, expires_at)"),
+            ("idx_audit_runs_user_created", "CREATE INDEX idx_audit_runs_user_created ON audit_document_runs(user_id, created_at)"),
+            ("idx_audit_runs_expires", "CREATE INDEX idx_audit_runs_expires ON audit_document_runs(expires_at)"),
             ("idx_trans_job_status", "CREATE INDEX idx_trans_job_status ON transactions(job_id, status)"),
             ("idx_trans_job_date", "CREATE INDEX idx_trans_job_date ON transactions(job_id, trans_date)"),
             ("idx_rec_job_status", "CREATE INDEX idx_rec_job_status ON reconciliations(job_id, status)"),
@@ -334,6 +349,8 @@ def _ensure_schema_unlocked(conn):
             "CREATE INDEX idx_jobs_user_created ON jobs(user_id, created_at)",
             "CREATE INDEX idx_bank_rec_user ON bank_reconciliations(user_id, created_at)",
             "CREATE INDEX idx_bs_maps_user_expires ON balance_sheet_maps(user_id, expires_at)",
+            "CREATE INDEX idx_audit_runs_user_created ON audit_document_runs(user_id, created_at)",
+            "CREATE INDEX idx_audit_runs_expires ON audit_document_runs(expires_at)",
             "CREATE INDEX idx_trans_job_status ON transactions(job_id, status)",
             "CREATE INDEX idx_trans_job_date ON transactions(job_id, trans_date)",
             "CREATE INDEX idx_rec_job_status ON reconciliations(job_id, status)"

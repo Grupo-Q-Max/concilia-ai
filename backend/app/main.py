@@ -2,8 +2,11 @@
 CONCILIA AI - FastAPI Main Application & Static Frontend Server
 Serves both the REST API and the pre-compiled Next.js frontend.
 """
+import asyncio
+import logging
 import os
 import sys
+from contextlib import suppress
 from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,6 +16,7 @@ from fastapi.responses import FileResponse
 
 from app.database import init_db
 from app.api.routes import router
+from app.api.audit_history_routes import purge_audit_history, router as audit_history_router
 from app.api.payroll_routes import router as payroll_router
 from app.api.companies_extras_routes import router as companies_extras_router
 from app.api.activity_routes import (
@@ -87,6 +91,28 @@ def startup_event():
     threading.Thread(target=_bg_init_db, daemon=True).start()
 
 
+async def _maintain_audit_history():
+    while True:
+        try:
+            await asyncio.to_thread(purge_audit_history)
+        except Exception as error:
+            logging.getLogger(__name__).warning("Audit history cleanup failed (%s).", type(error).__name__)
+        await asyncio.sleep(15 * 60)
+
+
+@app.on_event("startup")
+async def start_audit_history_cleanup():
+    app.state.audit_history_cleanup = asyncio.create_task(_maintain_audit_history())
+
+
+@app.on_event("shutdown")
+async def stop_audit_history_cleanup():
+    task = app.state.audit_history_cleanup
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+
 @app.get("/api/health")
 def health_check():
     from app.database import get_connection
@@ -126,6 +152,7 @@ def health_check():
 
 # Include REST API routers
 app.include_router(router)
+app.include_router(audit_history_router, prefix="/api")
 app.include_router(payroll_router, prefix="/api")
 app.include_router(companies_extras_router)
 app.include_router(activity_router)

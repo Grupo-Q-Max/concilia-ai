@@ -4635,15 +4635,17 @@ async def bank_company_maria_do_bolo_export_excel_endpoint(
 def audit_document_endpoint(
     file: UploadFile = File(...),
     chart: Optional[UploadFile] = File(None),
+    save_history: bool = Form(False),
     authorization: Optional[str] = Header(None),
 ):
     from tempfile import TemporaryDirectory
 
+    from app.api.audit_history_routes import record_audit
     from app.auth import get_current_user
     from app.engine.audit_documents import AUDIT_EXTENSIONS, AuditDocumentError, audit_document
     from app.operations_security_v5 import validate_uploaded_file_v5
 
-    get_current_user(authorization)
+    user = get_current_user(authorization)
     if Path(file.filename or "").suffix.lower() not in AUDIT_EXTENSIONS:
         raise HTTPException(400, "Envie um arquivo PDF ou Excel (.xls ou .xlsx).")
     upload = validate_uploaded_file_v5(file, allowed=AUDIT_EXTENSIONS)
@@ -4664,11 +4666,15 @@ def audit_document_endpoint(
             with chart_path.open("wb") as target:
                 shutil.copyfileobj(chart.file, target)
         try:
-            return audit_document(path, chart_path)
+            result = audit_document(path, chart_path)
         except AuditDocumentError as exc:
             raise HTTPException(422, str(exc)) from exc
         except Exception as exc:
             raise HTTPException(422, "Não foi possível ler o arquivo. Verifique se ele abre e está no formato original.") from exc
+
+    if save_history:
+        return record_audit(user["id"], upload["filename"], chart_upload["filename"] if chart_upload else None, result)
+    return result
 
 
 @router.post("/audit/report-pdf")
