@@ -2665,12 +2665,13 @@ def export_tab(job_id: str, tab: str, authorization: Optional[str] = Header(None
         sheets={'Resumo':[{'Empresa':job['company_name'],'Periodo':job['period'],'Saldo anterior':job['initial_balance'],'Debitos':job['total_debits'],'Creditos':job['total_credits'],'Saldo final':job['final_reported_balance'],**{k:v for k,v in summary.items() if not isinstance(v,(dict,list))}}], 'Evolucao mensal':data['monthly_evolution'],'Status':data['status_distribution']}
     elif tab=='composition':
         from app.engine.full_export_v5 import clean_records
+        from app.engine.tab_export import format_composition_export_rows
 
         result = get_job_summary(job_id, authorization=authorization)['summary']['composition_v3']
         sheets = {
             'Resumo': [{key: value for key, value in result.items()
                         if key not in ('rows', 'payment_details', 'opening_rows')}],
-            'Composicao': result['rows'],
+            'Composicao': format_composition_export_rows(result['rows']),
             'Detalhamento das Baixas': result['payment_details'],
         }
         if result['opening_rows']:

@@ -107,6 +107,29 @@ class ReconciliationContinuityTests(TestCase):
         self.assertNotIn("opening_rows", summary[0])
         self.assertIn(-150, summary[1])
         self.assertEqual(workbook["Composicao"].max_row, 151)
+        comp_rows = list(workbook["Composicao"].values)
+        self.assertEqual(
+            comp_rows[0][:11],
+            (
+                "Saldo final",
+                "Data",
+                "Histórico",
+                "NF",
+                "Saldo assinado",
+                "Fornecedor",
+                "Origem",
+                "Valor original",
+                "Total baixado",
+                "Saldo residual",
+                "Situação",
+            ),
+        )
+        self.assertEqual(comp_rows[1][0], "=SUM(E2:E151)")
+        self.assertEqual(comp_rows[1][1], "14/09/2026")
+        self.assertIsNone(comp_rows[2][0])
+        from app.engine.tab_export import format_br_date
+        self.assertEqual(format_br_date("2026-10-08"), "08/10/2026")
+        self.assertEqual(format_br_date("2026-10-08 12:30:00"), "08/10/2026")
         self.assertEqual(workbook["Saldo anterior residual"].max_row, 151)
         payments = list(workbook["Detalhamento das Baixas"].values)
         self.assertEqual(len(payments), 2)

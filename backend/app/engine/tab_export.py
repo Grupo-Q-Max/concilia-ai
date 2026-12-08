@@ -1,8 +1,79 @@
+import re
 from io import BytesIO
 from decimal import Decimal
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
+
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$")
+
+COMPOSITION_COLUMN_LABELS = {
+    "saldo_final": "Saldo final",
+    "date": "Data",
+    "history": "Histórico",
+    "nf": "NF",
+    "value": "Saldo assinado",
+    "supplier": "Fornecedor",
+    "kind": "Origem",
+    "original": "Valor original",
+    "matched_amount": "Total baixado",
+    "remaining_amount": "Saldo residual",
+    "status": "Situação",
+    "transaction_id": "Identificador do lançamento",
+}
+
+_COMPOSITION_CORE_KEYS = (
+    "saldo_final",
+    "date",
+    "history",
+    "nf",
+    "value",
+    "supplier",
+    "kind",
+    "original",
+    "matched_amount",
+    "remaining_amount",
+    "status",
+)
+
+
+def format_br_date(value):
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    m = _ISO_DATE_RE.match(text)
+    if m:
+        return f"{m.group(3)}/{m.group(2)}/{m.group(1)}"
+    return text
+
+
+def format_composition_export_rows(rows):
+    """Order composition rows as:
+    A=Saldo final (=SUM(E2:En)), B=Data (DD/MM/YYYY), C=Histórico, D=NF,
+    E=Saldo assinado, F=Fornecedor, G=Origem, H=Valor original,
+    I=Total baixado, J=Saldo residual, K=Situação (+ extras like transaction_id).
+    """
+    formatted = []
+    for raw in rows or []:
+        rec = dict(raw)
+        ordered = {
+            "saldo_final": None,
+            "date": format_br_date(rec.get("date")),
+            "history": rec.get("history", ""),
+            "nf": rec.get("nf", ""),
+            "value": rec.get("value"),
+            "supplier": rec.get("supplier", ""),
+            "kind": rec.get("kind", ""),
+            "original": rec.get("original"),
+            "matched_amount": rec.get("matched_amount"),
+            "remaining_amount": rec.get("remaining_amount"),
+            "status": rec.get("status", ""),
+        }
+        for extra_k, extra_v in rec.items():
+            if extra_k not in ordered:
+                ordered[extra_k] = extra_v
+        formatted.append(ordered)
+    return formatted
 
 MONEY={'amount','matched_amount','remaining_amount','reported_balance','invoice_amount','payment_amount','reconciled_amount','difference','total_invoiced','total_paid','open_balance','original','value','total','reported','opening_difference','initial_balance','final_reported_balance','Saldo anterior','Debitos','Creditos','Saldo final','credits','debits','total_amt'}
 LABELS={'trans_date':'Data','extracted_nf':'NF','extracted_supplier':'Fornecedor','history':'Historico','amount':'Valor original','remaining_amount':'Saldo residual','matched_amount':'Valor conciliado','kind':'Origem','value':'Residual D+/C-','original':'Valor original','supplier':'Fornecedor','nf':'NF','date':'Data','difference':'Diferenca','opening_difference':'Saldo anterior nao detalhado'}
@@ -197,8 +268,10 @@ def make_workbook(sheets, *, money_fields=frozenset()):
 
             continue
 
+        is_composition_sheet = bool(keys and keys[0] == "saldo_final")
+
         ws.append([
-            LABELS.get(k, k)
+            (COMPOSITION_COLUMN_LABELS.get(k, LABELS.get(k, k)) if is_composition_sheet else LABELS.get(k, k))
             for k in keys
         ])
 
@@ -405,6 +478,16 @@ def make_workbook(sheets, *, money_fields=frozenset()):
                         widths[i],
                         min(44, length + 3)
                     )
+
+        if is_composition_sheet and "value" in keys and ws.max_row >= 2:
+            val_col_letter = get_column_letter(keys.index("value") + 1)
+            total_cell = ws.cell(2, 1)
+            total_cell.value = f"=SUM({val_col_letter}2:{val_col_letter}{ws.max_row})"
+            total_cell.number_format = money_format
+            total_cell.font = Font(name="Calibri", size=10, bold=True, color=navy)
+            total_cell.fill = fill("DBEAFE")
+            total_cell.alignment = Alignment(horizontal="right", vertical="center")
+            widths[1] = max(widths.get(1, 14), 22)
 
         for i, width in widths.items():
 
