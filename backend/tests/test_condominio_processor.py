@@ -5,6 +5,7 @@ import unittest
 from datetime import date
 
 import openpyxl
+from reportlab.pdfgen import canvas
 
 from app.engine.condominio_processor import (
     export_condominio_to_excel,
@@ -111,6 +112,84 @@ class TestCondominioProcessor(unittest.TestCase):
                 })
             finally:
                 exported.close()
+
+    def test_general_statement_matches_named_units_by_day_and_keeps_ambiguous_lots_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            consolidated = os.path.join(directory, "consolidado.xlsx")
+            filename = "10_2026 extratos cc e invest. cond. geral.pdf"
+            statement = os.path.join(directory, filename)
+            workbook = openpyxl.Workbook()
+            sheet = workbook.active
+            sheet.append(["HISTÓRICO", "DATA", "DÉBITO", "CRÉDITO"])
+            items_by_day = {
+                1: [("Taxa condomínio", 696.73), ("Consumo de água área comum", 112.57), ("Energia elétrica área comum", 82.66)],
+                2: [("Taxa condomínio", 450.41), ("Taxa extraordinária", 49.59)],
+                4: [("Juros", 70), ("Água", 30), ("Energia", 80), ("Multa", 20)],
+                5: [("Taxa condomínio", 79.50), ("Energia elétrica", 20.50)],
+            }
+            for day, items in items_by_day.items():
+                for index, (history, amount) in enumerate(items):
+                    unit = " - Unidade: Condomínio América Business Park / E-409" if day != 5 else ""
+                    if day == 2 and index == 1:
+                        unit = " - Unidade: Condomínio Delta / A-105"
+                    sheet.append([f"Boleto: 107232{day} / {history}{unit}", date(2026, 10, day), amount, 0])
+            sheet.append(["Boleto: 1098420 / Outro recebimento do dia", date(2026, 10, 1), 950, 0])
+            workbook.save(consolidated)
+            workbook.close()
+
+            pdf = canvas.Canvas(statement)
+            lines = [
+                "extrato mensal out 2026",
+                "Conta Corrente | Movimentação",
+                "Data Descrição Entradas R$ Saídas R$ Saldo",
+                "01/10 Mov Tit Cob Disp 01/10S 891,96",
+                "02/10 Mov. Tít. Cobr. Disp. 02/10S 500,00",
+                "03/10 Mov Tit Cob Disp 03/10S 500,00",
+                "04/10 Mov Tit Cob Disp 04/10S 100,00",
+                "05/10 Mov Tit Cob Disp 05/10S 100,00",
+            ]
+            for index, line in enumerate(lines):
+                pdf.drawString(30, 770 - 20 * index, line)
+            pdf.save()
+
+            report = process_condominio_reconciliation(consolidated, "consolidado.xlsx", [(statement, filename, None)])
+            condo = report["condominios"][0]
+            self.assertEqual(condo["name"], "Geral")
+            found = {row["date_br"]: row for row in condo["encontrados"]}
+            self.assertEqual(list(found), ["01/10/2026", "02/10/2026", "05/10/2026"])
+            self.assertEqual(
+                [item["amount"] for item in found["01/10/2026"]["consolidated_items"]],
+                [696.73, 112.57, 82.66],
+            )
+            self.assertEqual(
+                [item["amount"] for item in found["02/10/2026"]["consolidated_items"]],
+                [450.41, 49.59],
+            )
+            missing = {row["date_br"]: row for row in condo["nao_encontrados"]}
+            self.assertEqual(list(missing), ["03/10/2026", "04/10/2026"])
+            self.assertIn("mais de um agrupamento", missing["04/10/2026"]["observation"])
+
+    def test_general_statement_does_not_take_named_receipts_from_other_statements(self):
+        with tempfile.TemporaryDirectory() as directory:
+            consolidated = os.path.join(directory, "consolidado.xlsx")
+            general = os.path.join(directory, "geral.xlsx")
+            named = os.path.join(directory, "america.xlsx")
+            workbook = openpyxl.Workbook()
+            sheet = workbook.active
+            sheet.append(["HISTÓRICO", "DATA", "DÉBITO", "CRÉDITO"])
+            for label, amount in (("Taxa condomínio", 696.73), ("Consumo de água área comum", 112.57)):
+                sheet.append([f"Boleto: 1072327 / {label} - Unidade: Condomínio América Business Park / E-409",
+                              date(2026, 10, 1), amount, 0])
+            workbook.save(consolidated)
+            workbook.close()
+            rows = [("01/10/2026", "Mov Tit Cob Disp 01/10S", 809.30)]
+            _make_extrato_xlsx(general, rows)
+            _make_extrato_xlsx(named, rows)
+            report = process_condominio_reconciliation(consolidated, "consolidado.xlsx", [
+                (general, "geral.xlsx", None), (named, "america.xlsx", "América Business Park"),
+            ])
+            self.assertEqual(len(report["condominios"][0]["nao_encontrados"]), 1)
+            self.assertEqual(report["condominios"][1]["summary"]["valor_encontrados"], 809.30)
 
     def test_infer_condo_name_from_filename(self):
         self.assertEqual(
