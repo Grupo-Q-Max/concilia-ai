@@ -48,6 +48,8 @@ _CUSTAS_RE = re.compile(r"\btar\.?\s*[/.-]?\s*custas\b|\bcustas cobranca\b")
 _CUSTAS_HISTORY = "PAGAMENTO Tar/Custas Cobrança"
 _DAILY_COLLECTION = re.compile(r"\bmov(?:imento)?\s+tit(?:ulos?)?\.?\s+cob(?:ranca)?\.?\s+disp", re.I)
 _UNIT = re.compile(r"\bunidade\s*:\s*([^/]+)", re.I)
+_HISTORY_METADATA = re.compile(r"\b(?:unidade|obs\.?|observaç(?:ão|ões)|pagador|competência)\s*:\s*|\bref(?:\.|erência\b)", re.I)
+_HISTORY_BOLETO = re.compile(r"^(?:recebimento\s+)?boleto\s*:\s*\d+\s*/?\s*", re.I)
 
 
 def _norm_text(s: str) -> str:
@@ -55,6 +57,64 @@ def _norm_text(s: str) -> str:
     s = unicodedata.normalize("NFKD", str(s or ""))
     s = "".join(ch for ch in s if not unicodedata.combining(ch))
     return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def _history_label(history: str) -> str:
+    original = re.sub(r"\s+", " ", str(history or "")).strip()
+    head = _HISTORY_METADATA.split(original, maxsplit=1)[0].strip(" /-–—")
+    kind = _norm_text(head)
+    common_area = re.search(r"\bareas?\s+(?:comum|comuns)\b", kind)
+    is_water = bool(re.search(r"\bagua\b", kind))
+    is_power = bool(re.search(r"\b(?:energia eletrica|eletricidade)\b", kind))
+
+    if common_area and is_water != is_power:
+        return "Consumo de água da área comum" if is_water else "Energia elétrica da área comum"
+    if not (is_water or is_power) and re.search(r"\b(?:taxa|cota)\s+(?:(?:de|do)\s+)?condomini(?:o|al)\b", kind):
+        return "Taxa de condomínio"
+
+    cleaned, boleto = _HISTORY_BOLETO.subn("", head)
+    if boleto:
+        last_section = re.split(r"\s+/\s+", cleaned)[-1]
+        cleaned = re.split(r"\s+[\-–—]\s+", last_section, maxsplit=1)[0].strip(" /-–—")
+        return cleaned or "Histórico não identificado"
+    return head or original or "Histórico não identificado"
+
+
+def _consolidated_components(item: dict) -> list:
+    if item.get("consolidated_items"):
+        return item["consolidated_items"]
+    history = item.get("consolidated_history") or item.get("extrato_history", "")
+    return [{
+        "date_br": item.get("consolidated_date_br", ""),
+        "history": history,
+        "amount": item.get("amount", 0.0),
+        "history_label": (_history_label(history) if (item.get("consolidated_items_count") or 1) == 1
+                          else "Composição sem detalhes"),
+    }]
+
+
+def label_condominio_histories(result: Any) -> Any:
+    """Populate the short history for newly processed and previously saved detail."""
+    if not isinstance(result, dict) or not isinstance(result.get("condominios"), list):
+        return result
+    for condo in result["condominios"]:
+        if not isinstance(condo, dict):
+            continue
+        for row_key, items_key in (("encontrados", "consolidated_items"), ("propostas", "proposed_items")):
+            rows = condo.get(row_key)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if row_key == "encontrados" and not row.get(items_key):
+                    row[items_key] = _consolidated_components(row)
+                items = row.get(items_key)
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and not item.get("history_label"):
+                            item["history_label"] = _history_label(item.get("history", ""))
+    return result
 
 
 def _is_tarifa_bancaria(history: str) -> bool:
@@ -576,14 +636,7 @@ def process_condominio_reconciliation(
                         "consolidated_date_br": best_g["date_br"],
                         "consolidated_history": best_g["sample_history"],
                         "consolidated_items_count": len(best_g["indices"]),
-                        "proposed_items": [
-                            {
-                                "date_br": cons_rows[i]["date_br"],
-                                "history": cons_rows[i]["history"],
-                                "amount": cons_amounts[i],
-                            }
-                            for i in best_g["indices"][:25]
-                        ],
+                        "proposed_items": _component_rows(best_g["indices"], cons_rows, cons_amounts),
                     }
                 )
                 continue
@@ -618,13 +671,7 @@ def process_condominio_reconciliation(
                         "consolidated_date_br": cr["date_br"],
                         "consolidated_history": cr["history"],
                         "consolidated_items_count": 1,
-                        "proposed_items": [
-                            {
-                                "date_br": cr["date_br"],
-                                "history": cr["history"],
-                                "amount": cons_amounts[best_idx],
-                            }
-                        ],
+                        "proposed_items": _component_rows([best_idx], cons_rows, cons_amounts),
                     }
                 )
                 continue
@@ -669,14 +716,7 @@ def process_condominio_reconciliation(
                         "consolidated_date_br": dates_str,
                         "consolidated_history": combined_hist,
                         "consolidated_items_count": len(combo_found),
-                        "proposed_items": [
-                            {
-                                "date_br": cons_rows[i]["date_br"],
-                                "history": cons_rows[i]["history"],
-                                "amount": cons_amounts[i],
-                            }
-                            for i in combo_found
-                        ],
+                        "proposed_items": _component_rows(combo_found, cons_rows, cons_amounts),
                     }
                 )
                 continue
@@ -756,7 +796,7 @@ def process_condominio_reconciliation(
     val_nenc_all = round(sum(c["summary"]["valor_nao_encontrados"] for c in condominios_out), 2)
     pct_all = round(((tot_enc_all + tot_rend_all) / tot_ext_all) * 100, 1) if tot_ext_all > 0 else 0.0
 
-    return {
+    return label_condominio_histories({
         "consolidated_filename": consolidated_filename,
         "consolidated_total_rows": len(cons_rows),
         "summary": {
@@ -771,7 +811,7 @@ def process_condominio_reconciliation(
             "pct_encontrados": pct_all,
         },
         "condominios": condominios_out,
-    }
+    })
 
 
 def _safe_sheet_name(name: str, used: Set[str]) -> str:
@@ -793,8 +833,9 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
     """Exports Condominium reconciliation to Excel:
       1. Resumo
       2. Lançamento (encontrados, lançamentos diretos do extrato e itens para identificar)
-      3..N+2. One sheet per Condominium
-      N+3. Não Encontrados (Todos)
+      3. Por histórico (subtotais por condomínio e data do extrato)
+      4..N+3. One sheet per Condominium
+      N+4. Não Encontrados (Todos)
     """
     wb = openpyxl.Workbook()
     used_sheets: Set[str] = set()
@@ -947,7 +988,7 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
         return ("", "", "")
 
     has_rules = len(mapping_rules) > 0
-    last_col_letter = "H" if has_rules else "F"
+    last_col_letter = "I" if has_rules else "G"
     ws_lanc.merge_cells(f"A1:{last_col_letter}1")
     ws_lanc["A1"] = "LANÇAMENTOS — ENCONTRADOS, LANÇAMENTOS DIRETOS DO EXTRATO E ITENS PARA IDENTIFICAR"
     ws_lanc["A1"].font = title_font
@@ -965,6 +1006,7 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
     ]
     if has_rules:
         lanc_headers.extend(["Conta Débito", "Conta Crédito"])
+    lanc_headers.append("Histórico resumido")
     ws_lanc.row_dimensions[3].height = 22
     for col_i, h in enumerate(lanc_headers, 1):
         c = ws_lanc.cell(row=3, column=col_i, value=h)
@@ -974,23 +1016,32 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
         c.alignment = Alignment(horizontal="center" if col_i in (2, 5, 7, 8) else ("right" if col_i == 4 else "left"))
 
     lr = 4
+    by_history: dict[tuple[str, str, str, str, str], list] = {}
     for condo in result.get("condominios", []):
         cname = condo["name"]
-        entries: List[Tuple[str, str, str, float, str, str, PatternFill, Font]] = []
+        entries: List[Tuple[str, str, str, float, str, str, PatternFill, Font, str]] = []
 
         for item in condo.get("encontrados", []):
-            components = item.get("consolidated_items") or [{
-                "history": item.get("consolidated_history") or item.get("extrato_history", ""),
-                "amount": item.get("amount", 0.0),
-                "date_br": item.get("consolidated_date_br", ""),
-            }]
+            components = _consolidated_components(item)
             for position, component in enumerate(components, 1):
                 detail = f"{item.get('match_type', '')} | Extrato: {item.get('extrato_history', '')}"
                 if len(components) > 1:
                     detail += f" | Item {position}/{len(components)} • origem {component['date_br']}"
+                history_label = _history_label(component["history"])
+                if component.get("history_label") == "Composição sem detalhes":
+                    history_label = component["history_label"]
+                amount = float(component["amount"])
+                cents = round(amount * 100)
+                date = item.get("date", "")
+                date_br = item.get("date_br", "")
+                kind = "Saída" if cents < 0 else "Entrada"
+                key = (cname, str(condo.get("filename") or ""), date, _norm_text(history_label), kind)
+                group = by_history.setdefault(key, [date_br, history_label, 0, 0])
+                group[2] += 1
+                group[3] += cents
                 entries.append((
-                    item.get("date", ""), item.get("date_br", ""), component["history"], float(component["amount"]),
-                    "ENCONTRADO", detail, green_row_fill, green_font,
+                    date, date_br, component["history"], amount,
+                    "ENCONTRADO", detail, green_row_fill, green_font, history_label,
                 ))
 
         for item in condo.get("rendimentos", []):
@@ -1006,6 +1057,7 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
                     "Levado direto do extrato para Lançamento",
                     blue_row_fill,
                     blue_font,
+                    "",
                 )
             )
 
@@ -1020,6 +1072,7 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
                     f"Sugestão: {item.get('match_type', '')}",
                     red_row_fill,
                     red_font,
+                    "",
                 )
             )
 
@@ -1036,6 +1089,7 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
                         user_ident,
                         blue_row_fill,
                         blue_font,
+                        "",
                     )
                 )
             else:
@@ -1049,18 +1103,22 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
                         item.get("observation") or "Consta apenas no extrato bancário",
                         red_row_fill,
                         red_font,
+                        "",
                     )
                 )
 
         entries.sort(key=lambda e: e[0])
-        for _dt, dt_br, hist, amt, sit, det, rfill, sfont in entries:
+        for _dt, dt_br, hist, amt, sit, det, rfill, sfont, history_label in entries:
             deb_acc, cred_acc, std_hist = _apply_rule(hist) if has_rules else ("", "", "")
             final_hist = hist if hist == _CUSTAS_HISTORY else std_hist or hist
             vals: List[Any] = [cname, dt_br, final_hist, amt, sit, det]
             if has_rules:
                 vals.extend([deb_acc, cred_acc])
+            vals.append(history_label)
             for col_i, v in enumerate(vals, 1):
                 c = ws_lanc.cell(row=lr, column=col_i, value=v)
+                if col_i == len(lanc_headers):
+                    c.data_type = "s"
                 c.fill = rfill
                 c.border = border
                 c.font = bold_font if col_i == 1 else (sfont if col_i == 5 else reg_font)
@@ -1071,9 +1129,25 @@ def export_condominio_to_excel(result: Dict[str, Any], out_path: str) -> str:
                     c.alignment = Alignment(horizontal="right")
             lr += 1
 
-    lanc_widths = [20, 14, 58, 16, 28, 48] + ([18, 18] if has_rules else [])
+    lanc_widths = [20, 14, 58, 16, 28, 48] + ([18, 18] if has_rules else []) + [38]
     for col_i, w in enumerate(lanc_widths, 1):
         ws_lanc.column_dimensions[get_column_letter(col_i)].width = w
+
+    ws_history = wb.create_sheet(title=_safe_sheet_name("Por histórico", used_sheets))
+    ws_history.append(["Condomínio", "Arquivo do extrato", "Data do extrato", "Histórico resumido", "Tipo", "Itens", "Subtotal (R$)"])
+    for cell in ws_history[1]:
+        cell.fill = navy_fill
+        cell.font = hdr_font
+    for (name, filename, _date, _label, kind), (date_br, label, count, cents) in sorted(by_history.items()):
+        ws_history.append([name, filename, date_br, label, kind, count, cents / 100])
+        row = ws_history[ws_history.max_row]
+        for cell in row[:5]:
+            cell.data_type = "s"
+        row[-1].number_format = money_fmt
+    for index, width in enumerate((26, 34, 17, 46, 12, 10, 18), 1):
+        ws_history.column_dimensions[get_column_letter(index)].width = width
+    ws_history.freeze_panes = "A2"
+    ws_history.auto_filter.ref = ws_history.dimensions
 
     # ==================== Per-Condominium Sheets ====================
     all_missing: List[Tuple[str, Dict[str, Any]]] = []

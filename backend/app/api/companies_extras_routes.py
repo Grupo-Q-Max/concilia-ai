@@ -91,10 +91,12 @@ def get_company_run(run_id: str, authorization: Optional[str] = Header(None)):
             raise HTTPException(404, "Sessão salva não encontrada ou já expirada.")
         if row["user_id"] != auth_u["id"]:
             raise HTTPException(403, "Acesso negado.")
-        return {
-            **_serialize_run(row, now_dt),
-            "payload": json.loads(row["payload_json"]),
-        }
+        payload = json.loads(row["payload_json"])
+        if row["company_key"] == "CONDOMINIO":
+            from app.engine.condominio_processor import label_condominio_histories
+
+            label_condominio_histories(payload)
+        return {**_serialize_run(row, now_dt), "payload": payload}
     finally:
         conn.close()
 

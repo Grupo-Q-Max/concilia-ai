@@ -1409,6 +1409,7 @@ export interface CondominioPropostaItem {
   date_br: string;
   history: string;
   amount: number;
+  history_label?: string;
 }
 
 export interface CondominioPropostaRow {
