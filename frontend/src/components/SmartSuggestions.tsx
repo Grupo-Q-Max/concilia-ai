@@ -68,7 +68,7 @@ const labels: Record<string, string> = {
     COMPATIVEL: "Compativel",
     DIVERGENCIA_NF: "Revisar NF",
     PARCIAL: "Baixa parcial",
-    BAIXA_EVIDENCIA: "Evidencia insuficiente"
+    BAIXA_EVIDENCIA: "Evidência insuficiente"
 };
 
 const STAGES = [
@@ -137,6 +137,7 @@ export default function SmartSuggestions({
     const [search, setSearch] = useState("");
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
     const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+    const [evidenceReview, setEvidenceReview] = useState<{ id: string; note: string } | null>(null);
     const [stageProgress, setStageProgress] = useState<{
         stage: number;
         label: string;
@@ -242,6 +243,13 @@ export default function SmartSuggestions({
             return;
         }
 
+        const needsEvidence = list.some(s => s.category === "BAIXA_EVIDENCIA");
+        const evidenceNote = evidenceReview?.id === list[0].id ? evidenceReview.note.trim() : "";
+        if (needsEvidence && (mode !== "SUGGESTION" || !evidenceNote)) {
+            setError("Revise a sugestão individualmente e informe a evidência conferida.");
+            return;
+        }
+
         if (mode === "BATCH" && list.some(s =>
             !s.batch_eligible ||
             s.ambiguous ||
@@ -275,7 +283,7 @@ export default function SmartSuggestions({
             confirmMsg = `Confirmar ${list.length} conciliacao(oes) compativeis em lote?`;
         }
 
-        if (!window.confirm(confirmMsg)) return;
+        if (!needsEvidence && !window.confirm(confirmMsg)) return;
 
         lock.current = true;
         setBusy(true);
@@ -324,7 +332,9 @@ export default function SmartSuggestions({
                         jobId,
                         item.invoice_trans_id,
                         item.payment_trans_id,
-                        "Sugestao inteligente aprovada: " + item.reason,
+                        needsEvidence
+                            ? `Evidência conferida pelo usuário — ${evidenceNote}`
+                            : "Sugestao inteligente aprovada: " + item.reason,
                         {
                             expected_invoice_remaining: String(item.invoice_remaining),
                             expected_payment_remaining: String(item.payment_remaining),
@@ -339,6 +349,7 @@ export default function SmartSuggestions({
                     }
 
                     completed++;
+                    if (needsEvidence) setEvidenceReview(null);
 
                     setSelectedIds(prev => {
                         const next = new Set(prev);
@@ -404,7 +415,7 @@ export default function SmartSuggestions({
         );
     });
 
-    const selectedItems = visible.filter(s => selectedIds.has(s.id));
+    const selectedItems = visible.filter(s => s.category !== "BAIXA_EVIDENCIA" && selectedIds.has(s.id));
     const totalSelectedAmount = selectedItems.reduce(
         (acc, s) => acc + Number(s.suggested_amount || 0),
         0
@@ -845,9 +856,11 @@ export default function SmartSuggestions({
 
             {/* SUGGESTION CARDS LIST (COMPACT WITH EXPAND OPTION) */}
             {!loading && visible.map(s => {
-                const isSelected = selectedIds.has(s.id);
+                const needsEvidence = s.category === "BAIXA_EVIDENCIA";
+                const isSelected = !needsEvidence && selectedIds.has(s.id);
                 const isExpanded = expandedIds.has(s.id);
                 const isThisApproving = approvingId === s.id;
+                const evidenceDraft = evidenceReview?.id === s.id ? evidenceReview : null;
                 const nfDisplay = displayNf(s.invoice_nf, s.invoice_history);
                 const supplierName = s.invoice_supplier || s.payment_supplier || s.invoice_history || `Sem ${counterpartyLabel.toLowerCase()} identificado`;
 
@@ -870,7 +883,7 @@ export default function SmartSuggestions({
                                     type="checkbox"
                                     checked={isSelected}
                                     onChange={() => toggleSelect(s.id)}
-                                    disabled={busy || loading || s.category === "BAIXA_EVIDENCIA"}
+                                    disabled={busy || loading || needsEvidence}
                                     className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
                                     title="Selecionar para aprovacao simultanea"
                                 />
@@ -937,10 +950,17 @@ export default function SmartSuggestions({
                                 </button>
 
                                 <button
-                                    disabled={busy || loading || s.category === "BAIXA_EVIDENCIA"}
-                                    onClick={() => void approve([s], "SUGGESTION")}
+                                    type="button"
+                                    disabled={busy || loading}
+                                    onClick={() => {
+                                        if (needsEvidence) {
+                                            setExpandedIds(prev => new Set(prev).add(s.id));
+                                            if (!evidenceDraft) setEvidenceReview({ id: s.id, note: "" });
+                                            return;
+                                        }
+                                        void approve([s]);
+                                    }}
                                     className="flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-40 transition-colors min-w-[76px] justify-center"
-                                    title="Aprovar esta conciliacao"
                                 >
                                     {isThisApproving ? (
                                         <>
@@ -949,7 +969,7 @@ export default function SmartSuggestions({
                                         </>
                                     ) : (
                                         <>
-                                            <span>Aprovar</span>
+                                            <span>{needsEvidence ? "Revisar evidência" : "Aprovar"}</span>
                                             <ArrowRight className="h-3.5 w-3.5" />
                                         </>
                                     )}
@@ -975,7 +995,7 @@ export default function SmartSuggestions({
                                 <div className="grid gap-3 md:grid-cols-2">
                                     {[
                                         {
-                                            label: "Provisao / Credito",
+                                            label: isReceivable ? "Faturamento / Débito" : "Provisão / Crédito",
                                             nf: displayNf(s.invoice_nf, s.invoice_history),
                                             supplier: s.invoice_supplier,
                                             date: s.invoice_date,
@@ -983,7 +1003,7 @@ export default function SmartSuggestions({
                                             value: s.invoice_remaining
                                         },
                                         {
-                                            label: "Pagamento / Debito",
+                                            label: isReceivable ? "Recebimento / Crédito" : "Pagamento / Débito",
                                             nf: displayNf(s.payment_nf, s.payment_history),
                                             supplier: s.payment_supplier,
                                             date: s.payment_date,
@@ -1032,6 +1052,41 @@ export default function SmartSuggestions({
                                         <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
                                         <span>Existem outros candidatos. Confira os historicos antes de aprovar.</span>
                                     </div>
+                                )}
+
+                                {needsEvidence && evidenceDraft && (
+                                    <form
+                                        className="space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-3"
+                                        onSubmit={event => {
+                                            event.preventDefault();
+                                            void approve([s]);
+                                        }}
+                                    >
+                                        <p className="text-xs text-amber-900">
+                                            Compare os lançamentos com o documento que confirma a baixa antes de aprovar.
+                                        </p>
+                                        <label className="block space-y-1 text-xs font-medium text-slate-800">
+                                            <span>Evidência conferida</span>
+                                            <textarea
+                                                value={evidenceDraft.note}
+                                                onChange={event => setEvidenceReview({ id: s.id, note: event.target.value })}
+                                                placeholder="Número do comprovante ou outro detalhe que vincula os lançamentos"
+                                                className="block w-full rounded-md border border-slate-300 bg-white p-2"
+                                                rows={2}
+                                                maxLength={500}
+                                                disabled={busy}
+                                                required
+                                            />
+                                        </label>
+                                        <div className="flex flex-wrap gap-2">
+                                            <button type="submit" disabled={busy || loading || !evidenceDraft.note.trim()} className="rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
+                                                Confirmar evidência e aprovar
+                                            </button>
+                                            <button type="button" disabled={busy} onClick={() => setEvidenceReview(null)} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700">
+                                                Cancelar
+                                            </button>
+                                        </div>
+                                    </form>
                                 )}
                             </div>
                         )}

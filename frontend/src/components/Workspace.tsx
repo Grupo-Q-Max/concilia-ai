@@ -583,7 +583,15 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
           )}
           {!isIndependentTab && !loading && !error && activeJobId && jobSummary?.job?.id === activeJobId && (
             <div className="flex justify-end mb-4">
-              <ExportDownloadButton url={api.getTabExportUrl(activeJobId, currentTab)} filename="conciliacao.xlsx" className="inline-flex items-center gap-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-4 py-2 text-sm font-semibold"><FileSpreadsheet className="w-4 h-4"/>Exportar esta aba (Excel)</ExportDownloadButton>
+              <ExportDownloadButton
+                key={`${activeJobId}:${currentTab}`}
+                url={api.getTabExportUrl(activeJobId, currentTab)}
+                filename={currentTab === "composition" ? "composicao-do-saldo-final.xlsx" : "conciliacao.xlsx"}
+                className="inline-flex items-center gap-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-4 py-2 text-sm font-semibold"
+              >
+                <FileSpreadsheet className="w-4 h-4" />
+                Exportar esta aba (Excel)
+              </ExportDownloadButton>
             </div>
           )}
           {isIndependentTab ? null : loading ? (

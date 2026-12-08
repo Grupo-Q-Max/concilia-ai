@@ -8,6 +8,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from openpyxl import load_workbook
 
 from app.database import get_connection, init_db
 from app.engine.bank_reconciler import run_bank_reconciliation
@@ -65,6 +66,87 @@ class ReconciliationContinuityTests(TestCase):
         response = self.client.get(f"/api/reconciliation/{job}/{suffix}", headers=self.headers)
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
+
+    def test_composition_export_preserves_detailed_opening_and_confirmed_payments(self):
+        response = self.upload("outubro.csv", source("10", "-150,00", [
+            ["01/10/2026", "NOTA FISCAL 70001 FORNECEDOR ALFA", "", "90,00", "-240,00"],
+            ["03/10/2026", "PAGAMENTO OUTRO NOME", "90,00", "", "-150,00"],
+        ]))
+        self.assertEqual(response.status_code, 200, response.text)
+        job = response.json()["job_id"]
+        entries = [{
+            "trans_date": "14/09/2026",
+            "history": f"Lançamento do saldo anterior {i:03d}",
+            "extracted_nf": str(12000 + i),
+            "extracted_supplier": "EMPRESA DE TESTE DE EXPORTAÇÃO",
+            "value": "-1.00",
+        } for i in range(150)]
+        conn = get_connection()
+        with conn:
+            conn.execute("INSERT INTO opening_compositions (job_id, payload) VALUES (?, ?)", (job, json.dumps(entries)))
+        conn.close()
+
+        invoice = self.get(job, "open")[0]
+        payment = self.get(job, "divergences")["unmapped_debits"][0]
+        match = self.client.post(f"/api/reconciliation/{job}/manual-match", headers=self.headers, json={
+            "invoice_trans_id": invoice["id"],
+            "payment_trans_id": payment["id"],
+            "expected_invoice_remaining": invoice["remaining_amount"],
+            "expected_payment_remaining": payment["remaining_amount"],
+            "confirm_review": True,
+            "notes": "Comprovante 459 conferido",
+        })
+        self.assertEqual(match.status_code, 200, match.text)
+
+        export = self.client.get(f"/api/reconciliation/{job}/export/tab/composition", headers=self.headers)
+        self.assertEqual(export.status_code, 200, export.text)
+        self.assertTrue(export.headers["content-type"].startswith("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
+        workbook = load_workbook(io.BytesIO(export.content), read_only=True)
+        self.addCleanup(workbook.close)
+        summary = list(workbook["Resumo"].values)
+        self.assertNotIn("opening_rows", summary[0])
+        self.assertIn(-150, summary[1])
+        self.assertEqual(workbook["Composicao"].max_row, 151)
+        self.assertEqual(workbook["Saldo anterior residual"].max_row, 151)
+        payments = list(workbook["Detalhamento das Baixas"].values)
+        self.assertEqual(len(payments), 2)
+        self.assertEqual(payments[1][payments[0].index("Valor desta baixa")], 90)
+        self.assertIn("Comprovante 459 conferido", payments[1])
+
+    def test_receivable_suggestion_with_low_evidence_requires_individual_confirmation(self):
+        ledger = source("10", "0,00", [
+            ["01/10/2026", "NOTA FISCAL 70001 CLIENTE ALFA", "90,00", "", "90,00"],
+            ["03/10/2026", "RECEBIMENTO OUTRO NOME", "", "90,00", "0,00"],
+        ]).replace(b"2.1.30.100.000", b"1.1.2.01.000001")
+        response = self.upload("outubro.csv", ledger)
+        self.assertEqual(response.status_code, 200, response.text)
+        job = response.json()["job_id"]
+        self.assertEqual(self.get(job, "summary")["job"]["account_type"], "RECEIVABLE")
+        item, = self.get(job, "suggestions?stage=5")["items"]
+        self.assertEqual(item["category"], "BAIXA_EVIDENCIA")
+        self.assertFalse(item["batch_eligible"])
+        payload = {
+            "invoice_trans_id": item["invoice_trans_id"],
+            "payment_trans_id": item["payment_trans_id"],
+            "expected_invoice_remaining": item["invoice_remaining"],
+            "expected_payment_remaining": item["payment_remaining"],
+            "notes": "Comprovante 459 conferido",
+        }
+        url = f"/api/reconciliation/{job}/manual-match"
+        for approval_source, confirmed in (("BATCH", True), ("SUGGESTION", False)):
+            match = self.client.post(url, headers=self.headers, json={
+                **payload, "approval_source": approval_source, "confirm_review": confirmed,
+            })
+            self.assertEqual(match.status_code, 409, match.text)
+        self.assertEqual(self.get(job, "reconciled"), [])
+
+        match = self.client.post(url, headers=self.headers, json={
+            **payload, "approval_source": "SUGGESTION", "confirm_review": True,
+        })
+        self.assertEqual(match.status_code, 200, match.text)
+        reconciled, = self.get(job, "reconciled")
+        self.assertEqual(reconciled["match_notes"], payload["notes"])
+        self.assertEqual(self.get(job, "suggestions?stage=5")["items"], [])
 
     def test_consolidated_origins_reprocess_and_are_deleted(self):
         from app.api.routes import UPLOAD_DIR
