@@ -57,6 +57,16 @@ def validate_balance(
     codes = Counter(entry.code for entry in entries if entry.code)
     accounts_by_name: dict[str, list[int]] = defaultdict(list)
     by_class = {entry.classification: i for i, entry in enumerate(entries) if entry.classification}
+    classifications = set(by_class)
+    if chart:
+        classifications.update(chart.values())
+    # An ancestor is synthetic even when an intermediate level is absent from the report.
+    synthetic_classes: set[str] = set()
+    for classification in classifications:
+        parent = classification.rpartition(".")[0]
+        while parent and parent not in synthetic_classes:
+            synthetic_classes.add(parent)
+            parent = parent.rpartition(".")[0]
     children: dict[int, list[int]] = defaultdict(list)
     complete_tree = len(by_class) == len(entries)
     with_movements = any(entry.debit is not None or entry.credit is not None or entry.initial is not None for entry in entries)
@@ -71,7 +81,9 @@ def validate_balance(
             add("grupo", "A classificação não está ligada a um grupo contábil identificado.", row)
         if row["group"] and declared_groups[i] and row["group"] != declared_groups[i]:
             add("grupo", f"A descrição indica {declared_groups[i]} dentro do grupo {row['group']}.", row)
-        if row["status"] == "divergente" or (row["status"] == "indefinido" and row["group"]):
+        if cls in synthetic_classes:
+            row.update(status="sintetica", expected_nature=None, reason=None)
+        elif cls and (row["status"] == "divergente" or (row["status"] == "indefinido" and row["group"])):
             nature = {"C": "credor", "D": "devedor"}
             detail = (f"Saldo {nature[row['nature']]} em grupo de saldo {nature[row['expected_nature']]}."
                       if row["status"] == "divergente" else row["reason"])
@@ -131,7 +143,7 @@ def validate_balance(
                 add("duplicidade", f"Mesmo nome cadastrado também no(s) código(s) {codes_text}.", row)
             notes_for_account = []
             if parents:
-                role = "Subconta sintética" if i in children else "Conta analítica"
+                role = "Subconta sintética" if entry.classification in synthetic_classes else "Conta analítica"
                 notes_for_account.append(f"{role} com o mesmo nome da sintética {', '.join(sorted(parents))}.")
             if descendants:
                 related_pairs += len(descendants)

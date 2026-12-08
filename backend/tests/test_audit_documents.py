@@ -101,6 +101,38 @@ class AuditDocumentsTest(TestCase):
         self.assertEqual(checks["partidas"]["severity"], "atencao")
         self.assertEqual([row["nature"] for row in report["rows"]], ["D", "C", "C"])
 
+    def test_flags_balance_nature_only_for_analytical_accounts(self):
+        rows = [
+            [10, "1", "Ativo", -46, 0, 0, -46],
+            [11, "1.2", "Ativo não circulante", -25, 0, 0, -25],
+            [12, "1.2.3", "Investimentos", -25, 0, 0, -25],
+            [13, "1.2.3.02", "Equivalência patrimonial", -25, 0, 0, -25],
+            [14, "1.2.3.02.000002", "(-) Investida A", -15, 0, 0, -15],
+            [15, "1.2.3.02.000003", "Investida B", -10, 0, 0, -10],
+            [16, "1.3", "Grupo com nível intermediário omitido", None, 0, 0, None],
+            [17, "1.3.01.000001", "Investida C", -8, 0, 0, -8],
+            [18, "1.4", "Grupo com subconta apenas no plano", -6, 0, 0, -6],
+            [19, "1.20", "Conta de nível curto", -6, 0, 0, -6],
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "balancete.xlsx"
+            chart = Path(directory) / "plano.xlsx"
+            write_workbook(path, "Balancete", [HEADER, *rows])
+            write_workbook(chart, "Plano", [HEADER[:2], *(row[:2] for row in rows), [20, "1.4.01"], [21, "1.200.01"]])
+            report = audit_document(path, chart)["reports"][0]
+
+        findings = report["audit"]["findings"]
+        self.assertEqual(
+            [finding["account"].split(" · ")[0] for finding in findings if finding["rule_id"] == "natureza"],
+            ["14", "15", "17", "19"],
+        )
+        self.assertTrue(any("possível conta redutora" in f["detail"] for f in findings if f["rule_id"] == "natureza"))
+        self.assertTrue(any(f["rule_id"] == "niveis" for f in findings))
+        by_code = {row["code"]: row for row in report["rows"]}
+        for code in ("10", "11", "12", "13", "16", "18"):
+            self.assertEqual(by_code[code]["status"], "sintetica")
+            self.assertIsNone(by_code[code]["expected_nature"])
+
     def test_financial_mismatches_are_critical(self):
         rows = deepcopy(BALANCED)
         rows[0][-1] = 151
