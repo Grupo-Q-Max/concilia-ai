@@ -278,10 +278,12 @@ def build_full_sheets_v5(
             "Observacao": str(value),
         })
 
+    from app.engine.tab_export import format_composition_export_rows
+
     sheets = {
         "Resumo gerencial": [managerial],
         "Validacao contabil": validation,
-        "Composicao do saldo": rows,
+        "Composicao do saldo": format_composition_export_rows(rows),
         "Detalhamento das Baixas": details,
         "Saldo anterior original": clean_records(
             opening_original
