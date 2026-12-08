@@ -1,8 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { FileSpreadsheet, Loader2 } from "lucide-react";
-import { payrollRequest, type PayrollAccounts, type PayrollAssignment, type PayrollReport } from "@/lib/payroll";
+import {
+  payrollRequest, type PayrollAccounts, type PayrollAssignment, type PayrollDepartmentReport,
+  type PayrollReport, type PayrollReportType,
+} from "@/lib/payroll";
 
 const money = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
 const formatMoney = (value: string) => money.format(Number(value));
@@ -11,9 +14,75 @@ const buttonClass = "inline-flex items-center justify-center gap-2 rounded-lg px
 const tableClass = "w-full text-left text-sm [&_th]:whitespace-nowrap [&_th]:px-3 [&_th]:py-2 [&_td]:px-3 [&_td]:py-2";
 const normalize = (value: string) => value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 
+const reportSlots: { label: string; type: PayrollReportType }[] = [
+  { label: "Movimentos da folha", type: "movements" },
+  { label: "Provisão de férias", type: "vacation" },
+  { label: "Provisão de 13º salário", type: "thirteenth" },
+  { label: "Encargos da empresa", type: "employer_charges" },
+];
+
+type PayrollFile = { file: File | null; version: number };
+
+function usePayrollFile() {
+  const [selection, setSelection] = useState<PayrollFile>({ file: null, version: 0 });
+  return [selection, (file: File | null) => setSelection(({ version }) => ({ file, version: version + 1 }))] as const;
+}
+
+function PayrollFileInput({ label, onSelect }: { label: string; onSelect: (file: File | null) => void }) {
+  return (
+    <label className="grid min-w-0 gap-2 text-sm font-semibold text-slate-800">
+      {label}
+      <input type="file" accept=".xls,.xlsx,.xlsm,.csv" className={`${inputClass} min-w-0 w-full`}
+        onChange={(event) => onSelect(event.target.files?.[0] ?? null)} />
+    </label>
+  );
+}
+
 export default function PayrollPostingsView() {
-  const [movements, setMovements] = useState<File | null>(null);
-  const [roster, setRoster] = useState<File | null>(null);
+  const [roster, selectRoster] = usePayrollFile();
+
+  return (
+    <section className="mx-auto max-w-7xl space-y-5">
+      <header>
+        <h1 className="text-2xl font-bold text-slate-900">Lançamentos Folha</h1>
+        <p className="mt-1 text-sm text-slate-600">Use um único relatório de departamentos para conferir os movimentos, as provisões e os encargos.</p>
+      </header>
+      {reportSlots.map(({ label, type }) => (
+        <PayrollReportSection key={type} label={label} roster={roster} reportType={type}>
+          {type === "movements" && <PayrollFileInput label="Relatório de departamentos" onSelect={selectRoster} />}
+        </PayrollReportSection>
+      ))}
+    </section>
+  );
+}
+
+function PayrollReportSection({ label, roster, reportType, children }: {
+  label: string;
+  roster: PayrollFile;
+  reportType: PayrollReportType;
+  children?: ReactNode;
+}) {
+  const [movements, selectMovements] = usePayrollFile();
+
+  return (
+    <section aria-label={label} className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+      <div className="grid gap-4 sm:grid-cols-2">
+        <PayrollFileInput label={label} onSelect={selectMovements} />
+        {children}
+      </div>
+      <PayrollReportReview key={`${movements.version}:${roster.version}`}
+        movements={movements.file} roster={roster.file} reportType={reportType} />
+    </section>
+  );
+}
+
+function PayrollReportReview({ movements, roster, reportType }: {
+  movements: File | null;
+  roster: File | null;
+  reportType: PayrollReportType;
+}) {
+  const departmentsId = useId();
+  const activeRequest = useRef<AbortController | null>(null);
   const [report, setReport] = useState<PayrollReport | null>(null);
   const [departmentReview, setDepartmentReview] = useState<PayrollReport | null>(null);
   const [assignments, setAssignments] = useState<PayrollAssignment>({});
@@ -27,41 +96,43 @@ export default function PayrollPostingsView() {
   const visible = pending.filter((row) => normalize(`${row.name} ${row.registration}`).includes(normalize(filter).trim()));
   const unassignedVisible = visible.filter((row) => !assignments[row.id]?.trim());
 
-  function selectFile(setFile: (file: File | null) => void, file: File | null) {
-    setFile(file);
-    setReport(null);
-    setDepartmentReview(null);
-    setAssignments({});
-    setAccounts({});
-    setFilter("");
-    setBatchDepartment("");
-    setError("");
-  }
+  useEffect(() => () => activeRequest.current?.abort(), []);
 
   async function process(action: "preview" | "export") {
-    if (!movements || !roster) return;
+    if (!movements || !roster || activeRequest.current) return;
+    const request = new AbortController();
+    activeRequest.current = request;
     setBusy(action);
     setError("");
     try {
-      const response = await payrollRequest(action, movements, roster, assignments, action === "export" ? accounts : undefined);
+      const response = await payrollRequest(reportType, action, movements, roster, assignments, {
+        accounts: action === "export" && reportType === "movements" ? accounts : undefined,
+        signal: request.signal,
+      });
       if (action === "preview") {
         const next = await response.json() as PayrollReport;
+        if (request.signal.aborted) return;
         if (!report && next.pending.length) setDepartmentReview(next);
         setReport(next);
       } else {
-        const url = URL.createObjectURL(await response.blob());
+        const workbook = await response.blob();
+        if (request.signal.aborted) return;
+        const url = URL.createObjectURL(workbook);
         const link = document.createElement("a");
         link.href = url;
-        link.download = "lancamentos_folha.xlsx";
+        link.download = response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1] ?? "lancamentos_folha.xlsx";
         document.body.appendChild(link);
         link.click();
         link.remove();
         window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "Não foi possível processar a folha.");
+      if (!request.signal.aborted) {
+        setError(failure instanceof Error ? failure.message : "Não foi possível processar a folha.");
+      }
     } finally {
-      setBusy(null);
+      activeRequest.current = null;
+      if (!request.signal.aborted) setBusy(null);
     }
   }
 
@@ -75,36 +146,35 @@ export default function PayrollPostingsView() {
     setBatchDepartment("");
   }
 
-  return (
-    <section className="mx-auto max-w-7xl space-y-5">
-      <header>
-        <h1 className="text-2xl font-bold text-slate-900">Lançamentos Folha</h1>
-        <p className="mt-1 text-sm text-slate-600">Importe os movimentos e confira o departamento de cada funcionário para resumir os lançamentos por evento.</p>
-      </header>
-      <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
-        <div className="grid gap-4 sm:grid-cols-2">
-          <label className="grid gap-2 text-sm font-semibold text-slate-800">
-            Movimentos da folha
-            <input type="file" accept=".xls,.xlsx,.xlsm,.csv" disabled={!!busy} className={inputClass}
-              onChange={(event) => selectFile(setMovements, event.target.files?.[0] ?? null)} />
-          </label>
-          <label className="grid gap-2 text-sm font-semibold text-slate-800">
-            Relatório de departamentos
-            <input type="file" accept=".xls,.xlsx,.xlsm,.csv" disabled={!!busy} className={inputClass}
-              onChange={(event) => selectFile(setRoster, event.target.files?.[0] ?? null)} />
-          </label>
-        </div>
-        <button type="button" onClick={() => void process("preview")} disabled={!movements || !roster || !!busy || !!report}
-          className={`${buttonClass} bg-blue-700 text-white hover:bg-blue-800`}>
-          {busy === "preview" && !report && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-          {busy === "preview" && !report ? "Conferindo…" : "Conferir departamentos"}
+  const exportActions = (
+    <div className="flex flex-wrap gap-2">
+      {departmentReview && (
+        <button type="button" disabled={!!busy} className={`${buttonClass} border border-slate-300 text-slate-700`}
+          onClick={() => { setAccounts({}); setReport(departmentReview); }}>
+          Revisar departamentos
         </button>
-      </div>
+      )}
+      <button type="button" onClick={() => void process("export")} disabled={!!busy}
+        className={`${buttonClass} bg-emerald-700 text-white hover:bg-emerald-800`}>
+        <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />
+        {busy === "export" ? "Exportando…" : "Exportar Excel"}
+      </button>
+    </div>
+  );
+
+  return (
+    <>
+      <button type="button" onClick={() => void process("preview")} disabled={!movements || !roster || !!busy || !!report}
+        className={`${buttonClass} bg-blue-700 text-white hover:bg-blue-800`}>
+        {busy === "preview" && !report && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+        {busy === "preview" && !report ? "Conferindo…" : "Conferir departamentos"}
+      </button>
       {error && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
       {report && (
         <>
           <p role="status" className="text-sm text-slate-600">
-            {report.movement_count} movimentos de {report.employee_count} funcionários.
+            {"movement_count" in report ? `${report.movement_count} movimentos de ` : ""}
+            {report.employee_count} funcionários no relatório.
             {pending.length > 0 && ` ${remaining} departamentos ainda precisam ser preenchidos.`}
           </p>
           {pending.length > 0 ? (
@@ -117,7 +187,7 @@ export default function PayrollPostingsView() {
                 </label>
                 <label className="grid gap-1 text-sm">
                   Departamento para preenchimento em lote
-                  <input className={inputClass} list="payroll-departments" maxLength={160} value={batchDepartment}
+                  <input className={inputClass} list={departmentsId} maxLength={160} value={batchDepartment}
                     onChange={(event) => setBatchDepartment(event.target.value)} />
                 </label>
                 <button type="button" onClick={applyBatch}
@@ -126,7 +196,7 @@ export default function PayrollPostingsView() {
                   Preencher {unassignedVisible.length} {filter.trim() ? "resultado(s) filtrado(s)" : "pendência(s)"}
                 </button>
               </div>
-              <datalist id="payroll-departments">
+              <datalist id={departmentsId}>
                 {report.departments.map((department) => <option key={department} value={department} />)}
               </datalist>
               <div className="max-h-[50vh] overflow-auto rounded-lg border border-slate-200">
@@ -140,7 +210,7 @@ export default function PayrollPostingsView() {
                         <td className="font-medium">{row.name}</td><td>{row.registration || "—"}</td><td>{row.reason}</td>
                         <td>
                           <input aria-label={`Departamento de ${row.name}`} className={inputClass}
-                            list="payroll-departments" maxLength={160} value={assignments[row.id] ?? ""} disabled={!!busy}
+                            list={departmentsId} maxLength={160} value={assignments[row.id] ?? ""} disabled={!!busy}
                             onChange={(event) => setAssignments((current) => ({ ...current, [row.id]: event.target.value }))} />
                         </td>
                       </tr>
@@ -154,6 +224,14 @@ export default function PayrollPostingsView() {
                 {busy === "preview" ? "Gerando resumo…" : "Gerar resumo"}
               </button>
             </div>
+          ) : "columns" in report ? (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <h2 className="text-lg font-bold text-slate-900">Resumo por departamento</h2>
+                {exportActions}
+              </div>
+              <DepartmentReportTable report={report} />
+            </div>
           ) : (
             <>
               <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
@@ -162,19 +240,7 @@ export default function PayrollPostingsView() {
                     <h2 className="text-lg font-bold text-slate-900">Resumo dos lançamentos</h2>
                     <p className="text-sm text-slate-600">Preencha as contas de débito e crédito se quiser incluí-las no Excel.</p>
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    {departmentReview && (
-                      <button type="button" disabled={!!busy} className={`${buttonClass} border border-slate-300 text-slate-700`}
-                        onClick={() => { setAccounts({}); setReport(departmentReview); }}>
-                        Revisar departamentos
-                      </button>
-                    )}
-                    <button type="button" onClick={() => void process("export")} disabled={!!busy}
-                      className={`${buttonClass} bg-emerald-700 text-white hover:bg-emerald-800`}>
-                      <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />
-                      {busy === "export" ? "Exportando…" : "Exportar Excel"}
-                    </button>
-                  </div>
+                  {exportActions}
                 </div>
                 <div className="overflow-auto rounded-lg border border-slate-200">
                   <table className={tableClass}>
@@ -240,6 +306,41 @@ export default function PayrollPostingsView() {
           )}
         </>
       )}
-    </section>
+    </>
+  );
+}
+
+
+function DepartmentReportTable({ report }: { report: PayrollDepartmentReport }) {
+  const renderRows = (department: string, rows: PayrollDepartmentReport["total_rows"]) => rows.map((row, index) => (
+    <tr key={row.item}>
+      {index === 0 && <th scope="rowgroup" rowSpan={rows.length} className="align-top">{department}</th>}
+      {report.has_items && <th scope="row" className="font-medium">{row.item}</th>}
+      {row.amounts.map((amount, column) => (
+        <td key={report.columns[column]} className="whitespace-nowrap text-right font-mono">{formatMoney(amount)}</td>
+      ))}
+    </tr>
+  ));
+
+  return (
+    <div className="overflow-auto rounded-lg border border-slate-200">
+      <table className={tableClass}>
+        <thead className="bg-slate-100 text-slate-700">
+          <tr>
+            <th scope="col">Dpto</th>
+            {report.has_items && <th scope="col">Linha da provisão</th>}
+            {report.columns.map((column) => <th scope="col" key={column} className="text-right">{column}</th>)}
+          </tr>
+        </thead>
+        {report.department_rows.map(({ department, rows }) => (
+          <tbody key={department} className="divide-y divide-slate-100 border-t border-slate-200">
+            {renderRows(department, rows)}
+          </tbody>
+        ))}
+        <tfoot className="divide-y divide-slate-200 bg-slate-100 font-bold text-slate-800">
+          {renderRows("Total geral", report.total_rows)}
+        </tfoot>
+      </table>
+    </div>
   );
 }

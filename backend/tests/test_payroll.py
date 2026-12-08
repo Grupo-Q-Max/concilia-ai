@@ -20,6 +20,30 @@ def workbook(rows):
     return output.getvalue()
 
 
+def provision_workbook(principal, items, total=30):
+    header = ["Código", "Nome do empregado", None, principal, "Encargos", None, None, None, None, "Total"]
+    charges = [None] * 4 + ["INSS Empresa", "INSS RAT", "INSS Terc.", "FGTS", "PIS"]
+    rows = [header, charges]
+    for code, name, amount in ((1, "Funcionária Á", 10), (2, "Funcionário B", 20)):
+        rows.append([code, name])
+        rows.extend([[None, None, item, amount, 0, 0, 0, 0, 0, amount] for item in items])
+    rows.append(["Total Geral:"])
+    rows.extend([[None, None, item, total, 0, 0, 0, 0, 0, total] for item in items])
+    return workbook(rows)
+
+
+def employer_charges_workbook():
+    return workbook([
+        ["Código", "Nome do empregado", None, "Remuneração", "FGTS", "FGTS Rescisório",
+         "INSS Emp.", "INSS Terc.", "RAT", "Deduções", "PIS", "Total"],
+        ["EMPREGADOS"],
+        [1, "Funcionária Á", "Total:", 100, 8, 0, 20, 0, 2, 0, 0, 30],
+        ["CONTRIBUINTES"],
+        [2, "Funcionário B", "Total:", 200, 0, 0, 40, 0, 0, 0, 0, 40],
+        [None, None, "Total:", 300, 8, 0, 60, 0, 2, 0, 0, 70],
+    ])
+
+
 class TestPayroll(TestCase):
     def test_preview_dpto_review_and_excel(self):
         movements = workbook([
@@ -59,6 +83,10 @@ class TestPayroll(TestCase):
         self.assertEqual(review["movement_count"], 4)
         self.assertEqual([row["registration"] for row in review["pending"]], ["2"])
         self.assertEqual(review["summary"], [])
+        csv_roster = ("setores.csv", "DPTO;EMPREGADO\nOperações;FUNCIONARIA A\n".encode())
+        csv_preview = client.post("/api/payroll/preview", files={**files, "roster": csv_roster}, headers=headers)
+        self.assertEqual(csv_preview.status_code, 200, csv_preview.text)
+        self.assertEqual(csv_preview.json(), review)
         self.assertEqual(client.post("/api/payroll/export", files=files, headers=headers).status_code, 409)
 
         form = {"assignments": json.dumps({review["pending"][0]["id"]: "Operações"})}
@@ -79,3 +107,50 @@ class TestPayroll(TestCase):
             self.assertEqual(line[:6], ("Provento", "3 - Horas férias", "Operações", 0.3, "001.02", "002.03"))
             self.assertIn("Informativos", exported.sheetnames)
             exported.close()
+
+        vacation = (
+            "Valor transferido", "Saldo prov. anterior", "Provisão do mês", "Diferença no mês", "Provisionado no mês",
+            "Gozadas no mês", "Indenizadas no mês", "Estorno de férias", "Valor a transferir", "Saldo atual",
+        )
+        thirteenth = (
+            "Valor transferido", "Saldo prov. anterior", "Provisão do mês", "Ajuste no mês", "Provisionado no mês",
+            "13º pago no mês", "13º adiant. no mês", "Estorno de 13º", "Valor a transferir", "Saldo atual",
+        )
+        for report_type, source, principal, total in (
+            ("vacation", provision_workbook("Férias", vacation), "Férias", "30.00"),
+            ("thirteenth", provision_workbook("13º Salário", thirteenth), "13º Salário", "30.00"),
+            ("employer_charges", employer_charges_workbook(), "Remuneração", "300.00"),
+        ):
+            with self.subTest(report_type=report_type):
+                report_files = {**files, "movements": ("relatorio.xlsx", source)}
+                fields = {"report_type": report_type}
+                preview = client.post("/api/payroll/preview", headers=headers, files=report_files, data=fields)
+                self.assertEqual(preview.status_code, 200, preview.text)
+                review = preview.json()
+                self.assertEqual(review["columns"][0], principal)
+                self.assertEqual(review["department_rows"], [])
+                self.assertEqual(review["total_rows"][0]["amounts"][0], total)
+                self.assertEqual(len(review["pending"]), 1)
+                self.assertEqual(client.post("/api/payroll/export", headers=headers, files=report_files, data=fields).status_code, 409)
+
+                fields["assignments"] = json.dumps({review["pending"][0]["id"]: "Administrativo"})
+                preview = client.post("/api/payroll/preview", headers=headers, files=report_files, data=fields)
+                self.assertEqual(preview.status_code, 200, preview.text)
+                summary = preview.json()
+                self.assertEqual(summary["pending"], [])
+                self.assertEqual([dept["department"] for dept in summary["department_rows"]], ["Administrativo", "Operações"])
+                response = client.post("/api/payroll/export", headers=headers, files=report_files, data=fields)
+                self.assertEqual(response.status_code, 200)
+                with BytesIO(response.content) as file:
+                    exported = load_workbook(file, read_only=True)
+                    try:
+                        rows = list(exported["Total geral"].values)
+                        data = next(row for row in rows if row[0] == "Total geral")
+                        self.assertEqual(data[2 if summary["has_items"] else 1], float(total))
+                    finally:
+                        exported.close()
+
+        inconsistent = {**files, "movements": ("ferias.xlsx", provision_workbook("Férias", vacation, total=31))}
+        error = client.post("/api/payroll/preview", headers=headers, files=inconsistent, data={"report_type": "vacation"})
+        self.assertEqual(error.status_code, 422)
+        self.assertIn("não confere com o total geral", error.json()["detail"])

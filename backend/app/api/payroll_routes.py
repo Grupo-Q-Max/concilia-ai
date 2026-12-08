@@ -11,6 +11,7 @@ from fastapi.responses import Response
 
 from app.auth import get_current_user
 from app.engine.payroll import build_payroll
+from app.engine.payroll_reports import REPORT_FILENAMES, PayrollReportType, build_department_report
 from app.engine.tab_export import make_workbook
 from app.operations_security_v5 import validate_uploaded_file_v5
 
@@ -37,7 +38,7 @@ def _json_fields(payload, *, accounts=False):
         raise HTTPException(422, "Preenchimento inválido. Confira os departamentos e as contas informadas.") from exc
 
 
-def _read_report(movements, roster, assignments):
+def _read_report(movements, roster, assignments, report_type):
     uploads = (movements, roster)
     extensions = [validate_uploaded_file_v5(upload, _FORMATS)["suffix"] for upload in uploads]
     departments = _json_fields(assignments)
@@ -47,7 +48,9 @@ def _read_report(movements, roster, assignments):
             with path.open("wb") as target:
                 shutil.copyfileobj(upload.file, target)
         try:
-            return build_payroll(*paths, departments)
+            if report_type == "movements":
+                return build_payroll(*paths, departments)
+            return build_department_report(*paths, departments, report_type)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
@@ -57,8 +60,9 @@ def payroll_preview(
     movements: UploadFile = File(...),
     roster: UploadFile = File(...),
     assignments: str = Form("{}"),
+    report_type: PayrollReportType = Form("movements"),
 ):
-    return _read_report(movements, roster, assignments)
+    return _read_report(movements, roster, assignments, report_type)
 
 
 def _export_sheets(report, accounts):
@@ -88,22 +92,43 @@ def _export_sheets(report, accounts):
     return sheets
 
 
+def _department_sheets(report):
+    def rows(department, values):
+        for value in values:
+            heading = {"Dpto": department}
+            if report["has_items"]:
+                heading["Linha da provisão"] = value["item"]
+            heading.update(zip(report["columns"], map(Decimal, value["amounts"]), strict=True))
+            yield heading
+
+    return {
+        "Por departamento": [
+            row for section in report["department_rows"] for row in rows(section["department"], section["rows"])
+        ],
+        "Total geral": list(rows("Total geral", report["total_rows"])),
+    }
+
+
 @router.post("/export")
 def payroll_export(
     movements: UploadFile = File(...),
     roster: UploadFile = File(...),
     assignments: str = Form("{}"),
     accounts: str = Form("{}"),
+    report_type: PayrollReportType = Form("movements"),
 ):
-    report = _read_report(movements, roster, assignments)
+    report = _read_report(movements, roster, assignments, report_type)
     if report["pending"]:
         raise HTTPException(409, "Preencha os departamentos pendentes antes de exportar.")
-    entries = _json_fields(accounts, accounts=True)
-    workbook = make_workbook(
-        _export_sheets(report, entries), money_fields={"Valor", "Proventos", "Descontos", "Informativos", "Líquido"},
-    )
+    if report_type == "movements":
+        entries = _json_fields(accounts, accounts=True)
+        workbook = make_workbook(
+            _export_sheets(report, entries), money_fields={"Valor", "Proventos", "Descontos", "Informativos", "Líquido"},
+        )
+    else:
+        workbook = make_workbook(_department_sheets(report), money_fields=set(report["columns"]))
     return Response(
         workbook.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": 'attachment; filename="lancamentos_folha.xlsx"'},
+        headers={"Content-Disposition": f'attachment; filename="{REPORT_FILENAMES[report_type]}"'},
     )
