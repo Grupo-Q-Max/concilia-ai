@@ -2057,7 +2057,7 @@ def manual_match(job_id: str, payload: ManualMatchRequest, authorization: Option
             ]
 
             current_candidates = build_suggestions_v5(
-                current_transactions
+                current_transactions, account_type=acc_type
             )
 
             try:
@@ -2816,13 +2816,17 @@ def export_tab(job_id: str, tab: str, token: Optional[str] = Query(None), author
         summary=data['summary']
         sheets={'Resumo':[{'Empresa':job['company_name'],'Periodo':job['period'],'Saldo anterior':job['initial_balance'],'Debitos':job['total_debits'],'Creditos':job['total_credits'],'Saldo final':job['final_reported_balance'],**{k:v for k,v in summary.items() if not isinstance(v,(dict,list))}}], 'Evolucao mensal':data['monthly_evolution'],'Status':data['status_distribution']}
     elif tab=='composition':
-        c=get_job_summary(job_id, authorization=effective_auth)['summary']['composition_v3']
-        sheets={
-            'Resumo': [{k:v for k,v in c.items()
-                        if k not in ('rows','payment_details')}],
-            'Composicao': c['rows'],
-            'Detalhamento das Baixas': c['payment_details']
+        from app.engine.full_export_v5 import clean_records
+
+        result = get_job_summary(job_id, authorization=effective_auth)['summary']['composition_v3']
+        sheets = {
+            'Resumo': [{key: value for key, value in result.items()
+                        if key not in ('rows', 'payment_details', 'opening_rows')}],
+            'Composicao': result['rows'],
+            'Detalhamento das Baixas': result['payment_details'],
         }
+        if result['opening_rows']:
+            sheets['Saldo anterior residual'] = clean_records(result['opening_rows'])
     elif tab=='reconciled': sheets={'Conciliados':get_reconciled_pairs(job_id, authorization=effective_auth)}
     elif tab=='open': sheets={'Notas em aberto':get_open_invoices(job_id, authorization=effective_auth)}
     elif tab=='divergences':

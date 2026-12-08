@@ -522,9 +522,7 @@ export const api = {
   },
 
   getTabExportUrl(jobId: string, tab: string) {
-    const token = getStoredAuthToken();
-    const qs = token ? `?token=${encodeURIComponent(token)}` : "";
-    return `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/export/tab/${encodeURIComponent(tab)}${qs}`;
+    return `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/export/tab/${encodeURIComponent(tab)}`;
   },
 
   getExcelExportUrl(jobId: string) {
