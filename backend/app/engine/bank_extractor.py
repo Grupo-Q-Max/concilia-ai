@@ -243,6 +243,8 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
     full_upper = full_text.upper()
 
     def _detect_bank(text_u: str) -> Optional[str]:
+        if "STONE" in text_u and ("EXTRATO DE CONTA CORRENTE" in text_u or "RESERVA STONE" in text_u or "STONE.COM.BR" in text_u):
+            return "Stone"
         if "ITAÚ" in text_u or "ITAU" in text_u or "APLIC AUT MAIS" in text_u:
             return "Banco Itaú"
         if "BRADESCO" in text_u:
@@ -259,6 +261,8 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
             return "Sicoob"
         if "SICREDI" in text_u:
             return "Sicredi"
+        if "STONE" in text_u:
+            return "Stone"
         return None
 
     bank_name = _detect_bank(header_upper) or _detect_bank(full_upper) or "Banco Itaú"
@@ -284,14 +288,15 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
 
     # Detect Period
     period = ""
-    m_per = re.search(r"(\d{2}/\d{2}/\d{4})\s*(?:a|à|-|até)\s*(\d{2}/\d{2}/\d{4})", full_text)
+    m_per = re.search(r"(\d{2}/\d{2}/\d{2,4})\s*(?:a|à|-|até)\s*(\d{2}/\d{2}/\d{2,4})", full_text)
     if m_per:
         period = f"{m_per.group(1)} a {m_per.group(2)}"
 
     # Detect Year default from period or current year
     default_year = str(datetime.now().year)
     if m_per:
-        default_year = m_per.group(1).split("/")[-1]
+        yr_part = m_per.group(1).split("/")[-1]
+        default_year = ("20" + yr_part) if len(yr_part) == 2 else yr_part
 
     initial_balance = Decimal("0.00")
     final_balance = Decimal("0.00")
@@ -333,6 +338,11 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
         if "-" in raw_amt or "-" in after_amt or re.search(r"\b(D|DEB|DEBITO)\b", after_amt, re.I):
             return True
         if "C" in after_amt or "+" in after_amt or re.search(r"\b(C|CRED|CREDITO)\b", after_amt, re.I):
+            return False
+        # Explicit TIPO column (e.g. Stone: "Saída" / "Entrada") overrides missing OCR minus sign
+        if re.match(r"^(?:SA[IÍ]DA)\b", hist_cand_u):
+            return True
+        if re.match(r"^ENTRADA\b", hist_cand_u):
             return False
         # If the statement uses explicit '-' on debits, an unsigned number is a credit (+)
         if pdf_has_explicit_minus:
@@ -427,10 +437,11 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
             hist_text = line[m_date.end():amt_match.start()].strip()
 
         # Reassemble wrapped PDF table descriptions (e.g. "RENDIMENTOS REND PAGO APLIC" on line_idx-1
-        # and "AUT MAIS" on line_idx+1 when date+amount sit centered on line_idx).
+        # and "AUT MAIS" on line_idx+1, or Stone where line_idx has "Saída" and line_idx-1 has counterparty).
         hist_text = re.sub(r"\s+", " ", hist_text).strip()
-        if not hist_text:
-            parts: List[str] = []
+        is_type_only = hist_text.upper() in ("SAÍDA", "SAIDA", "ENTRADA")
+        if not hist_text or is_type_only:
+            parts: List[str] = [hist_text] if is_type_only else []
             if line_idx > 0 and (line_idx - 1) not in consumed_desc_indices and _is_orphan_desc_line(lines[line_idx - 1]):
                 parts.append(lines[line_idx - 1].strip())
                 consumed_desc_indices.add(line_idx - 1)
@@ -438,7 +449,7 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
                 # Only attach the next line if the line after it is NOT another empty-history transaction that owns it
                 next_is_owned_by_following = (
                     line_idx + 2 < len(lines)
-                    and bool(re.match(r"^\s*\d{2}[/.-]\d{2}(?:[/.-]\d{2,4})?\s+[-+]?\d", lines[line_idx + 2]))
+                    and bool(re.match(r"^\s*\d{2}[/.-]\d{2}(?:[/.-]\d{2,4})?\s+(?:(?:Sa[ií]da|Entrada)\s+)?[-+]?(?:R\$\s*)?\d", lines[line_idx + 2], re.I))
                 )
                 if not next_is_owned_by_following:
                     parts.append(lines[line_idx + 1].strip())
@@ -449,7 +460,7 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
             if line_idx + 1 < len(lines) and (line_idx + 1) not in consumed_desc_indices and _is_orphan_desc_line(lines[line_idx + 1]):
                 next_is_owned_by_following = (
                     line_idx + 2 < len(lines)
-                    and bool(re.match(r"^\s*\d{2}[/.-]\d{2}(?:[/.-]\d{2,4})?\s+[-+]?\d", lines[line_idx + 2]))
+                    and bool(re.match(r"^\s*\d{2}[/.-]\d{2}(?:[/.-]\d{2,4})?\s+(?:(?:Sa[ií]da|Entrada)\s+)?[-+]?(?:R\$\s*)?\d", lines[line_idx + 2], re.I))
                 )
                 if not next_is_owned_by_following:
                     hist_text = re.sub(r"\s+", " ", f"{hist_text} {lines[line_idx + 1].strip()}").strip()
@@ -492,10 +503,42 @@ def extract_transactions_from_pdf(pdf_path: str) -> Dict[str, Any]:
             "balance": bal_val,
             "category": cat,
             "internal": internal,
+            "_printed_balance": bal_match is not None and raw_bal_str is not None,
         })
 
-    reported_final = None
-    if reported_daily:
+    # Detect reverse-chronological statements (e.g. Stone, Nubank) using printed running balances.
+    printed_non_internal = [tx for tx in transactions if tx.get("_printed_balance") and not tx.get("internal")]
+    forward_hits = 0
+    reverse_hits = 0
+    for idx_p in range(len(printed_non_internal) - 1):
+        a_tx = printed_non_internal[idx_p]
+        b_tx = printed_non_internal[idx_p + 1]
+        if a_tx["balance"] + b_tx["amount"] == b_tx["balance"]:
+            forward_hits += 1
+        if b_tx["balance"] + a_tx["amount"] == a_tx["balance"]:
+            reverse_hits += 1
+    if reverse_hits > forward_hits and reverse_hits >= 1:
+        transactions.reverse()
+
+    # If the statement has verified per-row printed balances and no explicit "SALDO ANTERIOR" line
+    # (e.g. Stone), derive exact initial balance from the oldest row and refresh daily/final balances.
+    last_printed_balance = None
+    if (forward_hits + reverse_hits) >= 1 and transactions:
+        if not has_initial and transactions[0].get("_printed_balance"):
+            first_tx = transactions[0]
+            first_delta = Decimal("0.00") if first_tx.get("internal") else first_tx["amount"]
+            initial_balance = first_tx["balance"] - first_delta
+            has_initial = True
+        for tx in transactions:
+            if tx.get("_printed_balance"):
+                reported_daily[tx["trans_date"]] = tx["balance"]
+                last_printed_balance = tx["balance"]
+
+    for tx in transactions:
+        tx.pop("_printed_balance", None)
+
+    reported_final = last_printed_balance
+    if reported_final is None and reported_daily:
         reported_final = reported_daily[max(reported_daily)]
     if transactions or has_initial:
         # Saldo final = saldo inicial + movimentação real (sem totalizadores nem movimentos internos)

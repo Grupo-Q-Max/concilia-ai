@@ -120,6 +120,70 @@ class BankExtractorPdfFixesTests(unittest.TestCase):
         self.assertEqual(ws_div["D2"].value, -200.0)
         wb_e.close()
 
+    def test_stone_reverse_chronological_statement_balances_and_wrapped_rows(self):
+        lines = [
+            "Extrato de Conta Corrente stone",
+            "Emitido em 3 de dezembro de 2026 às 16:52:28",
+            "Período: 01/01/26 a 03/12/26",
+            "DATA TIPO DESCRIÇÃO VALOR SALDO CONTRAPARTE",
+            "04/01/26 Saída AYNOA PIRES PENA LANDIM -R$ 50,00 R$ 4.007,95",
+            "04/01/26 Saída Sim -R$ 57,00 R$ 4.057,95",
+            "04/01/26 Saída Diana Da Silva Fernandes -R$ 50,00 R$ 4.114,95",
+            "04/01/26 Saída RAFAEL LEITE DOS SANTOS -R$ 35,00 R$ 4.164,95",
+            "04/01/26 Saída LUCIANO JOSE DA SILVA -R$ 250,00 R$ 4.199,95",
+            "04/01/26 Saída JONAS HENRIQUE DA SILVA -R$ 10,00 R$ 4.449,95",
+            "03/01/26 Saída PADARIA ASTRO REI -R$ 124,79 R$ 4.459,95",
+            "03/01/26 Saída Josenascimentodos -R$ 24,08 R$ 4.584,74",
+            "03/01/26 Saída Dinheiro Guardado Reserva Stone -R$ 540,00 R$ 4.608,82",
+            "03/01/26 Saída Dinheiro Guardado Reserva Stone -R$ 270,00 R$ 5.148,82",
+            "03/01/26 Entrada Diana da Silva Fernandes R$ 5.400,00 R$ 5.418,82",
+            "03/01/26 Saída Cicera De Souza -R$ 150,00 R$ 18,82",
+            "02/01/26 Saída GETNINJAS LTDA -R$ 179,00 R$ 168,82",
+            "02/01/26 Saída LENIRA ANTUNES -R$ 26,66 R$ 347,82",
+            "ROTA 64",
+            "01/01/26 Saída R$ 68,49 R$ 374,48",  # simulates OCR dropping thin orange '-'
+            "Débito | Físico",
+            "01/01/26 Saída DL*GOOGLE YouTub -R$ 21,90 R$ 442,97",
+            "01/01/26 Saída ECOILHA -R$ 40,00 R$ 464,87",
+            "01/01/26 Saída ONTIME ECOILHA -R$ 34,50 R$ 504,87",
+            "01/01/26 Saída SUPERMERCADOS MINIMAXX -R$ 256,81 R$ 539,37",
+        ]
+        fake_page = MagicMock()
+        fake_page.extract_text.return_value = "\n".join(lines)
+        fake_pdf = MagicMock()
+        fake_pdf.__enter__.return_value = fake_pdf
+        fake_pdf.__exit__.return_value = None
+        fake_pdf.pages = [fake_page]
+
+        with patch("pdfplumber.open", return_value=fake_pdf):
+            res = extract_transactions_from_pdf("fake_stone.pdf")
+        self.assertEqual(res["bank_name"], "Stone")
+        self.assertEqual(res["period"], "01/01/26 a 03/12/26")
+        self.assertEqual(res["initial_balance"], Decimal("796.18"))
+        self.assertEqual(res["final_balance"], Decimal("4007.95"))
+        self.assertEqual(res["reported_final_balance"], Decimal("4007.95"))
+        self.assertEqual(len(res["transactions"]), 19)
+        # Chronological order: oldest (01/01/2026) first, newest (04/01/2026) last
+        self.assertEqual(res["transactions"][0]["trans_date"], "2026-01-01")
+        self.assertEqual(res["transactions"][0]["amount"], Decimal("-256.81"))
+        self.assertEqual(res["transactions"][0]["balance"], Decimal("539.37"))
+        self.assertEqual(res["transactions"][-1]["trans_date"], "2026-01-04")
+        self.assertEqual(res["transactions"][-1]["balance"], Decimal("4007.95"))
+        # Wrapped ROTA 64 row preserved counterparty and inferred outflow from "Saída"
+        rota = next(t for t in res["transactions"] if "ROTA 64" in t["history"])
+        self.assertEqual(rota["amount"], Decimal("-68.49"))
+        self.assertEqual(rota["balance"], Decimal("374.48"))
+        # Exact daily closing balances
+        self.assertEqual(
+            res["reported_daily_balances"],
+            {
+                "2026-01-01": Decimal("374.48"),
+                "2026-01-02": Decimal("168.82"),
+                "2026-01-03": Decimal("4459.95"),
+                "2026-01-04": Decimal("4007.95"),
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
