@@ -71,10 +71,17 @@ def _amount(value, row_number):
 
 
 @dataclass(frozen=True, slots=True)
-class Movement:
-    employee_id: str
+class PayrollEmployee:
     name: str
     registration: str
+
+    @property
+    def employee_id(self):
+        return f"registro:{self.registration}" if self.registration else f"nome:{_key(self.name)}"
+
+
+@dataclass(frozen=True, slots=True)
+class Movement(PayrollEmployee):
     event_code: str
     event: str
     kind: str
@@ -118,8 +125,7 @@ def read_movements(path):
             code, event = block
         elif not code and (match := _EVENT.fullmatch(event)):
             code, event = match.groups()
-        employee_id = f"registro:{registration}" if registration else f"nome:{_key(name)}"
-        movements.append(Movement(employee_id, name, registration, code, event, kind, _amount(amount, row_number)))
+        movements.append(Movement(name, registration, code, event, kind, _amount(amount, row_number)))
     if not movements:
         raise ValueError("Nenhum movimento encontrado. Confira as colunas de funcionário, evento, valor e tipo.")
     return movements
@@ -129,7 +135,7 @@ def read_departments(path):
     fields = {}
     by_code, by_name = defaultdict(set), defaultdict(set)
     options = {}
-    for row in universal_read_spreadsheet(str(path)).itertuples(index=False, name=None):
+    for row in universal_read_spreadsheet(str(path), min_csv_columns=2).itertuples(index=False, name=None):
         values = [_text(value) for value in row if _text(value)]
         if not values:
             continue
@@ -155,15 +161,14 @@ def read_departments(path):
     return by_code, by_name, options
 
 
-def build_payroll(movements_path, roster_path, assignments):
-    movements = read_movements(movements_path)
+def resolve_departments(records, roster_path, assignments):
     by_code, by_name, options = read_departments(roster_path)
     employees = {}
-    counts = Counter(row.employee_id for row in movements)
-    for row in movements:
+    counts = Counter(row.employee_id for row in records)
+    for row in records:
         previous = employees.setdefault(row.employee_id, row)
         if _key(previous.name) != _key(row.name):
-            raise ValueError("O relatório tem nomes diferentes na mesma matrícula. Confira o arquivo de movimentos.")
+            raise ValueError("O relatório tem nomes diferentes na mesma matrícula. Confira o relatório enviado.")
     same_names = Counter(_key(row.name) for row in employees.values())
     departments, pending = {}, []
     for employee_id, row in employees.items():
@@ -178,12 +183,23 @@ def build_payroll(movements_path, roster_path, assignments):
                 "reason": "Vínculo ambíguo" if len(candidates) > 1 or same_names[name] > 1 else "Departamento não localizado",
             })
 
+    review = {
+        "employee_count": len(employees),
+        "pending": sorted(pending, key=lambda row: _key(row["name"])),
+        "departments": sorted(options.values(), key=_key),
+    }
+    return departments, review
+
+
+def build_payroll(movements_path, roster_path, assignments):
+    movements = read_movements(movements_path)
+    departments, review = resolve_departments(movements, roster_path, assignments)
     grouped = {}
     totals = defaultdict(lambda: Decimal(0))
     department_totals = defaultdict(lambda: defaultdict(lambda: Decimal(0)))
     for row in movements:
         totals[row.kind] += row.amount
-        if pending:
+        if review["pending"]:
             continue
         department = departments[row.employee_id]
         department_totals[department][row.kind] += row.amount
@@ -198,8 +214,8 @@ def build_payroll(movements_path, roster_path, assignments):
         int(row["event_code"]) if row["event_code"].isdigit() else 0, _key(row["event"]),
     ))
     return {
-        "employee_count": len(employees), "movement_count": len(movements), "pending": sorted(pending, key=lambda row: _key(row["name"])),
-        "departments": sorted(options.values(), key=_key),
+        **review,
+        "movement_count": len(movements),
         "summary": [dict(row, amount=str(row["amount"])) for row in ordered if row["kind"] != "Informativo"],
         "informational": [dict(row, amount=str(row["amount"])) for row in ordered if row["kind"] == "Informativo"],
         "department_totals": [

@@ -55,7 +55,7 @@ def parse_currency(val: Any) -> Decimal:
     except (InvalidOperation, ValueError):
         return Decimal('0.00')
 
-def universal_read_spreadsheet(file_path: str) -> pd.DataFrame:
+def universal_read_spreadsheet(file_path: str, *, min_csv_columns: int = 3) -> pd.DataFrame:
     """
     Universally loads any spreadsheet or tabular file, even if:
     - An .xlsx file was saved with .xls extension
@@ -160,7 +160,7 @@ def universal_read_spreadsheet(file_path: str) -> pd.DataFrame:
         for sep in [';', ',', '\t', '|']:
             try:
                 df = pd.read_csv(file_path, sep=sep, header=None, encoding=encoding)
-                if df.shape[1] >= 3 and df.shape[0] >= 1:
+                if df.shape[1] >= min_csv_columns and df.shape[0] >= 1:
                     return df
             except Exception:
                 pass
