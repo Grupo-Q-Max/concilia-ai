@@ -11,7 +11,8 @@ from app.engine.opening_storage_v5 import opening_state
 SAFE_TYPES = {
     "MANUAL",
     "EXACT_1_TO_1",
-    "PARTIAL"
+    "PARTIAL",
+    "CENT_DIFFERENCE",
 }
 
 
@@ -28,13 +29,13 @@ def get_transaction(conn, job_id, trans_id):
     return dict(row)
 
 
-def validate_transaction(conn, job_id, t):
+def validate_transaction(conn, job_id, t, *, account_type="PAYABLE"):
 
     if t.get("is_duplicate") or t.get("is_reversal"):
         raise ValueError("Duplicidade ou estorno exige revisao.")
 
     if t["status"] not in (
-        "CONCILIADO", "PARCIAL", "EM_ABERTO", "SEM_PROVISAO"
+        "CONCILIADO", "PARCIAL", "EM_ABERTO", "SEM_PROVISAO", "DIVERGENCIA_CENTAVOS"
     ):
         raise ValueError("Status do lancamento exige revisao.")
 
@@ -45,7 +46,10 @@ def validate_transaction(conn, job_id, t):
     if min(original, matched, remaining) < 0:
         raise ValueError("Valores negativos inconsistentes.")
 
-    if matched + remaining != original:
+    if t["status"] == "DIVERGENCIA_CENTAVOS":
+        if matched > original or (original - (matched + remaining)) > Decimal("0.05"):
+            raise ValueError("Saldo do lancamento inconsistente.")
+    elif matched + remaining != original:
         raise ValueError("Saldo do lancamento inconsistente.")
 
     recs = [
@@ -60,6 +64,7 @@ def validate_transaction(conn, job_id, t):
     ]
 
     total = Decimal("0.00")
+    inv_side = "DEBIT" if account_type == "RECEIVABLE" else "CREDIT"
 
     for r in recs:
 
@@ -73,7 +78,7 @@ def validate_transaction(conn, job_id, t):
 
         field = (
             "invoice_trans_id"
-            if t["trans_type"] == "CREDIT"
+            if t["trans_type"] == inv_side
             else "payment_trans_id"
         )
 
@@ -113,11 +118,11 @@ def validate_transaction(conn, job_id, t):
         )
 
 
-def restore_transaction(conn, job_id, t, amount):
+def restore_transaction(conn, job_id, t, amount, *, account_type="PAYABLE"):
 
-    matched = money(t["matched_amount"]) - amount
-    remaining = money(t["remaining_amount"]) + amount
     original = money(t["amount"])
+    matched = money(t["matched_amount"]) - amount
+    remaining = original - matched
 
     if matched < 0 or remaining > original:
         raise ValueError("Desfazimento excede o saldo original.")
@@ -125,9 +130,10 @@ def restore_transaction(conn, job_id, t, amount):
     if matched + remaining != original:
         raise ValueError("Saldo restaurado inconsistente.")
 
+    inv_side = "DEBIT" if account_type == "RECEIVABLE" else "CREDIT"
     if matched > 0:
         status = "PARCIAL"
-    elif t["trans_type"] == "CREDIT":
+    elif t["trans_type"] == inv_side:
         status = "EM_ABERTO"
     else:
         status = "SEM_PROVISAO"
@@ -208,14 +214,19 @@ def undo_match(conn, job_id, match_id, origin, reason):
             conn, job_id, record["payment_trans_id"]
         )
 
-        if inv["trans_type"] != "CREDIT":
-            raise ValueError("Credito invalido.")
+        job_row = conn.execute("SELECT account_type FROM jobs WHERE id=?", (job_id,)).fetchone()
+        account_type = (dict(job_row).get("account_type") if job_row else None) or "PAYABLE"
+        inv_side = "DEBIT" if account_type == "RECEIVABLE" else "CREDIT"
+        pay_side = "CREDIT" if account_type == "RECEIVABLE" else "DEBIT"
 
-        if pay["trans_type"] != "DEBIT":
-            raise ValueError("Debito invalido.")
+        if inv["trans_type"] != inv_side:
+            raise ValueError("Lancamento de nota invalido.")
 
-        validate_transaction(conn, job_id, inv)
-        validate_transaction(conn, job_id, pay)
+        if pay["trans_type"] != pay_side:
+            raise ValueError("Lancamento de pagamento invalido.")
+
+        validate_transaction(conn, job_id, inv, account_type=account_type)
+        validate_transaction(conn, job_id, pay, account_type=account_type)
 
         amount = money(record["reconciled_amount"])
 
@@ -223,11 +234,11 @@ def undo_match(conn, job_id, match_id, origin, reason):
             raise ValueError("Valor de baixa invalido.")
 
         restored.append(
-            restore_transaction(conn, job_id, inv, amount)
+            restore_transaction(conn, job_id, inv, amount, account_type=account_type)
         )
 
         restored.append(
-            restore_transaction(conn, job_id, pay, amount)
+            restore_transaction(conn, job_id, pay, amount, account_type=account_type)
         )
 
         conn.execute(

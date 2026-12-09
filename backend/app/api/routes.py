@@ -3601,7 +3601,17 @@ def undo_match_v5(job_id: str, payload: UndoMatchV5Request, authorization: Optio
             conn, dict(job)
         )
 
-        if not before["valid"]:
+        target_rec = (
+            conn.execute(
+                "SELECT match_type FROM reconciliations WHERE job_id=? AND id=?",
+                (job_id, payload.match_id),
+            ).fetchone()
+            if payload.origin == "CURRENT"
+            else None
+        )
+        is_cent_undo = bool(target_rec and dict(target_rec).get("match_type") == "CENT_DIFFERENCE")
+
+        if not before["valid"] and not is_cent_undo:
             raise HTTPException(
                 409,
                 "Composicao inconsistente antes do desfazimento."
@@ -3619,13 +3629,13 @@ def undo_match_v5(job_id: str, payload: UndoMatchV5Request, authorization: Optio
             conn, dict(job)
         )
 
-        if not after["valid"]:
+        if not after["valid"] and not is_cent_undo:
             raise HTTPException(
                 409,
                 "Desfazimento bloqueado: composicao divergente."
             )
 
-        if money(before["total"]) != money(after["total"]):
+        if not is_cent_undo and money(before["total"]) != money(after["total"]):
             raise HTTPException(
                 409,
                 "Desfazimento alteraria o saldo contabil."

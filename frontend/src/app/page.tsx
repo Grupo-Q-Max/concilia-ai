@@ -754,8 +754,11 @@ export default function Home() {
 
               {currentTab === "divergences" && (
                 <DivergencesTable
+                  jobId={activeJobId}
                   divergentPairs={divergencesData?.divergent_pairs || []}
                   unmappedDebits={divergencesData?.unmapped_debits || []}
+                  onRefresh={refreshActiveJob}
+                  onNavigateManual={() => setCurrentTab("manual")}
                 />
               )}
 
@@ -780,6 +783,21 @@ export default function Home() {
             >
               <CalendarPlus className="h-4 w-4" />
               Anexar Razão do próximo mês
+            </button>
+          </div>
+        )}
+        {activeJobId && (divergencesData?.divergent_pairs?.length || 0) > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-950">
+            <span>
+              Existem <strong>{divergencesData.divergent_pairs.length}</strong> nota(s) vinculada(s) em{" "}
+              <strong>Divergências &amp; Centavos</strong>. Libere-as para aparecerem na Conciliação Manual.
+            </span>
+            <button
+              type="button"
+              onClick={() => setCurrentTab("divergences")}
+              className="rounded-lg bg-amber-600 hover:bg-amber-700 text-white px-3 py-1.5 text-xs font-bold transition"
+            >
+              Ver e liberar em Divergências &amp; Centavos
             </button>
           </div>
         )}
