@@ -42,7 +42,7 @@ const getOpeningFields = (accountType: string, separateIdentity: boolean): Openi
   const isReceivable = accountType === "RECEIVABLE";
   return [
     { key: "open_amount", label: `Valor / Saldo em aberto · ${isReceivable ? "Débitos a receber" : "Créditos a pagar"}`, required: true },
-    { key: "settlement", label: `Pagamentos ou recebimentos (${isReceivable ? "créditos" : "débitos"})`, required: false },
+    { key: "settlement", label: `Pagamentos ou recebimentos (${isReceivable ? "créditos" : "débitos"}) — opcional, não usar Saldo acumulado`, required: false },
     { key: "date", label: "Data do título / lançamento", required: true },
     { key: "history", label: "Histórico / Descrição", required: true },
     ...(separateIdentity ? [
