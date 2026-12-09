@@ -241,6 +241,18 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
                 if v is not None and str(v).strip() != '' and str(v).isdigit():
                     current_map[k] = int(v)
             start_row = header_row if (header_row is not None and header_row > 0) else 0
+            # Guard: prevent mapping a running balance ("saldo") column as "settlement" (baixas),
+            # which would subtract the accumulated balance from every row and invert/zero out titles.
+            if explicit_opening and 'settlement' in current_map and start_row > 0 and start_row - 1 < len(df):
+                hdr_row_vals = df.iloc[start_row - 1]
+                s_col = current_map['settlement']
+                if s_col < len(hdr_row_vals):
+                    s_hdr = norm(hdr_row_vals.iloc[s_col])
+                    if s_hdr in ('saldo', 'saldo acumulado', 'saldo final', 'saldo atual', 'saldo contabil'):
+                        raise ValueError(
+                            "A coluna selecionada em 'Pagamentos ou recebimentos' é a coluna de Saldo acumulado ('saldo'). "
+                            "Deixe esse campo em branco ou selecione a coluna de Crédito/Débito."
+                        )
         else:
             current_map = infer_headerless_mapping(df)
             start_row = 0
