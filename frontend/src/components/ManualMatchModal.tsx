@@ -78,6 +78,56 @@ function planMatches(invoices: Transaction[], payments: Transaction[]): ManualMa
   return matches;
 }
 
+function normPartyTokens(name?: string | null): string[] {
+  return String(name || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 4 && !["ltda", "eireli", "brasil", "servicos", "comercio", "industria", "sociedade"].includes(w));
+}
+
+function getManualHints(
+  candidate: Transaction,
+  selectedOthers: Transaction[],
+  partyLabel: string,
+): { score: number; badges: Array<{ label: string; cls: string }> } {
+  if (!selectedOthers.length) return { score: 0, badges: [] };
+  const candAmt = parseFloat(String(candidate.remaining_amount || candidate.amount || "0"));
+  const candNf = displayNf(candidate.extracted_nf, candidate.history);
+  const candTokens = new Set(normPartyTokens(candidate.extracted_supplier));
+  const totalSelectedAmt = selectedOthers.reduce(
+    (acc, o) => acc + parseFloat(String(o.remaining_amount || o.amount || "0")),
+    0,
+  );
+
+  let sameNf = false;
+  let sameAmount = Math.abs(candAmt - totalSelectedAmt) <= 0.05;
+  let sameParty = false;
+
+  for (const other of selectedOthers) {
+    const otherAmt = parseFloat(String(other.remaining_amount || other.amount || "0"));
+    if (Math.abs(candAmt - otherAmt) <= 0.05) sameAmount = true;
+    const otherNf = displayNf(other.extracted_nf, other.history);
+    if (candNf && candNf !== "S/N" && otherNf && otherNf !== "S/N" && candNf === otherNf) sameNf = true;
+    if (candTokens.size > 0) {
+      for (const tok of normPartyTokens(other.extracted_supplier)) {
+        if (candTokens.has(tok)) {
+          sameParty = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const badges: Array<{ label: string; cls: string }> = [];
+  if (sameNf) badges.push({ label: "Mesma NF", cls: "bg-emerald-100 text-emerald-800 border-emerald-200" });
+  if (sameAmount) badges.push({ label: "Mesmo valor", cls: "bg-indigo-100 text-indigo-800 border-indigo-200" });
+  if (sameParty) badges.push({ label: partyLabel, cls: "bg-amber-100 text-amber-900 border-amber-200" });
+  const score = (sameNf ? 4 : 0) + (sameAmount ? 3 : 0) + (sameParty ? 2 : 0);
+  return { score, badges };
+}
+
 export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
   openInvoices,
   unmappedPayments,
@@ -167,6 +217,32 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
     () => selectedPays.map((id) => unmappedPayments.find((p) => p.id === id)).filter(Boolean) as Transaction[],
     [selectedPays, unmappedPayments]
   );
+
+  const rankedInvoices = useMemo(() => {
+    const partyLabel = isReceivable ? "Mesmo cliente" : "Mesmo fornecedor";
+    const list = filteredInvoices.map((inv, idx) => ({
+      item: inv,
+      idx,
+      hint: getManualHints(inv, selectedPayObjs, partyLabel),
+    }));
+    if (selectedPayObjs.length > 0) {
+      list.sort((a, b) => b.hint.score - a.hint.score || a.idx - b.idx);
+    }
+    return list;
+  }, [filteredInvoices, selectedPayObjs, isReceivable]);
+
+  const rankedPayments = useMemo(() => {
+    const partyLabel = isReceivable ? "Mesmo cliente" : "Mesmo fornecedor";
+    const list = filteredPayments.map((pay, idx) => ({
+      item: pay,
+      idx,
+      hint: getManualHints(pay, selectedInvObjs, partyLabel),
+    }));
+    if (selectedInvObjs.length > 0) {
+      list.sort((a, b) => b.hint.score - a.hint.score || a.idx - b.idx);
+    }
+    return list;
+  }, [filteredPayments, selectedInvObjs, isReceivable]);
   const invObj = selectedInvObjs[0];
   const payObj = selectedPayObjs[0];
   const totalInvSelected = useMemo(
@@ -369,7 +445,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                 Nenhuma nota em aberto encontrada.
               </div>
             ) : (
-              filteredInvoices.map((inv) => {
+              rankedInvoices.map(({ item: inv, hint }) => {
                 const selectionIndex = selectedInvs.indexOf(inv.id);
                 const isSelected = selectionIndex >= 0;
                 const isHistExpanded = showFullHistory || expandedHistories.has(inv.id);
@@ -381,12 +457,19 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                     className={`p-3 rounded-lg border text-xs cursor-pointer transition relative ${
                       isSelected
                         ? "bg-amber-100/90 border-amber-500 shadow-sm ring-2 ring-amber-500"
+                        : hint.score > 0
+                        ? "bg-emerald-50/40 border-emerald-300 hover:border-amber-400"
                         : "bg-white border-slate-200 hover:border-amber-300"
                     }`}
                   >
                     <div className="flex justify-between font-bold text-slate-900">
-                      <div className="flex items-center space-x-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="text-blue-700 font-bold">NF {displayNf(inv.extracted_nf, inv.history)}</span>
+                        {hint.badges.map((b) => (
+                          <span key={b.label} className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${b.cls}`}>
+                            {b.label}
+                          </span>
+                        ))}
                         {isSelected && (
                           <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-600 text-white inline-flex items-center gap-0.5">
                             <Check className="w-2.5 h-2.5" />
@@ -471,7 +554,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                   : "Nenhum pagamento sem provisão pendente."}
               </div>
             ) : (
-              filteredPayments.map((pay) => {
+              rankedPayments.map(({ item: pay, hint }) => {
                 const selectionIndex = selectedPays.indexOf(pay.id);
                 const isSelected = selectionIndex >= 0;
                 const isHistExpanded = showFullHistory || expandedHistories.has(pay.id);
@@ -486,11 +569,13 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                     className={`p-3 rounded-lg border text-xs cursor-pointer transition relative ${
                       isSelected
                         ? "bg-blue-100/90 border-blue-500 shadow-sm ring-2 ring-blue-500"
+                        : hint.score > 0
+                        ? "bg-emerald-50/40 border-emerald-300 hover:border-blue-400"
                         : "bg-white border-slate-200 hover:border-blue-300"
                     }`}
                   >
                     <div className="flex justify-between font-bold text-slate-900">
-                      <div className="flex items-center space-x-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         {hasPayNf ? (
                           <>
                             <span className="text-blue-700 font-bold">NF {payNf}</span>
@@ -499,6 +584,11 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                         ) : (
                           <span className="text-slate-800 font-bold">Lançamento #{pay.row_index}</span>
                         )}
+                        {hint.badges.map((b) => (
+                          <span key={b.label} className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${b.cls}`}>
+                            {b.label}
+                          </span>
+                        ))}
                         {isSelected && (
                           <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-blue-600 text-white inline-flex items-center gap-0.5">
                             <Check className="w-2.5 h-2.5" />

@@ -402,6 +402,56 @@ export default function CondominioReconciliationPanel() {
     persistUpdatedResult({ ...result, condominios: nextCondos });
   };
 
+  const handleExportErpCsv = () => {
+    if (!result) return;
+    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const findRule = (hist: string) => {
+      const norm = hist.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+      return mappingRules.find((r) => r.keyword && norm.includes(r.keyword.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()));
+    };
+    const header = ["Data", "Conta Débito", "Conta Crédito", "Valor", "Histórico", "Condomínio", "Situação"];
+    const rows: string[][] = [];
+    for (const condo of result.condominios) {
+      for (const enc of condo.encontrados || []) {
+        const comps = enc.consolidated_items?.length ? enc.consolidated_items : [{ date_br: enc.date_br, history: enc.consolidated_history || enc.extrato_history, amount: enc.amount }];
+        for (const c of comps) {
+          const rule = findRule(c.history || "");
+          rows.push([
+            enc.date_br,
+            rule?.debit_account || "",
+            rule?.credit_account || "",
+            Number(c.amount || 0).toFixed(2).replace(".", ","),
+            rule?.standard_history || c.history || "",
+            condo.name,
+            "ENCONTRADO",
+          ]);
+        }
+      }
+      for (const rend of condo.rendimentos || []) {
+        const rule = findRule(rend.extrato_history || "");
+        rows.push([
+          rend.date_br,
+          rule?.debit_account || "",
+          rule?.credit_account || "",
+          Number(rend.amount || 0).toFixed(2).replace(".", ","),
+          rule?.standard_history || rend.extrato_history || "",
+          condo.name,
+          rend.status || "DIRETO EXTRATO",
+        ]);
+      }
+    }
+    const csv = "\uFEFF" + [header, ...rows].map((r) => r.map(esc).join(";")).join("\r\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "Condominios_Importacao_ERP.csv";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   const handleExportExcel = async () => {
     if (!result) return;
     setExporting(true);
@@ -730,19 +780,29 @@ export default function CondominioReconciliationPanel() {
             </div>
 
             {result && (
-              <button
-                type="button"
-                onClick={handleExportExcel}
-                disabled={exporting}
-                className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-60 transition"
-              >
-                {exporting ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Download className="h-4 w-4" />
-                )}
-                Baixar Excel (Resumo + Lançamento + Abas)
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleExportErpCsv}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2.5 text-xs font-extrabold text-indigo-800 hover:bg-indigo-100 transition"
+                >
+                  <FileSpreadsheet className="h-4 w-4" />
+                  Baixar CSV (Importação ERP)
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportExcel}
+                  disabled={exporting}
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-60 transition"
+                >
+                  {exporting ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Download className="h-4 w-4" />
+                  )}
+                  Baixar Excel (Resumo + Lançamento + Abas)
+                </button>
+              </div>
             )}
           </div>
         </form>

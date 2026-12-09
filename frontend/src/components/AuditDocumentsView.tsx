@@ -898,8 +898,94 @@ function AuditResultsTabs({ items }: { items: Array<{ id: string; filename: stri
     return { crit, att, worst };
   };
 
+  const crossVariances = useMemo(() => {
+    if (items.length < 2) return null;
+    const balanceDocs = items
+      .map((item) => ({
+        filename: item.filename,
+        report: item.reports.find((r) => r.kind === "balancete" || r.kind === "balanco"),
+      }))
+      .filter((x): x is { filename: string; report: Extract<AccountingAuditReport, { kind: "balancete" | "balanco" }> } => Boolean(x.report));
+    if (balanceDocs.length < 2) return null;
+    const prevDoc = balanceDocs[0];
+    const currDoc = balanceDocs[1];
+    const prevMap = new Map<string, AuditBalanceLine>();
+    for (const row of prevDoc.report.rows) {
+      const k = (row.classification || row.code || row.description || "").trim().toLowerCase();
+      if (k && row.balance !== null) prevMap.set(k, row);
+    }
+    const alerts: Array<{ account: string; prev: number; curr: number; pct: number | null; natureChanged: boolean; prevNat: string; currNat: string }> = [];
+    for (const row of currDoc.report.rows) {
+      if (row.balance === null || row.status === "sintetica") continue;
+      const k = (row.classification || row.code || row.description || "").trim().toLowerCase();
+      const prevRow = prevMap.get(k);
+      if (!prevRow || prevRow.balance === null) continue;
+      const pVal = Math.abs(prevRow.balance);
+      const cVal = Math.abs(row.balance);
+      const natureChanged = Boolean(prevRow.nature && row.nature && prevRow.nature !== row.nature);
+      const pct = pVal >= 100 ? ((cVal - pVal) / pVal) * 100 : null;
+      if (natureChanged || (pct !== null && Math.abs(pct) >= 50 && Math.abs(cVal - pVal) >= 500)) {
+        alerts.push({
+          account: `${row.classification ? row.classification + " · " : ""}${row.description}`,
+          prev: prevRow.balance,
+          curr: row.balance,
+          pct,
+          natureChanged,
+          prevNat: prevRow.nature || "—",
+          currNat: row.nature || "—",
+        });
+      }
+    }
+    alerts.sort((a, b) => Number(b.natureChanged) - Number(a.natureChanged) || Math.abs(b.curr - b.prev) - Math.abs(a.curr - a.prev));
+    return { prevName: prevDoc.filename, currName: currDoc.filename, alerts: alerts.slice(0, 12) };
+  }, [items]);
+
   return (
     <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+      {crossVariances && crossVariances.alerts.length > 0 && (
+        <div className="rounded-xl border border-purple-200 bg-purple-50/50 p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-extrabold uppercase tracking-wider text-purple-950 flex items-center gap-1.5">
+              <Sparkles className="h-4 w-4 text-purple-600" />
+              Variações Atípicas entre Períodos ({crossVariances.prevName} → {crossVariances.currName})
+            </h3>
+            <span className="rounded-full bg-purple-100 px-2.5 py-0.5 text-[10px] font-black text-purple-900">
+              {crossVariances.alerts.length} alerta(s)
+            </span>
+          </div>
+          <div className="overflow-x-auto rounded-lg border border-purple-200/70 bg-white">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-purple-50/70 text-[11px] text-purple-900">
+                <tr>
+                  <th className="px-3 py-2 font-bold">Conta</th>
+                  <th className="px-3 py-2 text-right font-bold">Anterior</th>
+                  <th className="px-3 py-2 text-right font-bold">Atual</th>
+                  <th className="px-3 py-2 text-right font-bold">Variação</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {crossVariances.alerts.map((al, i) => (
+                  <tr key={i}>
+                    <td className="px-3 py-2 font-medium text-slate-900">
+                      {al.account}
+                      {al.natureChanged && (
+                        <span className="ml-2 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
+                          Natureza {al.prevNat} → {al.currNat}
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-3 py-2 text-right font-mono text-slate-600">{formatAmount(al.prev)}</td>
+                    <td className="px-3 py-2 text-right font-mono font-bold text-slate-900">{formatAmount(al.curr)}</td>
+                    <td className={`px-3 py-2 text-right font-mono font-bold ${al.pct !== null && al.pct > 0 ? "text-amber-700" : "text-indigo-700"}`}>
+                      {al.pct !== null ? `${al.pct > 0 ? "+" : ""}${al.pct.toFixed(0)}%` : "Inversão"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
       {items.length > 1 && (
         <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
           <span className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-slate-500 mr-1">
