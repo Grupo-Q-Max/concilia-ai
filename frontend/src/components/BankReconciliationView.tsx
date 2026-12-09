@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import React, { useState, useEffect, useRef } from "react";
 import {
   Landmark,
@@ -42,8 +43,11 @@ import {
   processAssociacoesBankFiles,
   exportAssociacoesExcel
 } from "@/lib/api";
-import CondominioReconciliationPanel from "./CondominioReconciliationPanel";
-import MariaDoBoloPanel from "./MariaDoBoloPanel";
+const PanelLoading = () => (
+  <p role="status" className="p-6 text-sm text-slate-600">Carregando painel…</p>
+);
+const CondominioReconciliationPanel = dynamic(() => import("./CondominioReconciliationPanel"), { loading: PanelLoading });
+const MariaDoBoloPanel = dynamic(() => import("./MariaDoBoloPanel"), { loading: PanelLoading });
 
 interface CompanyAutomationItem {
   id: "ELYON" | "ASSOCIACOES_CONDOMINIO" | "CONDOMINIO" | "MARIA_DO_BOLO";

@@ -322,7 +322,13 @@ def _ensure_schema_unlocked(conn):
             ("idx_audit_runs_expires", "CREATE INDEX idx_audit_runs_expires ON audit_document_runs(expires_at)"),
             ("idx_trans_job_status", "CREATE INDEX idx_trans_job_status ON transactions(job_id, status)"),
             ("idx_trans_job_date", "CREATE INDEX idx_trans_job_date ON transactions(job_id, trans_date)"),
+            ("idx_trans_job_type_status", "CREATE INDEX idx_trans_job_type_status ON transactions(job_id, trans_type, status)"),
+            ("idx_trans_job_row", "CREATE INDEX idx_trans_job_row ON transactions(job_id, row_index)"),
             ("idx_rec_job_status", "CREATE INDEX idx_rec_job_status ON reconciliations(job_id, status)"),
+            ("idx_company_runs_user_key", "CREATE INDEX idx_company_runs_user_key ON company_routine_runs(user_id, company_key, updated_at)"),
+            ("idx_mapping_rules_user_key", "CREATE INDEX idx_mapping_rules_user_key ON accounting_mapping_rules(user_id, company_key)"),
+            ("idx_activity_created", "CREATE INDEX idx_activity_created ON user_activity_logs(created_at)"),
+            ("idx_activity_user_created", "CREATE INDEX idx_activity_user_created ON user_activity_logs(user_id, created_at)"),
         ]:
             if idx_name not in existing_indexes:
                 try:
@@ -353,7 +359,13 @@ def _ensure_schema_unlocked(conn):
             "CREATE INDEX idx_audit_runs_expires ON audit_document_runs(expires_at)",
             "CREATE INDEX idx_trans_job_status ON transactions(job_id, status)",
             "CREATE INDEX idx_trans_job_date ON transactions(job_id, trans_date)",
-            "CREATE INDEX idx_rec_job_status ON reconciliations(job_id, status)"
+            "CREATE INDEX idx_trans_job_type_status ON transactions(job_id, trans_type, status)",
+            "CREATE INDEX idx_trans_job_row ON transactions(job_id, row_index)",
+            "CREATE INDEX idx_rec_job_status ON reconciliations(job_id, status)",
+            "CREATE INDEX idx_company_runs_user_key ON company_routine_runs(user_id, company_key, updated_at)",
+            "CREATE INDEX idx_mapping_rules_user_key ON accounting_mapping_rules(user_id, company_key)",
+            "CREATE INDEX idx_activity_created ON user_activity_logs(created_at)",
+            "CREATE INDEX idx_activity_user_created ON user_activity_logs(user_id, created_at)"
         ]:
             try:
                 conn.execute(idx_sql)
