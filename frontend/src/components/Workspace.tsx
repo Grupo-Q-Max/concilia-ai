@@ -13,18 +13,7 @@ import React, { useState, useEffect } from "react";
 import { Header } from "@/components/Header";
 import { isIndependentModule, Sidebar, NavTab } from "@/components/Sidebar";
 import { Dashboard } from "@/components/Dashboard";
-import { ReconciledTable } from "@/components/ReconciledTable";
-import { OpenInvoicesTable } from "@/components/OpenInvoicesTable";
-import { DivergencesTable } from "@/components/DivergencesTable";
-import { ManualMatchModal } from "@/components/ManualMatchModal";
-import { SupplierSummaryTable } from "@/components/SupplierSummaryTable";
-import { BalanceCompositionTable } from "@/components/BalanceCompositionTable";
-import { MathAuditModal } from "@/components/MathAuditModal";
-import { UploadModal } from "@/components/UploadModal";
-import { SettingsModal } from "@/components/SettingsModal";
 import { ExportDownloadButton } from "@/components/ExportDownloadButton";
-import { UserManagementModal } from "@/components/UserManagementModal";
-import ActivityMonitorModal from "@/components/ActivityMonitorModal";
 import { api, approveOpeningV5, type Transaction, deleteHistory, extendJobRetention, sendActivityHeartbeat, AuthUser, OnlineUser, JobReadError } from "@/lib/api";
 import { Loader2, AlertCircle, FileSpreadsheet, History as HistoryIcon, Clock, CalendarPlus } from "lucide-react";
 
@@ -32,6 +21,17 @@ function ModuleLoading() {
   return <p role="status" className="p-6 text-sm text-slate-600">Carregando módulo…</p>;
 }
 
+const ReconciledTable = dynamic(() => import("@/components/ReconciledTable").then((m) => m.ReconciledTable), { loading: ModuleLoading });
+const OpenInvoicesTable = dynamic(() => import("@/components/OpenInvoicesTable").then((m) => m.OpenInvoicesTable), { loading: ModuleLoading });
+const DivergencesTable = dynamic(() => import("@/components/DivergencesTable").then((m) => m.DivergencesTable), { loading: ModuleLoading });
+const SupplierSummaryTable = dynamic(() => import("@/components/SupplierSummaryTable").then((m) => m.SupplierSummaryTable), { loading: ModuleLoading });
+const BalanceCompositionTable = dynamic(() => import("@/components/BalanceCompositionTable").then((m) => m.BalanceCompositionTable), { loading: ModuleLoading });
+const ManualMatchModal = dynamic(() => import("@/components/ManualMatchModal").then((m) => m.ManualMatchModal));
+const MathAuditModal = dynamic(() => import("@/components/MathAuditModal").then((m) => m.MathAuditModal));
+const UploadModal = dynamic(() => import("@/components/UploadModal").then((m) => m.UploadModal));
+const SettingsModal = dynamic(() => import("@/components/SettingsModal").then((m) => m.SettingsModal));
+const UserManagementModal = dynamic(() => import("@/components/UserManagementModal").then((m) => m.UserManagementModal));
+const ActivityMonitorModal = dynamic(() => import("@/components/ActivityMonitorModal"));
 const BankReconciliationView = dynamic(() => import("@/components/BankReconciliationView"), { loading: ModuleLoading });
 const BalanceSheetReconciliationView = dynamic(() => import("@/components/BalanceSheetReconciliationView"), { loading: ModuleLoading });
 const AuditDocumentsView = dynamic(() => import("@/components/AuditDocumentsView"), { loading: ModuleLoading });

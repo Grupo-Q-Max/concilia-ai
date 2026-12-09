@@ -90,7 +90,7 @@ app.add_middleware(
     allow_headers=["Content-Type", "Accept", "Authorization"],
 )
 
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=5)
 app.add_middleware(LocalSecurityMiddlewareV5)
 
 
@@ -153,8 +153,16 @@ if hasattr(sys, "_MEIPASS"):
 else:
     STATIC_DIR = Path(__file__).resolve().parent.parent.parent / "frontend" / "out"
 
+class ImmutableStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code == 200 and path.startswith("static/"):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 if STATIC_DIR.exists():
-    app.mount("/_next", StaticFiles(directory=str(STATIC_DIR / "_next")), name="next_static")
+    app.mount("/_next", ImmutableStaticFiles(directory=str(STATIC_DIR / "_next")), name="next_static")
     
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
