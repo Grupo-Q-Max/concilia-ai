@@ -490,7 +490,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
             />
           </div>
 
-          <div className="max-h-96 overflow-y-auto space-y-2 pr-1 border border-slate-200 rounded-lg p-2 bg-slate-50">
+          <div className="max-h-[460px] overflow-y-auto space-y-2 pr-1 border border-slate-200 rounded-xl p-2.5 bg-slate-50/80">
             {filteredInvoices.length === 0 ? (
               <div className="p-8 text-center text-slate-400 text-xs">
                 Nenhuma nota em aberto encontrada.
@@ -597,7 +597,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
             />
           </div>
 
-          <div className="max-h-96 overflow-y-auto space-y-2 pr-1 border border-slate-200 rounded-lg p-2 bg-slate-50">
+          <div className="max-h-[460px] overflow-y-auto space-y-2 pr-1 border border-slate-200 rounded-xl p-2.5 bg-slate-50/80">
             {filteredPayments.length === 0 ? (
               <div className="p-8 text-center text-slate-400 text-xs">
                 {isReceivable

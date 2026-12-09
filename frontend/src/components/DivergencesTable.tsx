@@ -243,14 +243,14 @@ export const DivergencesTable: React.FC<DivergencesTableProps> = ({
               ) : (
                 unmappedDebits.map((item) => (
                   <tr key={item.id} className="hover:bg-slate-50">
-                    <td className="py-3 px-4 font-mono text-slate-400">#{item.row_index}</td>
-                    <td className="py-3 px-4 font-mono text-slate-600">{formatAccountingDate(item.trans_date)}</td>
-                    <td className="py-3 px-4 font-mono font-bold text-slate-900">{displayNf(item.extracted_nf, item.history)}</td>
-                    <td className="py-3 px-4 font-medium text-slate-800">{item.extracted_supplier}</td>
-                    <td className="py-3 px-4 text-slate-500 max-w-sm truncate">{item.history}</td>
-                    <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">{formatMoney(item.amount)}</td>
-                    <td className="py-3 px-4 text-center">
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-100 text-rose-800">
+                    <td className="py-3 px-4 font-mono text-slate-400 whitespace-nowrap">#{item.row_index}</td>
+                    <td className="py-3 px-4 font-mono text-slate-600 whitespace-nowrap">{formatAccountingDate(item.trans_date)}</td>
+                    <td className="py-3 px-4 font-mono font-bold text-slate-900 whitespace-nowrap">{displayNf(item.extracted_nf, item.history)}</td>
+                    <td className="py-3 px-4 font-medium text-slate-800 max-w-[220px] truncate" title={item.extracted_supplier || ""}>{item.extracted_supplier}</td>
+                    <td className="py-3 px-4 text-slate-500 max-w-[260px] truncate" title={item.history || ""}>{item.history}</td>
+                    <td className="py-3 px-4 text-right font-mono font-bold text-slate-900 whitespace-nowrap">{formatMoney(item.amount)}</td>
+                    <td className="py-3 px-4 text-center whitespace-nowrap">
+                      <span className="inline-flex px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-rose-100 text-rose-800 whitespace-nowrap">
                         Sem Provisão
                       </span>
                     </td>
