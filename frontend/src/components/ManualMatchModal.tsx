@@ -241,12 +241,12 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
       payByKey.set(key, list);
     }
     const pairs: Array<{ invId: string; payId: string }> = [];
-    for (const [key, invs] of invByKey.entries()) {
+    invByKey.forEach((invs, key) => {
       const pays = payByKey.get(key);
       if (invs.length === 1 && pays && pays.length === 1) {
         pairs.push({ invId: invs[0].id, payId: pays[0].id });
       }
-    }
+    });
     return pairs;
   }, [openInvoices, unmappedPayments]);
 
