@@ -15,6 +15,7 @@ import {
   X,
   Landmark,
   ClipboardCheck,
+  ClipboardList,
 } from "lucide-react";
 import { Appearance } from "./Appearance";
 import { isIndependentModule, NavTab } from "./Sidebar";
@@ -99,6 +100,11 @@ export const Header: React.FC<HeaderProps> = ({
                 <>
                   <ClipboardCheck className="w-3.5 h-3.5 text-blue-400" />
                   <span className="font-semibold">Auditoria Contábil</span>
+                </>
+              ) : activeTab === "payroll" ? (
+                <>
+                  <ClipboardList className="w-3.5 h-3.5 text-indigo-400" />
+                  <span className="font-semibold">Folha de Pagamento • Lançamentos</span>
                 </>
               ) : (
                 <>

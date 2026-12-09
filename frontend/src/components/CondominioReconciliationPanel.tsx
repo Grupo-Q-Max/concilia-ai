@@ -1142,9 +1142,9 @@ export default function CondominioReconciliationPanel() {
                       </span>
                     </div>
                     {selectedCondo.encontrados.length > 0 ? (
-                      <div className="overflow-x-auto">
+                      <div className="overflow-auto max-h-[65vh]">
                         <table className="w-full text-left text-xs">
-                          <thead className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-500 uppercase">
+                          <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 text-[11px] text-slate-500 uppercase shadow-2xs">
                             <tr>
                               <th className="py-2 px-3 font-extrabold">Data Extrato</th>
                               <th className="py-2 px-3 font-extrabold">Histórico no Extrato</th>
@@ -1262,9 +1262,9 @@ export default function CondominioReconciliationPanel() {
                       </span>
                     </div>
                     {selectedCondo.nao_encontrados.length > 0 ? (
-                      <div className="overflow-x-auto">
+                      <div className="overflow-auto max-h-[65vh]">
                         <table className="w-full text-left text-xs">
-                          <thead className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-500 uppercase">
+                          <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 text-[11px] text-slate-500 uppercase shadow-2xs">
                             <tr>
                               <th className="py-2 px-3 font-extrabold">Data Extrato</th>
                               <th className="py-2 px-3 font-extrabold">Histórico no Extrato</th>
