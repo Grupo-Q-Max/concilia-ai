@@ -147,11 +147,13 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
       const amtStr = parseFloat(String(pay.remaining_amount || pay.amount || "0")).toFixed(2);
       if (searchPay) {
         const q = searchPay.trim().toLowerCase();
+        const nfVal = displayNf(pay.extracted_nf, pay.history);
+        const matchesNf = (pay.extracted_nf && pay.extracted_nf.toLowerCase().includes(q)) || (nfVal && nfVal.toLowerCase().includes(q));
         const matchesSup = pay.extracted_supplier && pay.extracted_supplier.toLowerCase().includes(q);
         const matchesHist = pay.history && pay.history.toLowerCase().includes(q);
         const matchesVal = matchesAmountQuery(amtStr, q);
         const matchesRow = String(pay.row_index || "").includes(q);
-        return Boolean(matchesSup || matchesHist || matchesVal || matchesRow);
+        return Boolean(matchesNf || matchesSup || matchesHist || matchesVal || matchesRow);
       }
       return true;
     });
@@ -454,7 +456,7 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              placeholder={isReceivable ? "Buscar por cliente, histórico ou valor..." : "Buscar por fornecedor, histórico ou valor..."}
+              placeholder={isReceivable ? "Buscar por NF, cliente, histórico ou valor..." : "Buscar por NF, fornecedor, histórico ou valor..."}
               value={searchPay}
               onChange={(e) => setSearchPay(e.target.value)}
               className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-slate-50/50"
@@ -474,6 +476,9 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                 const isSelected = selectionIndex >= 0;
                 const isHistExpanded = showFullHistory || expandedHistories.has(pay.id);
 
+                const payNf = displayNf(pay.extracted_nf, pay.history);
+                const hasPayNf = Boolean(payNf && payNf !== "S/N");
+
                 return (
                   <div
                     key={pay.id}
@@ -486,7 +491,14 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
                   >
                     <div className="flex justify-between font-bold text-slate-900">
                       <div className="flex items-center space-x-1.5">
-                        <span className="text-slate-800 font-bold">Lançamento #{pay.row_index}</span>
+                        {hasPayNf ? (
+                          <>
+                            <span className="text-blue-700 font-bold">NF {payNf}</span>
+                            <span className="text-[11px] font-medium text-slate-500">· Lançamento #{pay.row_index}</span>
+                          </>
+                        ) : (
+                          <span className="text-slate-800 font-bold">Lançamento #{pay.row_index}</span>
+                        )}
                         {isSelected && (
                           <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-blue-600 text-white inline-flex items-center gap-0.5">
                             <Check className="w-2.5 h-2.5" />
