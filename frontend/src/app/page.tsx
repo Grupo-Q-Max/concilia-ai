@@ -19,7 +19,15 @@ import { api, approveOpeningV5, type Transaction, deleteHistory, extendJobRetent
 import { Loader2, AlertCircle, FileSpreadsheet, History as HistoryIcon, Clock, CalendarPlus } from "lucide-react";
 
 const ModuleLoading = () => (
-  <p role="status" className="p-6 text-sm text-slate-600">Carregando módulo…</p>
+  <div role="status" aria-label="Carregando módulo" className="space-y-4 p-2 animate-pulse">
+    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      {[0, 1, 2, 3].map((k) => (
+        <div key={k} className="h-20 rounded-xl bg-slate-200/70 border border-slate-200" />
+      ))}
+    </div>
+    <div className="h-64 rounded-2xl bg-slate-100 border border-slate-200" />
+    <span className="sr-only">Carregando módulo…</span>
+  </div>
 );
 
 const BankReconciliationView = dynamic(() => import("@/components/BankReconciliationView"), { loading: ModuleLoading });

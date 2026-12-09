@@ -44,7 +44,11 @@ import {
   exportAssociacoesExcel
 } from "@/lib/api";
 const PanelLoading = () => (
-  <p role="status" className="p-6 text-sm text-slate-600">Carregando painel…</p>
+  <div role="status" aria-label="Carregando painel" className="space-y-3 p-4 animate-pulse">
+    <div className="h-12 rounded-xl bg-slate-200/70" />
+    <div className="h-44 rounded-xl bg-slate-100 border border-slate-200" />
+    <span className="sr-only">Carregando painel…</span>
+  </div>
 );
 const CondominioReconciliationPanel = dynamic(() => import("./CondominioReconciliationPanel"), { loading: PanelLoading });
 const MariaDoBoloPanel = dynamic(() => import("./MariaDoBoloPanel"), { loading: PanelLoading });

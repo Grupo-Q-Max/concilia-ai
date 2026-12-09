@@ -54,9 +54,9 @@ export const ReconciledTable: React.FC<ReconciledTableProps> = ({ items }) => {
       </div>
 
       {/* Table */}
-      <div className="overflow-x-auto">
+      <div className="overflow-auto max-h-[68vh]">
         <table className="w-full text-left text-xs">
-          <thead className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200">
+          <thead className="sticky top-0 z-10 bg-slate-50 text-slate-600 font-semibold border-b border-slate-200 shadow-2xs">
             <tr>
               <th className="py-3 px-4">Nota Fiscal</th>
               <th className="py-3 px-4">Fornecedor</th>

@@ -8,16 +8,20 @@ export const BalanceCompositionTable: React.FC<{job:any;summary:any;openItems:an
  const fmt=(v:any)=>Number(v||0).toLocaleString("pt-BR",{style:"currency",currency:"BRL"});
  if(!c)return <div>Composição indisponível.</div>;
  return (
-  <div className="space-y-4 bg-white p-5 rounded-xl">
-    <h2 className="text-xl font-bold">Composição analítica do saldo final</h2>
-    <p className="text-xs text-slate-500">Débito positivo; crédito negativo.</p>
-    <div className="grid grid-cols-3 gap-4">
-      <div>Saldo do razão<br/><b>{fmt(c.reported)}</b></div>
-      <div>Saldo composto<br/><b>{fmt(c.total)}</b></div>
-      <div>Diferença<br/><b>{fmt(c.difference)}</b></div>
+  <div className="space-y-4 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+    <div className="flex flex-wrap items-start justify-between gap-3">
+      <div>
+        <h2 className="text-lg font-extrabold text-slate-900 tracking-tight">Composição analítica do saldo final</h2>
+        <p className="text-xs text-slate-500">Débito positivo; crédito negativo.</p>
+      </div>
+      <button className="text-xs text-blue-600 hover:text-blue-800 underline font-semibold" onClick={onOpenAudit}>Ver memória de cálculo</button>
     </div>
-    <p className="text-xs font-semibold">{c.valid ? "Composição matematicamente exata" : "Composição divergente — revisar lançamentos"}</p>
-    <button className="text-xs text-blue-600 underline font-medium" onClick={onOpenAudit}>Ver memória de cálculo</button>
+    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5"><span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 block">Saldo do razão</span><b className="mt-1 block font-mono text-base text-slate-900">{fmt(c.reported)}</b></div>
+      <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5"><span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 block">Saldo composto</span><b className="mt-1 block font-mono text-base text-slate-900">{fmt(c.total)}</b></div>
+      <div className={`rounded-xl border p-3.5 ${c.valid ? "border-emerald-200 bg-emerald-50/60" : "border-rose-200 bg-rose-50/60"}`}><span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 block">Diferença</span><b className={`mt-1 block font-mono text-base ${c.valid ? "text-emerald-800" : "text-rose-800"}`}>{fmt(c.difference)}</b></div>
+    </div>
+    <p className={`text-xs font-bold ${c.valid ? "text-emerald-700" : "text-rose-700"}`}>{c.valid ? "Composição matematicamente exata" : "Composição divergente — revisar lançamentos"}</p>
 
     {/* CONCILIA_V5_UNDO_PANEL */}
     {job?.id && (
@@ -28,7 +32,7 @@ export const BalanceCompositionTable: React.FC<{job:any;summary:any;openItems:an
         onRefresh={onRefresh}
       />
     )}
-<input className="border p-2" placeholder="Buscar NF, fornecedor ou histórico" value={search} onChange={e=>setSearch(e.target.value)}/><div className="overflow-auto"><table className="w-full text-xs"><thead><tr>{["Origem","Data","NF","Fornecedor","Histórico","Original","Total baixado","Residual D+/C-","Status / Baixas"].map(x=><th key={x} className="p-2 text-left">{x}</th>)}</tr></thead><tbody>{c.rows.filter((r:any)=>JSON.stringify(r).toLowerCase().includes(search.toLowerCase())).map((r:any,i:number)=><tr key={i} className="border-t">{[r.kind,formatAccountingDate(r.date),r.nf,r.supplier,r.history,fmt(r.original),fmt(r.matched_amount || 0),fmt(r.value)].map((x:any,j:number)=><td key={j} className="p-2">{x}</td>)}
+<input className="w-full sm:w-80 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 focus:border-blue-500 focus:bg-white focus:outline-none" placeholder="Buscar NF, fornecedor ou histórico..." value={search} onChange={e=>setSearch(e.target.value)}/><div className="overflow-auto max-h-[68vh] rounded-xl border border-slate-200"><table className="w-full text-xs"><thead className="sticky top-0 z-10 bg-slate-50 text-slate-600 font-bold border-b border-slate-200 shadow-2xs"><tr>{["Origem","Data","NF","Fornecedor","Histórico","Original","Total baixado","Residual D+/C-","Status / Baixas"].map(x=><th key={x} className="p-2.5 text-left whitespace-nowrap">{x}</th>)}</tr></thead><tbody className="divide-y divide-slate-100 bg-white">{c.rows.filter((r:any)=>JSON.stringify(r).toLowerCase().includes(search.toLowerCase())).map((r:any,i:number)=><tr key={i} className="hover:bg-slate-50/80 transition-colors">{[r.kind,formatAccountingDate(r.date),r.nf,r.supplier,r.history,fmt(r.original),fmt(r.matched_amount || 0),fmt(r.value)].map((x:any,j:number)=><td key={j} className="p-2.5">{x}</td>)}
     <td className="p-3 align-top min-w-[180px]">
         <span className={
             Number(r.matched_amount || 0) > 0
