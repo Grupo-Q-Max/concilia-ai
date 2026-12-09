@@ -10,6 +10,7 @@ import {
   ArrowRight, 
   FileText,
   Loader2,
+  Sparkles,
   X
 } from "lucide-react";
 import { Transaction } from "@/lib/api";
@@ -218,6 +219,37 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
     [selectedPays, unmappedPayments]
   );
 
+  const exactNfValuePairs = useMemo(() => {
+    const invByKey = new Map<string, Transaction[]>();
+    for (const inv of openInvoices) {
+      const nf = displayNf(inv.extracted_nf, inv.history);
+      if (!nf || nf === "S/N") continue;
+      const amt = parseFloat(String(inv.remaining_amount || "0")).toFixed(2);
+      const key = `${nf}::${amt}`;
+      const list = invByKey.get(key) || [];
+      list.push(inv);
+      invByKey.set(key, list);
+    }
+    const payByKey = new Map<string, Transaction[]>();
+    for (const pay of unmappedPayments) {
+      const nf = displayNf(pay.extracted_nf, pay.history);
+      if (!nf || nf === "S/N") continue;
+      const amt = parseFloat(String(pay.remaining_amount || "0")).toFixed(2);
+      const key = `${nf}::${amt}`;
+      const list = payByKey.get(key) || [];
+      list.push(pay);
+      payByKey.set(key, list);
+    }
+    const pairs: Array<{ invId: string; payId: string }> = [];
+    for (const [key, invs] of invByKey.entries()) {
+      const pays = payByKey.get(key);
+      if (invs.length === 1 && pays && pays.length === 1) {
+        pairs.push({ invId: invs[0].id, payId: pays[0].id });
+      }
+    }
+    return pairs;
+  }, [openInvoices, unmappedPayments]);
+
   const rankedInvoices = useMemo(() => {
     const partyLabel = isReceivable ? "Mesmo cliente" : "Mesmo fornecedor";
     const list = filteredInvoices.map((inv, idx) => ({
@@ -351,6 +383,25 @@ export const ManualMatchModal: React.FC<ManualMatchModalProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {exactNfValuePairs.length > 0 && (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => {
+                setSelectedInvs(exactNfValuePairs.map((p) => p.invId));
+                setSelectedPays(exactNfValuePairs.map((p) => p.payId));
+                setMsg({
+                  text: `${exactNfValuePairs.length} par(es) exato(s) (mesma NF e valor) pré-selecionado(s). Revise e clique em Confirmar.`,
+                  type: "success",
+                });
+              }}
+              className="px-3 py-2 rounded-lg text-xs font-bold flex items-center space-x-1.5 border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 transition"
+              title="Pré-seleciona automaticamente todos os pares únicos com mesma NF e mesmo valor"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Selecionar Pares Exatos ({exactNfValuePairs.length})</span>
+            </button>
+          )}
           {(selectedInvs.length > 0 || selectedPays.length > 0) && (
             <button
               type="button"
