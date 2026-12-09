@@ -114,7 +114,10 @@ def _ocr_pdf_to_lines(pdf_path: str, dpi: int = 250) -> List[str]:
     try:
         import numpy as np
         import pypdfium2 as pdfium
-        from rapidocr_onnxruntime import RapidOCR
+        try:
+            from rapidocr import RapidOCR
+        except ImportError:
+            from rapidocr_onnxruntime import RapidOCR
     except Exception as exc:
         print(f"[CONCILIA AI] OCR import warning: {type(exc).__name__}: {exc}", flush=True)
         return []
@@ -131,22 +134,30 @@ def _ocr_pdf_to_lines(pdf_path: str, dpi: int = 250) -> List[str]:
             try:
                 bitmap = page.render(scale=scale)
                 pil_img = bitmap.to_pil()
-                img_np = np.array(pil_img)
+                img_np = np.asarray(pil_img.convert("RGB"))[:, :, ::-1].copy()
             finally:
                 page.close()
 
-            result, _ = _RAPID_OCR_ENGINE(img_np)
-            if not result:
+            ocr_out = _RAPID_OCR_ENGINE(img_np)
+            raw_items = []
+            if hasattr(ocr_out, "boxes"):
+                if ocr_out.boxes is not None and ocr_out.txts:
+                    raw_items = list(zip(ocr_out.boxes, ocr_out.txts))
+            elif isinstance(ocr_out, tuple):
+                res_list = ocr_out[0]
+                if res_list:
+                    raw_items = [(item[0], item[1]) for item in res_list]
+            if not raw_items:
                 continue
 
             # Collect (y_center, x_left, height, text) for each OCR box
             boxes: List[Tuple[float, float, float, str]] = []
-            for item in result:
-                pts, text = item[0], str(item[1] or "").strip()
+            for pts, raw_txt in raw_items:
+                text = str(raw_txt or "").strip().replace("−", "-").replace("–", "-")
                 if not text:
                     continue
-                ys = [p[1] for p in pts]
-                xs = [p[0] for p in pts]
+                ys = [float(p[1]) for p in pts]
+                xs = [float(p[0]) for p in pts]
                 y_mid = (min(ys) + max(ys)) / 2.0
                 h = max(10.0, max(ys) - min(ys))
                 boxes.append((y_mid, min(xs), h, text))

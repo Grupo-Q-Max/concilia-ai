@@ -130,7 +130,10 @@ def health_check():
         ocr_err = None
         try:
             import pypdfium2  # noqa: F401
-            from rapidocr_onnxruntime import RapidOCR  # noqa: F401
+            try:
+                from rapidocr import RapidOCR  # noqa: F401
+            except ImportError:
+                from rapidocr_onnxruntime import RapidOCR  # noqa: F401
             ocr_ok = True
         except Exception as oexc:
             ocr_err = f"{type(oexc).__name__}: {oexc}"
