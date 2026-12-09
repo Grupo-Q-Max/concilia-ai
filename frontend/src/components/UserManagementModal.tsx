@@ -42,6 +42,15 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   const [role, setRole] = useState<"ADMIN" | "ANALYST">("ANALYST");
   const [creating, setCreating] = useState(false);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isOpen, onClose]);
+
   // Load users when open
   const loadUsers = async () => {
     if (!isOpen) return;

@@ -45,6 +45,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [msg, setMsg] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isOpen, onClose]);
+
+  useEffect(() => {
     if (isOpen) {
       load();
     }

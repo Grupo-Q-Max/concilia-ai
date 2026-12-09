@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useEffect } from "react";
 import { X, Calculator, CheckCircle2, AlertTriangle, Scale, FileText } from "lucide-react";
 
 interface MathAuditModalProps {
@@ -16,6 +16,15 @@ export const MathAuditModal: React.FC<MathAuditModalProps> = ({
   mathAudit,
   job
 }) => {
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   const formatMoney = (val: any) => {
