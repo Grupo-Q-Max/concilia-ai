@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import {
   Activity,
+  BarChart3,
   Clock,
   Loader2,
   RefreshCw,
@@ -61,7 +62,7 @@ export default function ActivityMonitorModal({
   onlineUsers,
 }: Props) {
   const isAdmin = currentUser?.role === "ADMIN";
-  const [tab, setTab] = useState<"online" | "logs">(isAdmin ? "logs" : "online");
+  const [tab, setTab] = useState<"online" | "logs" | "productivity">(isAdmin ? "logs" : "online");
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<ActivityLogsResponse | null>(null);
   const [userFilter, setUserFilter] = useState<string>("ALL");
@@ -166,18 +167,32 @@ export default function ActivityMonitorModal({
           </button>
 
           {isAdmin && (
-            <button
-              type="button"
-              onClick={() => setTab("logs")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition ${
-                tab === "logs"
-                  ? "bg-indigo-600 text-white shadow-xs"
-                  : "bg-white text-slate-700 border border-slate-200 hover:bg-slate-100"
-              }`}
-            >
-              <Shield className="h-3.5 w-3.5" />
-              Atividade da Equipe ({data?.logs?.length ?? 0})
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setTab("logs")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition ${
+                  tab === "logs"
+                    ? "bg-indigo-600 text-white shadow-xs"
+                    : "bg-white text-slate-700 border border-slate-200 hover:bg-slate-100"
+                }`}
+              >
+                <Shield className="h-3.5 w-3.5" />
+                Atividade da Equipe ({data?.logs?.length ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab("productivity")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-extrabold transition ${
+                  tab === "productivity"
+                    ? "bg-blue-600 text-white shadow-xs"
+                    : "bg-white text-slate-700 border border-slate-200 hover:bg-slate-100"
+                }`}
+              >
+                <BarChart3 className="h-3.5 w-3.5" />
+                Produtividade
+              </button>
+            </>
           )}
         </div>
 
@@ -188,6 +203,105 @@ export default function ActivityMonitorModal({
               {error}
             </div>
           )}
+
+          {tab === "productivity" && isAdmin && (() => {
+            const logs = data?.logs || [];
+            const byUser = new Map<string, { name: string; email: string; total: number; exports: number; reconciliations: number; lastAt: string; modules: Record<string, number> }>();
+            const byModule = new Map<string, number>();
+            for (const l of logs) {
+              const uid = l.user_id || l.user_email || "desconhecido";
+              const cur = byUser.get(uid) || {
+                name: l.user_name || l.user_email || "Usuário",
+                email: l.user_email || "",
+                total: 0,
+                exports: 0,
+                reconciliations: 0,
+                lastAt: l.created_at,
+                modules: {},
+              };
+              cur.total += 1;
+              const act = (l.action || "").toUpperCase();
+              if (act.includes("EXPORT")) cur.exports += 1;
+              if (act.includes("MATCH") || act.includes("UPLOAD") || act.includes("PROCESS") || act.includes("CONCIL")) cur.reconciliations += 1;
+              cur.modules[l.module] = (cur.modules[l.module] || 0) + 1;
+              if (l.created_at > cur.lastAt) cur.lastAt = l.created_at;
+              byUser.set(uid, cur);
+              byModule.set(l.module, (byModule.get(l.module) || 0) + 1);
+            }
+            const userRows = Array.from(byUser.values()).sort((a, b) => b.total - a.total);
+            const modRows = Array.from(byModule.entries()).sort((a, b) => b[1] - a[1]);
+            const maxMod = modRows[0]?.[1] || 1;
+            return (
+              <div className="space-y-5">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+                    <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-600">Uso por Módulo (últimas {logs.length} ações)</h4>
+                    {modRows.length === 0 ? (
+                      <p className="text-xs text-slate-500">Sem atividades registradas.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {modRows.map(([mod, cnt]) => (
+                          <div key={mod} className="space-y-1">
+                            <div className="flex justify-between text-xs font-bold text-slate-700">
+                              <span>{mod}</span>
+                              <span className="font-mono">{cnt}</span>
+                            </div>
+                            <div className="h-2 rounded-full bg-slate-200 overflow-hidden">
+                              <div className="h-full rounded-full bg-indigo-600" style={{ width: `${Math.round((cnt / maxMod) * 100)}%` }} />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col justify-center gap-2">
+                    <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-600">Resumo Geral da Equipe</h4>
+                    <div className="grid grid-cols-3 gap-2 text-center">
+                      <div className="rounded-lg bg-white border border-slate-200 p-3">
+                        <p className="text-xl font-black text-slate-900">{userRows.length}</p>
+                        <p className="text-[10px] font-bold text-slate-500 uppercase">Analistas</p>
+                      </div>
+                      <div className="rounded-lg bg-white border border-slate-200 p-3">
+                        <p className="text-xl font-black text-indigo-700">{logs.length}</p>
+                        <p className="text-[10px] font-bold text-slate-500 uppercase">Ações</p>
+                      </div>
+                      <div className="rounded-lg bg-white border border-slate-200 p-3">
+                        <p className="text-xl font-black text-emerald-700">{userRows.reduce((s, u) => s + u.exports, 0)}</p>
+                        <p className="text-[10px] font-bold text-slate-500 uppercase">Exportações</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div className="overflow-auto rounded-xl border border-slate-200">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-[11px] uppercase text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th className="py-2.5 px-3 font-extrabold">Analista</th>
+                        <th className="py-2.5 px-3 text-center font-extrabold">Ações</th>
+                        <th className="py-2.5 px-3 text-center font-extrabold">Processamentos / Baixas</th>
+                        <th className="py-2.5 px-3 text-center font-extrabold">Exportações</th>
+                        <th className="py-2.5 px-3 font-extrabold">Última atividade</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 bg-white">
+                      {userRows.map((u) => (
+                        <tr key={u.email || u.name} className="hover:bg-slate-50">
+                          <td className="py-2.5 px-3">
+                            <p className="font-bold text-slate-900">{u.name}</p>
+                            <p className="text-[10px] text-slate-500">{u.email}</p>
+                          </td>
+                          <td className="py-2.5 px-3 text-center font-mono font-black text-slate-800">{u.total}</td>
+                          <td className="py-2.5 px-3 text-center font-mono font-bold text-indigo-700">{u.reconciliations}</td>
+                          <td className="py-2.5 px-3 text-center font-mono font-bold text-emerald-700">{u.exports}</td>
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 whitespace-nowrap">{fmtDateTime(u.lastAt)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()}
 
           {tab === "online" && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
