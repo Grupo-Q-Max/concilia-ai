@@ -18,16 +18,18 @@ import { api, authFetch } from "@/lib/api";
 
 type Props = {
     jobId: string;
-    tab: "suggestions" | "opening-suggestions";
+    tab: "suggestions" | "opening-suggestions" | "composition";
     label: string;
     disabled?: boolean;
+    compact?: boolean;
 };
 
 export default function ExportSuggestionsButton({
     jobId,
     tab,
     label,
-    disabled = false
+    disabled = false,
+    compact = false
 }: Props) {
 
     const [loading, setLoading] = useState(false);
@@ -196,7 +198,11 @@ export default function ExportSuggestionsButton({
                 type="button"
                 disabled={disabled || loading || !jobId}
                 onClick={() => void download()}
-                className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+                className={
+                    compact
+                        ? "inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 transition-colors cursor-pointer"
+                        : "inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-4 py-3 text-sm font-bold text-white shadow-sm hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+                }
             >
 
                 {loading ? (
