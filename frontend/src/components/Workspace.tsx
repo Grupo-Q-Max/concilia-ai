@@ -75,6 +75,7 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
   const [onlineUsers, setOnlineUsers] = useState<OnlineUser[]>([]);
 
   const [currentTab, setCurrentTab] = useState<NavTab>("dashboard");
+  const [centralSubTab, setCentralSubTab] = useState<"composition" | "current" | "opening">("composition");
   const [jobs, setJobs] = useState<any[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
 
@@ -649,20 +650,98 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
                   mathAudit={jobSummary?.math_audit}
                   monthlyEvolution={jobSummary?.monthly_evolution || []}
                   onOpenAudit={() => setIsAuditOpen(true)}
-                  onNavigateTab={(t: NavTab) => setCurrentTab(t)}
+                  onNavigateTab={(t: NavTab) => {
+                    if (t === "manual") {
+                      setCentralSubTab("current");
+                      setCurrentTab("composition");
+                    } else {
+                      setCurrentTab(t);
+                    }
+                  }}
                 />
               )}
 
-              {currentTab === "composition" && (
-                <BalanceCompositionTable
-                  key={activeJobId}
-                  onRefresh={refreshActiveJob}
+              {(currentTab === "composition" || currentTab === "manual") && activeJobId && (
+                <SmartSuggestions
                   revision={refreshRevisionV5}
-                  job={jobSummary?.job}
-                  summary={jobSummary?.summary}
-                  openItems={openItems}
-                  divergentItems={divergencesData?.divergent_pairs || []}
-                  onOpenAudit={() => setIsAuditOpen(true)}
+                  key={activeJobId}
+                  jobId={activeJobId}
+                  onRefresh={refreshActiveJob}
+                  initialBalance={jobSummary?.job?.initial_balance}
+                  composition={jobSummary?.summary?.composition_v3}
+                  accountType={jobSummary?.job?.account_type || "PAYABLE"}
+                  activeSubTab={centralSubTab}
+                  onSubTabChange={setCentralSubTab}
+                  compositionNode={
+                    <BalanceCompositionTable
+                      key={activeJobId}
+                      onRefresh={refreshActiveJob}
+                      revision={refreshRevisionV5}
+                      job={jobSummary?.job}
+                      summary={jobSummary?.summary}
+                      openItems={openItems}
+                      divergentItems={divergencesData?.divergent_pairs || []}
+                      onOpenAudit={() => setIsAuditOpen(true)}
+                    />
+                  }
+                  reconciliationHeaderNode={
+                    <div className="space-y-4">
+                      {continuationNotice && (
+                        <p role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
+                          {continuationNotice}
+                        </p>
+                      )}
+                      {jobSummary?.job?.id === activeJobId && (
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700"
+                            onClick={() => {
+                              setContinuationNotice(null);
+                              setUploadContinuation({ jobId: activeJobId, label: jobSummary.job.filename });
+                              setIsUploadOpen(true);
+                            }}
+                          >
+                            <CalendarPlus className="h-4 w-4" />
+                            Anexar Razão do próximo mês
+                          </button>
+                        </div>
+                      )}
+                      {(divergencesData?.divergent_pairs?.length || 0) > 0 && (
+                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-950">
+                          <span>
+                            Existem <strong>{divergencesData.divergent_pairs.length}</strong> nota(s) vinculada(s) em{" "}
+                            <strong>Divergências &amp; Centavos</strong>. Libere-as para aparecerem na Conciliação Manual.
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setCurrentTab("divergences")}
+                            className="rounded-lg bg-amber-600 hover:bg-amber-700 text-white px-3 py-1.5 text-xs font-bold transition"
+                          >
+                            Ver e liberar em Divergências &amp; Centavos
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  }
+                  manualMatchNode={
+                    <details className="rounded-2xl border border-slate-200 bg-white p-5">
+                      <summary className="cursor-pointer font-bold text-slate-700">
+                        Abrir conciliação manual (seleção livre sem sugestões)
+                      </summary>
+                      <div className="mt-5">
+                        <ManualMatchModal
+                          key={activeJobId || "manual"}
+                          openInvoices={[...(divergencesData.opening_pending || []).filter((item) => item.opening?.can_match), ...openItems]}
+                          openingToReview={(divergencesData.opening_pending || []).filter((item) => !item.opening?.can_match)}
+                          unmappedPayments={divergencesData?.unmapped_debits || []}
+                          accountType={jobSummary?.job?.account_type || "PAYABLE"}
+                          onConfirmMatch={handleManualMatchConfirm}
+                          onRefresh={refreshActiveJob}
+                        />
+                      </div>
+                    </details>
+                  }
                 />
               )}
 
@@ -680,80 +759,11 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
                   divergentPairs={divergencesData?.divergent_pairs || []}
                   unmappedDebits={divergencesData?.unmapped_debits || []}
                   onRefresh={refreshActiveJob}
-                  onNavigateManual={() => setCurrentTab("manual")}
+                  onNavigateManual={() => {
+                    setCentralSubTab("current");
+                    setCurrentTab("composition");
+                  }}
                 />
-              )}
-
-              {currentTab === "manual" && (
-
-    <div className="space-y-6">
-        {continuationNotice && (
-          <p role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
-            {continuationNotice}
-          </p>
-        )}
-        {activeJobId && jobSummary?.job?.id === activeJobId && (
-          <div className="flex justify-end">
-            <button
-              type="button"
-              className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700"
-              onClick={() => {
-                setContinuationNotice(null);
-                setUploadContinuation({ jobId: activeJobId, label: jobSummary.job.filename });
-                setIsUploadOpen(true);
-              }}
-            >
-              <CalendarPlus className="h-4 w-4" />
-              Anexar Razão do próximo mês
-            </button>
-          </div>
-        )}
-        {activeJobId && (divergencesData?.divergent_pairs?.length || 0) > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-950">
-            <span>
-              Existem <strong>{divergencesData.divergent_pairs.length}</strong> nota(s) vinculada(s) em{" "}
-              <strong>Divergências &amp; Centavos</strong>. Libere-as para aparecerem na Conciliação Manual.
-            </span>
-            <button
-              type="button"
-              onClick={() => setCurrentTab("divergences")}
-              className="rounded-lg bg-amber-600 hover:bg-amber-700 text-white px-3 py-1.5 text-xs font-bold transition"
-            >
-              Ver e liberar em Divergências &amp; Centavos
-            </button>
-          </div>
-        )}
-        {activeJobId && (
-            <SmartSuggestions
-                revision={refreshRevisionV5}
-                key={activeJobId}
-                jobId={activeJobId}
-                onRefresh={refreshActiveJob}
-                initialBalance={jobSummary?.job?.initial_balance}
-                composition={jobSummary?.summary?.composition_v3}
-                accountType={jobSummary?.job?.account_type || "PAYABLE"}
-                manualMatchNode={
-                  <details className="rounded-2xl border border-slate-200 bg-white p-5">
-                      <summary className="cursor-pointer font-bold text-slate-700">
-                          Abrir conciliação manual (seleção livre sem sugestões)
-                      </summary>
-                      <div className="mt-5">
-                          <ManualMatchModal
-                            key={activeJobId || "manual"}
-                            openInvoices={[...(divergencesData.opening_pending || []).filter((item) => item.opening?.can_match), ...openItems]}
-                            openingToReview={(divergencesData.opening_pending || []).filter((item) => !item.opening?.can_match)}
-                            unmappedPayments={divergencesData?.unmapped_debits || []}
-                            accountType={jobSummary?.job?.account_type || "PAYABLE"}
-                            onConfirmMatch={handleManualMatchConfirm}
-                            onRefresh={refreshActiveJob}
-                          />
-                      </div>
-                  </details>
-                }
-            />
-        )}
-    </div>
-
               )}
 
               {currentTab === "suppliers" && (
