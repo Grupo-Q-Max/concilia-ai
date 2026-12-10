@@ -82,10 +82,45 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
   const [validation, setValidation] = useState<OpeningValidationV5 | null>(null);
 
   const [busy, setBusy] = useState("");
+  const [progressPct, setProgressPct] = useState(0);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState("");
 
   const request = useRef<AbortController | null>(null);
   const locked = useRef(false);
+  const progressTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const stopProgress = (finalPct = 0) => {
+    if (progressTimer.current) {
+      clearInterval(progressTimer.current);
+      progressTimer.current = null;
+    }
+    setProgressPct(finalPct);
+    if (finalPct === 0) setElapsedSec(0);
+  };
+
+  const startProgress = (initialPct: number, maxCap: number, stepMs = 450) => {
+    stopProgress(initialPct);
+    const startedAt = Date.now();
+    progressTimer.current = setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+      setProgressPct((prev) => {
+        if (prev >= maxCap) return prev;
+        const remaining = maxCap - prev;
+        const inc = Math.max(1, Math.round(remaining * 0.14));
+        return Math.min(maxCap, prev + inc);
+      });
+    }, stepMs);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (progressTimer.current) {
+        clearInterval(progressTimer.current);
+        progressTimer.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (isOpen) {
@@ -117,6 +152,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
     request.current = controller;
 
     setBusy("Analisando estrutura da planilha de saldo anterior...");
+    startProgress(12, 88, 350);
     setError("");
 
     try {
@@ -126,6 +162,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
         typeof customHeader === "number" ? customHeader : undefined,
         controller.signal
       );
+      setProgressPct(100);
 
       setPreview(res);
       setHeaderRow(res.header_row);
@@ -151,6 +188,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
       }
     } finally {
       locked.current = false;
+      stopProgress(0);
       setBusy("");
     }
   };
@@ -206,6 +244,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
     request.current = controller;
 
     setBusy("Validando títulos do saldo anterior...");
+    startProgress(10, 90, 400);
     setError("");
 
     try {
@@ -216,6 +255,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
         mapping,
         controller.signal
       );
+      setProgressPct(100);
       setValidation(res);
       setStep(2);
     } catch (err: any) {
@@ -224,6 +264,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
       }
     } finally {
       locked.current = false;
+      stopProgress(0);
       setBusy("");
     }
   };
@@ -231,17 +272,28 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
   const handleConfirm = async () => {
     if (!file || !validation || locked.current) return;
     locked.current = true;
-    setBusy("Gravando lançamentos de saldo anterior...");
+    const totalCount = validation.count || 0;
+    setBusy(
+      totalCount > 0
+        ? `Enviando e gravando ${totalCount.toLocaleString("pt-BR")} títulos do saldo anterior...`
+        : "Enviando e gravando lançamentos do saldo anterior..."
+    );
+    startProgress(8, 74, 450);
     setError("");
 
     try {
       await attachOpening(jobId, file, headerRow, mapping);
+      setProgressPct(78);
+      setBusy("Atualizando composição e cruzando sugestões inteligentes...");
+      startProgress(78, 96, 400);
       await onSuccess();
+      stopProgress(100);
       onClose();
     } catch (err: any) {
       setError(err.message || "Erro ao confirmar importação do saldo anterior.");
     } finally {
       locked.current = false;
+      stopProgress(0);
       setBusy("");
     }
   };
@@ -256,13 +308,13 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
     >
       <div className="bg-white rounded-2xl shadow-2xl max-w-3xl w-full flex flex-col max-h-[90vh] overflow-hidden border border-slate-200">
         {/* Header */}
-        <header className="px-6 py-4 border-b border-slate-100 flex justify-between items-center bg-slate-50/60">
+        <div className="px-6 py-4 border-b border-slate-100 flex justify-between items-center bg-slate-50/80">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center font-bold">
               <UploadCloud className="w-5 h-5 text-blue-600" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-slate-800">
+              <h2 className="text-base font-bold text-slate-900">
                 Importar Saldo Anterior ({counterpartyLabel}s)
               </h2>
               <p className="text-xs text-slate-500">
@@ -273,11 +325,12 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
           <button
             onClick={onClose}
             disabled={!!busy}
-            className="p-2 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 disabled:opacity-40 transition-colors"
+            aria-label="Fechar modal"
+            className="p-2 rounded-xl text-slate-500 hover:text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
-        </header>
+        </div>
 
         {/* Wizard Steps indicator */}
         <div className="grid grid-cols-3 gap-3 px-6 pt-4">
@@ -298,6 +351,32 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
             </div>
           ))}
         </div>
+
+        {/* Live Progress Banner */}
+        {busy && (
+          <div className="px-6 pt-3">
+            <div className="rounded-xl border border-blue-200 bg-blue-50/90 p-3.5 space-y-2 shadow-2xs">
+              <div className="flex items-center justify-between gap-2 text-xs font-bold text-blue-950">
+                <span className="flex items-center gap-2 min-w-0">
+                  <Loader2 className="w-4 h-4 animate-spin text-blue-600 shrink-0" />
+                  <span className="truncate">{busy}</span>
+                </span>
+                <span className="flex items-center gap-2 shrink-0 font-mono">
+                  <span className="text-[11px] font-semibold text-blue-700">{elapsedSec}s</span>
+                  <span className="rounded-md bg-white border border-blue-200 px-2 py-0.5 text-blue-900">
+                    {progressPct}%
+                  </span>
+                </span>
+              </div>
+              <div className="w-full bg-blue-200/70 rounded-full h-2 overflow-hidden">
+                <div
+                  className="bg-blue-600 h-2 rounded-full transition-all duration-300 ease-out"
+                  style={{ width: `${Math.max(5, progressPct)}%` }}
+                />
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Content body */}
         <main className="overflow-y-auto p-6 space-y-4 flex-1">
@@ -621,7 +700,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
                 {busy ? (
                   <>
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Validando...</span>
+                    <span>Validando {progressPct}%...</span>
                   </>
                 ) : (
                   <>
@@ -642,7 +721,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
                 {busy ? (
                   <>
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Gravando...</span>
+                    <span>Gravando {progressPct}%...</span>
                   </>
                 ) : (
                   <>
