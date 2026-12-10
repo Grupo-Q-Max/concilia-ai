@@ -810,24 +810,26 @@ export default function Home() {
                 initialBalance={jobSummary?.job?.initial_balance}
                 composition={jobSummary?.summary?.composition_v3}
                 accountType={jobSummary?.job?.account_type || "PAYABLE"}
+                manualMatchNode={
+                  <details className="rounded-2xl border border-slate-200 bg-white p-5">
+                      <summary className="cursor-pointer font-bold text-slate-700">
+                          Abrir conciliação manual (seleção livre sem sugestões)
+                      </summary>
+                      <div className="mt-5">
+                          <ManualMatchModal
+                            key={activeJobId || "manual"}
+                            openInvoices={[...(divergencesData.opening_pending || []).filter((item) => item.opening?.can_match), ...openItems]}
+                            openingToReview={(divergencesData.opening_pending || []).filter((item) => !item.opening?.can_match)}
+                            unmappedPayments={divergencesData?.unmapped_debits || []}
+                            accountType={jobSummary?.job?.account_type || "PAYABLE"}
+                            onConfirmMatch={handleManualMatchConfirm}
+                            onRefresh={refreshActiveJob}
+                          />
+                      </div>
+                  </details>
+                }
             />
         )}
-        <details className="rounded-2xl border border-slate-200 bg-white p-5">
-            <summary className="cursor-pointer font-bold text-slate-700">
-                Abrir conciliação manual (seleção livre sem sugestões)
-            </summary>
-            <div className="mt-5">
-                <ManualMatchModal
-                  key={activeJobId || "manual"}
-                  openInvoices={[...(divergencesData.opening_pending || []).filter((item) => item.opening?.can_match), ...openItems]}
-                  openingToReview={(divergencesData.opening_pending || []).filter((item) => !item.opening?.can_match)}
-                  unmappedPayments={divergencesData?.unmapped_debits || []}
-                  accountType={jobSummary?.job?.account_type || "PAYABLE"}
-                  onConfirmMatch={handleManualMatchConfirm}
-                  onRefresh={refreshActiveJob}
-                />
-            </div>
-        </details>
     </div>
 
               )}

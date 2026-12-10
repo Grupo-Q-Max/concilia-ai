@@ -12,7 +12,7 @@ import {
     ChevronDown, ChevronUp, ChevronsUpDown, CheckCheck, X,
     FileSpreadsheet
 } from "lucide-react";
-import { api, getSmartSuggestions } from "@/lib/api";
+import { api, getSmartSuggestions, getOpeningSuggestionsV5, approveOpeningV5, OpeningSuggestionV5, Transaction } from "@/lib/api";
 
 interface Suggestion {
     id: string;
@@ -38,6 +38,8 @@ interface Suggestion {
     batch_eligible: boolean;
     fiscal_equivalent?: boolean;
     requires_individual_review?: boolean;
+    source?: "CURRENT" | "OPENING";
+    opening_raw?: OpeningSuggestionV5;
 }
 
 interface ApprovalProgress {
@@ -56,6 +58,7 @@ interface Props {
     initialBalance?: string;
     composition?: any;
     accountType?: string;
+    manualMatchNode?: React.ReactNode;
 }
 
 const money = (value: string | number) =>
@@ -120,7 +123,7 @@ export const displayNf = (nf?: string, history?: string): string => {
 };
 
 export default function SmartSuggestions({
-    jobId, onRefresh, revision, initialBalance, composition, accountType = "PAYABLE"
+    jobId, onRefresh, revision, initialBalance, composition, accountType = "PAYABLE", manualMatchNode
 }: Props) {
     const isReceivable = accountType === "RECEIVABLE";
     const counterpartyLabel = isReceivable ? "Cliente" : "Fornecedor";
@@ -156,11 +159,81 @@ export default function SmartSuggestions({
         setStageProgress({ stage: 1, label: STAGES[0].label, pct: STAGES[0].pct, isStreaming: true });
 
         try {
-            // Etapa 1 (20%): Carregamento quase instantâneo de cruzamentos exatos
-            const stage1Data = await getSmartSuggestions(jobId, { stage: 1 });
+            // Etapa 1 (20%): Carregamento quase instantâneo de cruzamentos exatos + sugestões de saldo anterior
+            const [stage1Data, openingRes] = await Promise.all([
+                getSmartSuggestions(jobId, { stage: 1 }),
+                getOpeningSuggestionsV5(jobId).catch(() => null),
+            ]);
             if (seq !== requestV5.current) return;
 
-            const stage1Items: Suggestion[] = Array.isArray(stage1Data.items) ? stage1Data.items : [];
+            const openingMapped: Suggestion[] = [];
+            if (openingRes && openingRes.opening_attached && Array.isArray(openingRes.items) && openingRes.items.length > 0) {
+                let payTx: Transaction[] = [];
+                try {
+                    payTx = await api.getTransactions(jobId, { trans_type: isReceivable ? "CREDIT" : "DEBIT" });
+                } catch {
+                    payTx = [];
+                }
+                if (seq !== requestV5.current) return;
+                const payById = new Map<string, Transaction>();
+                payTx.forEach(p => { payById.set(p.id, p); });
+                const openingRows = Array.isArray(openingRes.opening_rows) ? openingRes.opening_rows : [];
+                openingRes.items.forEach((o: OpeningSuggestionV5) => {
+                    const inv = openingRows[o.opening_index];
+                    const pay = payById.get(o.payment_trans_id);
+                    const mappedCategory =
+                        o.category === "EXATO"
+                            ? "COMPATIVEL"
+                            : o.category === "PARCIAL"
+                            ? "PARCIAL"
+                            : "DIVERGENCIA_NF";
+                    const isBatchOk = Boolean(
+                        o.automatic_eligible &&
+                        !o.ambiguous &&
+                        !o.current_conflict &&
+                        o.category === "EXATO"
+                    );
+                    const suggestedAmt = Math.min(
+                        Number(o.opening_amount || 0),
+                        Number(o.payment_amount || 0)
+                    );
+                    openingMapped.push({
+                        id: `OPENING_${o.opening_index}_${o.payment_trans_id}`,
+                        source: "OPENING",
+                        opening_raw: o,
+                        invoice_trans_id: `OPENING:${o.opening_index}`,
+                        payment_trans_id: o.payment_trans_id,
+                        invoice_nf: o.opening_nf || inv?.extracted_nf || "",
+                        payment_nf: o.payment_nf || pay?.extracted_nf || "",
+                        invoice_supplier: inv?.extracted_supplier || "",
+                        payment_supplier: pay?.extracted_supplier || "",
+                        invoice_date: inv?.trans_date || "",
+                        payment_date: pay?.trans_date || "",
+                        invoice_history: inv?.history || "",
+                        payment_history: pay?.history || "",
+                        invoice_remaining: String(o.opening_amount || "0.00"),
+                        payment_remaining: String(o.payment_amount || "0.00"),
+                        suggested_amount: suggestedAmt.toFixed(2),
+                        invoice_after: String(o.opening_after || "0.00"),
+                        payment_after: String(o.payment_after || "0.00"),
+                        score: typeof (o as { score?: number }).score === "number"
+                            ? (o as { score?: number }).score!
+                            : o.category === "EXATO"
+                            ? 100
+                            : 80,
+                        reason: o.reason,
+                        category: mappedCategory,
+                        ambiguous: Boolean(o.ambiguous || o.current_conflict),
+                        batch_eligible: isBatchOk,
+                        requires_individual_review: !isBatchOk,
+                    });
+                });
+            }
+
+            const stage1Items: Suggestion[] = [
+                ...(Array.isArray(stage1Data.items) ? stage1Data.items : []),
+                ...openingMapped,
+            ];
             setItems(stage1Items);
             // Libera a tela imediatamente para o usuário trabalhar com a etapa 1!
             setLoading(false);
@@ -316,36 +389,44 @@ export default function SmartSuggestions({
                 });
 
                 try {
-                    const requiresIndividual = Boolean(
-                        item.ambiguous ||
-                        item.fiscal_equivalent ||
-                        item.requires_individual_review ||
-                        item.category !== "COMPATIVEL" ||
-                        !item.batch_eligible
-                    );
-
-                    const approvalSource = (mode === "BATCH" || (!requiresIndividual && mode === "SELECTED"))
-                        ? "BATCH"
-                        : "SUGGESTION";
-
-                    const result = await api.manualMatch(
-                        jobId,
-                        item.invoice_trans_id,
-                        item.payment_trans_id,
-                        needsEvidence
-                            ? `Evidência conferida pelo usuário — ${evidenceNote}`
-                            : "Sugestao inteligente aprovada: " + item.reason,
-                        {
-                            expected_invoice_remaining: String(item.invoice_remaining),
-                            expected_payment_remaining: String(item.payment_remaining),
-                            approval_source: approvalSource,
-                            confirm_review: true
+                    if (item.source === "OPENING" && item.opening_raw) {
+                        const result = await approveOpeningV5(jobId, item.opening_raw);
+                        if (!result.success) {
+                            failed.push(`NF ${currentNf}: ${result.detail || "Falha ao registrar baixa do saldo anterior."}`);
+                            continue;
                         }
-                    );
+                    } else {
+                        const requiresIndividual = Boolean(
+                            item.ambiguous ||
+                            item.fiscal_equivalent ||
+                            item.requires_individual_review ||
+                            item.category !== "COMPATIVEL" ||
+                            !item.batch_eligible
+                        );
 
-                    if (!result.success) {
-                        failed.push(`NF ${currentNf}: ${result.detail || "Falha ao registrar baixa."}`);
-                        continue;
+                        const approvalSource = (mode === "BATCH" || (!requiresIndividual && mode === "SELECTED"))
+                            ? "BATCH"
+                            : "SUGGESTION";
+
+                        const result = await api.manualMatch(
+                            jobId,
+                            item.invoice_trans_id,
+                            item.payment_trans_id,
+                            needsEvidence
+                                ? `Evidência conferida pelo usuário — ${evidenceNote}`
+                                : "Sugestao inteligente aprovada: " + item.reason,
+                            {
+                                expected_invoice_remaining: String(item.invoice_remaining),
+                                expected_payment_remaining: String(item.payment_remaining),
+                                approval_source: approvalSource,
+                                confirm_review: true
+                            }
+                        );
+
+                        if (!result.success) {
+                            failed.push(`NF ${currentNf}: ${result.detail || "Falha ao registrar baixa."}`);
+                            continue;
+                        }
                     }
 
                     completed++;
@@ -399,13 +480,22 @@ export default function SmartSuggestions({
         s.category === "COMPATIVEL"
     );
 
+    const openingCount = items.filter(s => s.source === "OPENING").length;
+
     const visible = items.filter(s => {
         const q = search.toLowerCase();
         const invNf = displayNf(s.invoice_nf, s.invoice_history);
         const payNf = displayNf(s.payment_nf, s.payment_history);
 
+        const matchesFilter =
+            filter === "TODOS"
+                ? true
+                : filter === "SALDO_ANTERIOR"
+                ? s.source === "OPENING"
+                : s.category === filter;
+
         return (
-            (filter === "TODOS" || s.category === filter) &&
+            matchesFilter &&
             [
                 s.invoice_nf, s.payment_nf,
                 invNf, payNf,
@@ -496,7 +586,12 @@ export default function SmartSuggestions({
                     }`}
                 >
                     <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
-                    <span>Saldo Anterior / Exercício Anterior</span>
+                    <span>Saldo Anterior (Importação)</span>
+                    {composition?.opening_attached && (
+                        <span className="rounded-full bg-emerald-100 text-emerald-700 px-2 py-0.5 text-[10px] font-bold">
+                            Importado
+                        </span>
+                    )}
                 </button>
             </div>
 
@@ -509,6 +604,7 @@ export default function SmartSuggestions({
                     composition={composition}
                     accountType={accountType}
                     onRefresh={onRefresh}
+                    onGoToReconciliation={() => setSubTab("current")}
                 />
             ) : (
                 <>
@@ -620,6 +716,9 @@ export default function SmartSuggestions({
                         className="rounded-lg border bg-slate-50 px-3 py-1.5 text-sm outline-none"
                     >
                         <option value="TODOS">Todas as sugestoes</option>
+                        {openingCount > 0 && (
+                            <option value="SALDO_ANTERIOR">Somente Saldo Anterior ({openingCount})</option>
+                        )}
                         {Object.entries(labels).map(([key, label]) => (
                             <option key={key} value={key}>{label}</option>
                         ))}
@@ -910,6 +1009,13 @@ export default function SmartSuggestions({
                                         NF {nfDisplay}
                                     </span>
 
+                                    {/* Opening Balance Origin Badge */}
+                                    {s.source === "OPENING" && (
+                                        <span className="inline-flex items-center rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                                            Saldo Anterior
+                                        </span>
+                                    )}
+
                                     {/* Ambiguous indicator badge */}
                                     {s.ambiguous && (
                                         <span className="hidden sm:inline-flex rounded-md bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-medium text-amber-800" title="Existem outros candidatos no extrato">
@@ -1093,6 +1199,8 @@ export default function SmartSuggestions({
                     </article>
                 );
             })}
+
+            {manualMatchNode}
 
                 </>
             )}

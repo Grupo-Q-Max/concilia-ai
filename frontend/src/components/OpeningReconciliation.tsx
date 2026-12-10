@@ -41,6 +41,7 @@ type Props = {
   composition: any;
   accountType?: string;
   onRefresh: () => Promise<void>;
+  onGoToReconciliation?: () => void;
 };
 
 const fmt = (v: any) =>
@@ -62,7 +63,8 @@ export default function OpeningReconciliation({
   initialBalance,
   composition,
   accountType = "PAYABLE",
-  onRefresh
+  onRefresh,
+  onGoToReconciliation
 }: Props) {
   const isReceivable = accountType === "RECEIVABLE";
   const counterpartyLabel = isReceivable ? "Cliente" : "Fornecedor";
@@ -406,11 +408,11 @@ export default function OpeningReconciliation({
 
         <div>
           <p className="text-sm font-bold text-slate-800">
-            Relatorio do saldo anterior
+            Importação do Saldo Anterior
           </p>
 
           <p className="text-xs text-slate-500">
-            Composicao, sugestoes, residuais e baixas realizadas.
+            Envie a planilha de composição do saldo anterior. As sugestões inteligentes e a conciliação manual ficam unificadas na aba Lançamentos do Exercício Atual.
           </p>
         </div>
 
@@ -430,39 +432,16 @@ export default function OpeningReconciliation({
             </button>
           )}
 
-          <ExportSuggestionsButton
-            key={jobId}
-            jobId={jobId}
-            tab="opening-suggestions"
-            label="Exportar saldo anterior em Excel"
-            disabled={busy || loading}
-          />
+          {data?.opening_attached && (
+            <ExportSuggestionsButton
+              key={jobId}
+              jobId={jobId}
+              tab="opening-suggestions"
+              label="Exportar saldo anterior em Excel"
+              disabled={busy || loading}
+            />
+          )}
         </div>
-
-      </div>
-
-
-      <div className="flex flex-wrap justify-between items-center gap-3">
-
-        <div>
-          <h3 className="text-lg font-bold">
-            Conciliacao entre exercicios
-          </h3>
-          <p className="text-xs text-slate-500">
-            Notas anteriores e {paymentLabel.toLowerCase()}s do exercício atual.
-          </p>
-        </div>
-
-        <button
-          disabled={busy || loading}
-          onClick={() => {
-            setError("");
-            void load();
-          }}
-          className="border rounded-lg px-3 py-2 text-xs"
-        >
-          Atualizar sugestoes
-        </button>
 
       </div>
 
@@ -593,285 +572,28 @@ export default function OpeningReconciliation({
 
           </details>
 
-          <div className="flex flex-wrap gap-3 items-center justify-between">
-
-            <div className="flex flex-wrap gap-3 items-center">
-              <h4 className="font-bold">
-                Sugestoes ({data.total})
-              </h4>
-
-              <input
-                value={search}
-                placeholder={`Buscar NF ou ${counterpartyLabel.toLowerCase()}`}
-                onChange={e => {
-                  setSearch(e.target.value);
-                  setLimit(30);
-                }}
-                className="border rounded-lg px-3 py-2 text-sm"
-              />
-
-              <select
-                value={filter}
-                onChange={e => {
-                  setFilter(e.target.value);
-                  setLimit(30);
-                }}
-                className="border rounded-lg px-3 py-2 text-sm"
-              >
-                <option value="ALL">Todas</option>
-                <option value="EXATO">Exatas</option>
-                <option value="PARCIAL">Parciais</option>
-                <option value="DIVERGENCIA_NF">NFs diferentes</option>
-                <option value="AMBIGUOUS">Ambiguas</option>
-              </select>
-            </div>
-
-            {eligibleItems.length > 0 && (
-              <button
-                type="button"
-                disabled={busy || loading}
-                onClick={() => void handleBatchApprove(eligibleItems, "COMPATIBLE")}
-                className="inline-flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-xl text-xs font-bold shadow-xs transition-colors disabled:opacity-50"
-              >
-                <CheckCheck className="w-4 h-4" />
-                <span>Aprovar compatíveis ({eligibleItems.length})</span>
-              </button>
-            )}
-
-          </div>
-
-          {/* SELECTION BAR (Aparece quando há itens selecionados para aprovação simultânea) */}
-          {selectedItems.length > 0 && !batchProgress && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-blue-500 bg-blue-50 p-3.5 shadow-md animate-in fade-in duration-200">
-              <div className="flex items-center gap-3">
-                <span className="flex h-7 w-7 items-center justify-center rounded-full bg-blue-600 text-xs font-bold text-white">
-                  {selectedItems.length}
-                </span>
-                <div>
-                  <p className="text-sm font-bold text-blue-950">
-                    {selectedItems.length} {selectedItems.length === 1 ? "baixa selecionada" : "baixas selecionadas"} para aprovação simultânea
-                  </p>
-                  <p className="text-xs text-blue-700">
-                    Total selecionado: <strong className="font-semibold text-blue-900">{fmt(totalSelectedAmount)}</strong>
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={busy || loading}
-                  onClick={() => setSelectedKeys(new Set())}
-                  className="flex items-center gap-1 rounded-lg border border-blue-300 bg-white px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-50 transition-colors"
-                >
-                  <X className="h-3.5 w-3.5" />
-                  Desmarcar
-                </button>
-
-                <button
-                  type="button"
-                  disabled={busy || loading}
-                  onClick={() => void handleBatchApprove(selectedItems, "SELECTED")}
-                  className="flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 transition-colors"
-                >
-                  <CheckCheck className="h-4 w-4" />
-                  Aprovar selecionados ({selectedItems.length})
-                </button>
-              </div>
-            </div>
-          )}
-
-          {batchProgress && (
-            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 space-y-2">
-              <div className="flex items-center justify-between text-xs font-bold text-emerald-800">
-                <span className="flex items-center gap-1.5">
-                  <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
-                  Aprovando baixas do saldo anterior em lote... ({batchProgress.current} de {batchProgress.total})
-                </span>
-                <span>{Math.round((batchProgress.current / batchProgress.total) * 100)}%</span>
-              </div>
-              <div className="w-full bg-emerald-200/60 rounded-full h-2 overflow-hidden">
-                <div
-                  className="bg-emerald-600 h-2 rounded-full transition-all duration-150"
-                  style={{ width: `${Math.round((batchProgress.current / batchProgress.total) * 100)}%` }}
-                />
-              </div>
-              <p className="text-xs text-emerald-700">
-                Processando NF <strong>{batchProgress.currentNf}</strong> · Valor: <strong>{batchProgress.currentAmount}</strong>
+          <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <p className="text-sm font-bold text-blue-950">
+                Conciliação unificada na aba Lançamentos do Exercício Atual
+              </p>
+              <p className="text-xs text-blue-800">
+                {data.total > 0
+                  ? `${data.total} sugestão(ões) inteligente(s) do saldo anterior e todos os títulos em aberto já estão disponíveis junto aos lançamentos do período para conciliação automática ou manual.`
+                  : "Todos os títulos em aberto do saldo anterior já estão integrados junto aos lançamentos do período para conciliação inteligente e manual."}
               </p>
             </div>
-          )}
-
-          {/* LIST HEADER: SELECT ALL / ITEM COUNT */}
-          {!loading && visibleItems.length > 0 && (
-            <div className="flex items-center justify-between px-1 text-xs text-slate-500">
-              <label className="flex items-center gap-2 cursor-pointer select-none font-medium hover:text-slate-800">
-                <input
-                  type="checkbox"
-                  checked={allVisibleSelected}
-                  onChange={toggleSelectAllVisible}
-                  disabled={busy || loading}
-                  className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
-                />
-                <span>Selecionar todos ({visibleItems.length})</span>
-              </label>
-
-              <span>
-                Exibindo {visibleItems.length} de {filtered.length} {filtered.length === 1 ? "sugestão" : "sugestões"}
-              </span>
-            </div>
-          )}
-
-          {!filtered.length && !loading && (
-            <p className="text-sm text-slate-500">
-              Nenhuma sugestao para este filtro.
-            </p>
-          )}
-
-          {visibleItems.map(item => {
-            const key = getItemKey(item);
-            const isSelected = selectedKeys.has(key);
-            const inv = rows[item.opening_index];
-            const pay = paymentMap.get(item.payment_trans_id);
-
-            return (
-
-              <article
-                key={key}
-                className={`border rounded-xl p-4 space-y-3 transition-colors ${
-                  isSelected ? "border-blue-500 bg-blue-50/20 shadow-xs ring-1 ring-blue-400" : ""
-                }`}
+            {onGoToReconciliation && (
+              <button
+                type="button"
+                onClick={onGoToReconciliation}
+                className="inline-flex items-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 text-xs font-bold shadow-xs transition-colors cursor-pointer shrink-0"
               >
-
-                <div className="flex flex-wrap justify-between items-center gap-2">
-
-                  <div className="flex items-center gap-2.5">
-                    <input
-                      type="checkbox"
-                      checked={isSelected}
-                      disabled={busy || loading}
-                      onChange={() => toggleSelectItem(item)}
-                      className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
-                      title="Selecionar para aprovação simultânea"
-                    />
-                    <b className="text-sm text-slate-800">{item.category.replace(/_/g, " ")}</b>
-                  </div>
-
-                  {item.ambiguous && (
-                    <span className="text-amber-600 text-xs font-bold">
-                      Multiplos candidatos
-                    </span>
-                  )}
-
-                </div>
-
-                <p className="text-xs">{item.reason}</p>
-
-                {item.current_conflict && (
-                  <p className="text-amber-600 text-xs">
-                    Existe uma nota do exercicio atual que
-                    tambem pode corresponder ao {paymentLabel.toLowerCase()}.
-                  </p>
-                )}
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-
-                  <div className="border rounded-lg p-3 space-y-1">
-
-                    <p className="text-xs text-slate-500">
-                      {isReceivable ? "Título / NF anterior" : "Provisão anterior"}
-                    </p>
-
-                    <b>NF {displayNf(item.opening_nf || inv?.extracted_nf, inv?.history)}</b>
-
-                    <p className="text-xs">
-                      {formatAccountingDate(inv?.trans_date)}
-                    </p>
-
-                    <p className="text-xs break-words">
-                      {inv?.history}
-                    </p>
-
-                    <p className="font-bold">
-                      {fmt(item.opening_amount)}
-                    </p>
-
-                  </div>
-
-                  <div className="border rounded-lg p-3 space-y-1">
-
-                    <p className="text-xs text-slate-500">
-                      {paymentLabel} atual
-                    </p>
-
-                    <b>NF {displayNf(item.payment_nf || pay?.extracted_nf, pay?.history)}</b>
-
-                    <p className="text-xs">
-                      {formatAccountingDate(pay?.trans_date)} | Linha {pay?.row_index}
-                    </p>
-
-                    <p className="text-xs break-words">
-                      {pay?.history}
-                    </p>
-
-                    <p className="font-bold">
-                      {fmt(item.payment_amount)}
-                    </p>
-
-                  </div>
-
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-sm">
-
-                  <div>
-                    <p className="text-xs">Baixa proposta</p>
-                    <b>{fmt(Math.min(
-                      Number(item.opening_amount),
-                      Number(item.payment_amount)
-                    ))}</b>
-                  </div>
-
-                  <div>
-                    <p className="text-xs">Saldo da NF apos baixa</p>
-                    <b>{fmt(item.opening_after)}</b>
-                  </div>
-
-                  <div>
-                    <p className="text-xs">{paymentLabel} residual</p>
-                    <b>{fmt(item.payment_after)}</b>
-                  </div>
-
-                </div>
-
-                <button
-                  disabled={
-                    busy ||
-                    loading ||
-                    !pay ||
-                    !inv ||
-                    !composition?.valid
-                  }
-                  onClick={() => void approve(item)}
-                  className="bg-blue-600 hover:bg-blue-700 text-white rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-40"
-                >
-                  {busy ? "Processando..." : "Aprovar baixa"}
-                </button>
-
-              </article>
-
-            );
-
-          })}
-
-          {filtered.length > limit && (
-            <button
-              className="border rounded-lg px-4 py-2 text-sm"
-              onClick={() => setLimit(v => v + 30)}
-            >
-              Mostrar mais sugestoes
-            </button>
-          )}
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Ir para Lançamentos e Conciliar</span>
+              </button>
+            )}
+          </div>
 
         </>
 
