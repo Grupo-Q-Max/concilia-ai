@@ -182,7 +182,7 @@ export default function SmartSuggestions({
                     const inv = openingRows[o.opening_index];
                     const pay = payById.get(o.payment_trans_id);
                     const mappedCategory =
-                        o.category === "EXATO"
+                        o.category === "EXATO" || o.category === "FORNECEDOR"
                             ? "COMPATIVEL"
                             : o.category === "PARCIAL"
                             ? "PARCIAL"
@@ -191,7 +191,7 @@ export default function SmartSuggestions({
                         o.automatic_eligible &&
                         !o.ambiguous &&
                         !o.current_conflict &&
-                        o.category === "EXATO"
+                        (o.category === "EXATO" || o.category === "FORNECEDOR")
                     );
                     const suggestedAmt = Math.min(
                         Number(o.opening_amount || 0),
