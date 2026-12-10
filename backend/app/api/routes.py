@@ -156,75 +156,29 @@ def current_composition(conn, job):
         acc_type = job.get("account_type", "PAYABLE")
         if matched > 0:
             orig_val = money(item["original"])
-            if acc_type == "RECEIVABLE":
-                residual_rows.append({
-                    "kind": "Saldo anterior parcialmente baixado (Débito)",
-                    "value": str(orig_val),
-                    "date": item.get("trans_date", ""),
-                    "nf": item.get("extracted_nf", ""),
-                    "supplier": item.get("extracted_supplier", ""),
-                    "history": item.get("history", ""),
-                    "original": str(orig_val),
-                    "matched_amount": str(matched),
-                    "remaining_amount": str(orig_val - matched),
-                    "status": "PARCIALMENTE CONCILIADO",
-                    "transaction_id": (
-                        "OPENING:" + str(item["opening_index"])
-                    ),
-                    "origin": "SALDO_ANTERIOR"
-                })
-                residual_rows.append({
-                    "kind": "Recebimento parcial do saldo anterior (Crédito)",
-                    "value": str(-matched),
-                    "date": item.get("trans_date", ""),
-                    "nf": item.get("extracted_nf", ""),
-                    "supplier": item.get("extracted_supplier", ""),
-                    "history": f"Recebimento parcial ref. saldo anterior NF {item.get('extracted_nf') or ''}: {item.get('history') or ''}",
-                    "original": str(matched),
-                    "matched_amount": str(matched),
-                    "remaining_amount": "0.00",
-                    "status": "BAIXA PARCIAL REGISTRADA",
-                    "transaction_id": (
-                        "OPENING_MATCH:" + str(item["opening_index"])
-                    ),
-                    "origin": "SALDO_ANTERIOR"
-                })
-            else:
-                residual_rows.append({
-                    "kind": "Saldo anterior parcialmente baixado (Crédito)",
-                    "value": str(-orig_val),
-                    "date": item.get("trans_date", ""),
-                    "nf": item.get("extracted_nf", ""),
-                    "supplier": item.get("extracted_supplier", ""),
-                    "history": item.get("history", ""),
-                    "original": str(orig_val),
-                    "matched_amount": str(matched),
-                    "remaining_amount": str(orig_val - matched),
-                    "status": "PARCIALMENTE CONCILIADO",
-                    "transaction_id": (
-                        "OPENING:" + str(item["opening_index"])
-                    ),
-                    "origin": "SALDO_ANTERIOR"
-                })
-                residual_rows.append({
-                    "kind": "Baixa parcial do saldo anterior (Débito)",
-                    "value": str(matched),
-                    "date": item.get("trans_date", ""),
-                    "nf": item.get("extracted_nf", ""),
-                    "supplier": item.get("extracted_supplier", ""),
-                    "history": f"Baixa parcial ref. saldo anterior NF {item.get('extracted_nf') or ''}: {item.get('history') or ''}",
-                    "original": str(matched),
-                    "matched_amount": str(matched),
-                    "remaining_amount": "0.00",
-                    "status": "BAIXA PARCIAL REGISTRADA",
-                    "transaction_id": (
-                        "OPENING_MATCH:" + str(item["opening_index"])
-                    ),
-                    "origin": "SALDO_ANTERIOR"
-                })
+            residual_rows.append({
+                "kind": (
+                    "Saldo anterior - Baixa parcial (Débito)"
+                    if acc_type == "RECEIVABLE"
+                    else "Saldo anterior - Baixa parcial (Crédito)"
+                ),
+                "value": str(value),
+                "date": item.get("trans_date", ""),
+                "nf": item.get("extracted_nf", ""),
+                "supplier": item.get("extracted_supplier", ""),
+                "history": item.get("history", ""),
+                "original": str(orig_val),
+                "matched_amount": str(matched),
+                "remaining_amount": str(abs(value)),
+                "status": "PARCIALMENTE CONCILIADO",
+                "transaction_id": (
+                    "OPENING:" + str(item["opening_index"])
+                ),
+                "origin": "SALDO_ANTERIOR"
+            })
         else:
             residual_rows.append({
-                "kind": "Saldo anterior detalhado",
+                "kind": "Saldo anterior em aberto (sem baixa)",
                 "value": str(value),
                 "date": item.get("trans_date", ""),
                 "nf": item.get("extracted_nf", ""),

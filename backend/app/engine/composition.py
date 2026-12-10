@@ -48,22 +48,30 @@ def composition(job, transactions, opening=None):
 
         if kind in (
             "Nota em aberto",
-            "D\u00e9bito residual",
+            "Nota em aberto - Sem pagamento (Crédito)",
+            "Faturamento em aberto - Sem recebimento (Débito)",
+            "Débito residual",
+            "Pagamento pendente - Sem provisão vinculada (Débito)",
+            "Recebimento pendente",
+            "Recebimento pendente - Sem NF vinculada (Crédito)",
             "Nota parcialmente baixada",
-            "Nota parcialmente baixada (Cr\u00e9dito)",
+            "Nota parcialmente baixada (Crédito)",
+            "Nota fiscal - Baixa parcial (Crédito)",
+            "Nota parcialmente baixada (Débito)",
+            "Faturamento - Baixa parcial (Débito)",
             "Pagamento parcialmente utilizado",
-            "Pagamento parcialmente utilizado (D\u00e9bito)"
+            "Pagamento parcialmente utilizado (Débito)",
+            "Pagamento - Saldo não utilizado / Parcial (Débito)",
+            "Recebimento parcialmente utilizado (Crédito)",
+            "Recebimento - Saldo não utilizado / Parcial (Crédito)",
         ):
             row["status"] = (
                 "PARCIALMENTE CONCILIADO"
                 if matched > 0
                 else "EM ABERTO"
             )
-        elif kind in (
-            "Baixa parcial vinculada (D\u00e9bito)",
-            "Provis\u00e3o vinculada \u00e0 baixa (Cr\u00e9dito)"
-        ):
-            row["status"] = "BAIXA PARCIAL REGISTRADA"
+        elif kind == "Diverg\u00eancia de centavos":
+            row["status"] = "DIVERGÊNCIA DE CENTAVOS"
 
         rows.append(row)
 
@@ -127,118 +135,37 @@ def composition(job, transactions, opening=None):
         if residual:
 
             if matched > 0:
-                # CONCILIA_V5_ANALYTIC_PARTIAL: Consta tanto o debito quanto o credito parcial
-                orig_amt = money(t["amount"])
-                if account_type == "RECEIVABLE":
-                    if t["trans_type"] == "DEBIT":
-                        # Faturamento / Nota fiscal (Debito) parcialmente recebida
-                        add(
-                            "Nota parcialmente baixada (Débito)",
-                            orig_amt,
-                            t,
-                            residual=residual,
-                            matched=matched
-                        )
-                        # Baixa / Recebimento parcial vinculado (Credito)
-                        add(
-                            "Recebimento parcial vinculado (Crédito)",
-                            -matched,
-                            {
-                                "id": (t.get("id") or "") + "_PARTIAL_REC",
-                                "trans_date": t.get("trans_date", ""),
-                                "extracted_nf": t.get("extracted_nf", ""),
-                                "extracted_supplier": t.get("extracted_supplier", ""),
-                                "history": f"Recebimento parcial ref. NF {t.get('extracted_nf') or ''}: {t.get('history') or ''}",
-                                "amount": str(matched)
-                            },
-                            residual=Decimal("0.00"),
-                            matched=matched
-                        )
-                    else:
-                        # Recebimento (Credito) parcialmente utilizado
-                        add(
-                            "Recebimento parcialmente utilizado (Crédito)",
-                            -orig_amt,
-                            t,
-                            residual=residual,
-                            matched=matched
-                        )
-                        # Faturamento vinculado (Debito)
-                        add(
-                            "Faturamento vinculado ao recebimento (Débito)",
-                            matched,
-                            {
-                                "id": (t.get("id") or "") + "_PARTIAL_FAT",
-                                "trans_date": t.get("trans_date", ""),
-                                "extracted_nf": t.get("extracted_nf", ""),
-                                "extracted_supplier": t.get("extracted_supplier", ""),
-                                "history": f"Faturamento amortizado ref. NF {t.get('extracted_nf') or ''}: {t.get('history') or ''}",
-                                "amount": str(matched)
-                            },
-                            residual=Decimal("0.00"),
-                            matched=matched
-                        )
-                else:
-                    if sign == -1:
-                        # Provisao / Nota fiscal (Credito) parcialmente baixada
-                        add(
-                            "Nota parcialmente baixada (Crédito)",
-                            -orig_amt,
-                            t,
-                            residual=residual,
-                            matched=matched
-                        )
-                        # Baixa parcial vinculada (Debito)
-                        add(
-                            "Baixa parcial vinculada (Débito)",
-                            matched,
-                            {
-                                "id": (t.get("id") or "") + "_PARTIAL_PAY",
-                                "trans_date": t.get("trans_date", ""),
-                                "extracted_nf": t.get("extracted_nf", ""),
-                                "extracted_supplier": t.get("extracted_supplier", ""),
-                                "history": f"Baixa parcial ref. NF {t.get('extracted_nf') or ''}: {t.get('history') or ''}",
-                                "amount": str(matched)
-                            },
-                            residual=Decimal("0.00"),
-                            matched=matched
-                        )
-                    else:
-                        # Pagamento (Debito) parcialmente utilizado
-                        add(
-                            "Pagamento parcialmente utilizado (Débito)",
-                            orig_amt,
-                            t,
-                            residual=residual,
-                            matched=matched
-                        )
-                        # Provisao vinculada (Credito)
-                        add(
-                            "Provisão vinculada à baixa (Crédito)",
-                            -matched,
-                            {
-                                "id": (t.get("id") or "") + "_PARTIAL_INV",
-                                "trans_date": t.get("trans_date", ""),
-                                "extracted_nf": t.get("extracted_nf", ""),
-                                "extracted_supplier": t.get("extracted_supplier", ""),
-                                "history": f"Provisão abatida ref. NF {t.get('extracted_nf') or ''}: {t.get('history') or ''}",
-                                "amount": str(matched)
-                            },
-                            residual=Decimal("0.00"),
-                            matched=matched
-                        )
-            else:
                 if account_type == "RECEIVABLE":
                     kind = (
-                        "Nota em aberto"
+                        "Faturamento - Baixa parcial (Débito)"
                         if t["trans_type"] == "DEBIT"
-                        else "Recebimento pendente"
+                        else "Recebimento - Saldo não utilizado / Parcial (Crédito)"
                     )
                 else:
                     kind = (
-                        "Débito residual"
+                        "Nota fiscal - Baixa parcial (Crédito)"
+                        if sign == -1
+                        else "Pagamento - Saldo não utilizado / Parcial (Débito)"
+                    )
+                add(
+                    kind,
+                    sign * residual,
+                    t,
+                    residual=residual,
+                    matched=matched
+                )
+            else:
+                if account_type == "RECEIVABLE":
+                    kind = (
+                        "Faturamento em aberto - Sem recebimento (Débito)"
+                        if t["trans_type"] == "DEBIT"
+                        else "Recebimento pendente - Sem NF vinculada (Crédito)"
+                    )
+                else:
+                    kind = (
+                        "Pagamento pendente - Sem provisão vinculada (Débito)"
                         if sign == 1
-                        else "Nota em aberto"
+                        else "Nota em aberto - Sem pagamento (Crédito)"
                     )
                 add(
                     kind,
