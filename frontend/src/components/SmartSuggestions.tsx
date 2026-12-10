@@ -10,7 +10,7 @@ import {
     Sparkles, CheckCircle2, AlertTriangle,
     RefreshCw, Search, ArrowRight, Loader2,
     ChevronDown, ChevronUp, ChevronsUpDown, CheckCheck, X,
-    FileSpreadsheet
+    FileSpreadsheet, Scale
 } from "lucide-react";
 import { api, getSmartSuggestions, getOpeningSuggestionsV5, approveOpeningV5, OpeningSuggestionV5, Transaction } from "@/lib/api";
 
@@ -58,7 +58,11 @@ interface Props {
     initialBalance?: string;
     composition?: any;
     accountType?: string;
+    compositionNode?: React.ReactNode;
     manualMatchNode?: React.ReactNode;
+    reconciliationHeaderNode?: React.ReactNode;
+    activeSubTab?: "composition" | "current" | "opening";
+    onSubTabChange?: (tab: "composition" | "current" | "opening") => void;
 }
 
 const money = (value: string | number) =>
@@ -123,12 +127,20 @@ export const displayNf = (nf?: string, history?: string): string => {
 };
 
 export default function SmartSuggestions({
-    jobId, onRefresh, revision, initialBalance, composition, accountType = "PAYABLE", manualMatchNode
+    jobId, onRefresh, revision, initialBalance, composition, accountType = "PAYABLE",
+    compositionNode, manualMatchNode, reconciliationHeaderNode, activeSubTab, onSubTabChange
 }: Props) {
     const isReceivable = accountType === "RECEIVABLE";
     const counterpartyLabel = isReceivable ? "Cliente" : "Fornecedor";
 
-    const [subTab, setSubTab] = useState<"current" | "opening">("current");
+    const [internalSubTab, setInternalSubTab] = useState<"composition" | "current" | "opening">(
+        compositionNode ? "composition" : "current"
+    );
+    const subTab = activeSubTab ?? internalSubTab;
+    const setSubTab = (tab: "composition" | "current" | "opening") => {
+        setInternalSubTab(tab);
+        onSubTabChange?.(tab);
+    };
     const [items, setItems] = useState<Suggestion[]>([]);
     const [loading, setLoading] = useState(true);
     const [busy, setBusy] = useState(false);
@@ -562,8 +574,22 @@ export default function SmartSuggestions({
     return (
         <section className="space-y-4">
 
-            {/* SUB-TABS SELECTOR: EXERCICIO ATUAL vs SALDO ANTERIOR */}
-            <div className="flex border-b border-slate-200 gap-3 pb-0">
+            {/* SUB-TABS SELECTOR: COMPOSIÇÃO DO SALDO FINAL | CONCILIAÇÃO | SALDO ANTERIOR (IMPORTAÇÃO) */}
+            <div className="flex flex-wrap border-b border-slate-200 gap-2 sm:gap-3 pb-0">
+                {compositionNode && (
+                    <button
+                        type="button"
+                        onClick={() => setSubTab("composition")}
+                        className={`pb-3 px-3 text-sm font-bold flex items-center gap-2 border-b-2 transition-all cursor-pointer ${
+                            subTab === "composition"
+                                ? "border-blue-600 text-blue-700"
+                                : "border-transparent text-slate-500 hover:text-slate-800"
+                        }`}
+                    >
+                        <Scale className="w-4 h-4 text-blue-600" />
+                        <span>Composição do Saldo Final</span>
+                    </button>
+                )}
                 <button
                     type="button"
                     onClick={() => setSubTab("current")}
@@ -574,7 +600,7 @@ export default function SmartSuggestions({
                     }`}
                 >
                     <Sparkles className="w-4 h-4 text-sky-500" />
-                    <span>Lançamentos do Exercício Atual ({items.length})</span>
+                    <span>Conciliação ({items.length})</span>
                 </button>
                 <button
                     type="button"
@@ -595,7 +621,9 @@ export default function SmartSuggestions({
                 </button>
             </div>
 
-            {subTab === "opening" ? (
+            {subTab === "composition" && compositionNode ? (
+                <>{compositionNode}</>
+            ) : subTab === "opening" ? (
                 <OpeningReconciliation
                     revision={revision}
                     key={jobId}
@@ -608,6 +636,7 @@ export default function SmartSuggestions({
                 />
             ) : (
                 <>
+            {reconciliationHeaderNode}
 
             {/* EXPORT PANEL */}
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">

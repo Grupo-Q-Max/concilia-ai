@@ -102,7 +102,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   const conciliadorSubItems = [
-    { id: "composition", label: "Composição do Saldo Final", icon: Scale },
+    { id: "composition", label: "Central", icon: Scale },
     { id: "dashboard", label: "Dashboard Financeiro", icon: LayoutDashboard },
     {
       id: "reconciled",
@@ -125,7 +125,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
       badge: counts.divergences,
       badgeColor: "bg-rose-100 text-rose-800",
     },
-    { id: "manual", label: "Conciliação Assistida", icon: GitMerge },
     {
       id: "suppliers",
       label: isReceivable ? "Resumo por Cliente" : "Resumo por Fornecedor",

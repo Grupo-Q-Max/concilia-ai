@@ -412,7 +412,7 @@ export default function OpeningReconciliation({
           </p>
 
           <p className="text-xs text-slate-500">
-            Envie a planilha de composição do saldo anterior. As sugestões inteligentes e a conciliação manual ficam unificadas na aba Lançamentos do Exercício Atual.
+            Envie a planilha de composição do saldo anterior. As sugestões inteligentes e a conciliação manual ficam unificadas na aba Conciliação.
           </p>
         </div>
 
@@ -575,7 +575,7 @@ export default function OpeningReconciliation({
           <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-4 flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-0.5">
               <p className="text-sm font-bold text-blue-950">
-                Conciliação unificada na aba Lançamentos do Exercício Atual
+                Conciliação unificada na aba Conciliação
               </p>
               <p className="text-xs text-blue-800">
                 {data.total > 0
@@ -590,7 +590,7 @@ export default function OpeningReconciliation({
                 className="inline-flex items-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 text-xs font-bold shadow-xs transition-colors cursor-pointer shrink-0"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>Ir para Lançamentos e Conciliar</span>
+                <span>Ir para Conciliação</span>
               </button>
             )}
           </div>
