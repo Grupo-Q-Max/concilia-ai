@@ -41,25 +41,40 @@ def closing_summary_v5(job, composition):
         elif kind in (
             "saldo anterior",
             "saldo anterior detalhado",
+            "saldo anterior em aberto (sem baixa)",
             "saldo anterior parcialmente baixado",
             "saldo anterior parcialmente baixado (credito)",
+            "saldo anterior parcialmente baixado (debito)",
+            "saldo anterior - baixa parcial (credito)",
+            "saldo anterior - baixa parcial (debito)",
             "baixa parcial do saldo anterior (debito)",
         ):
             key = "opening_residual"
 
         elif kind in (
             "nota em aberto",
+            "nota em aberto - sem pagamento (credito)",
             "nota parcialmente baixada",
             "nota parcialmente baixada (credito)",
+            "nota fiscal - baixa parcial (credito)",
             "baixa parcial vinculada (debito)",
+            "recebimento pendente",
+            "recebimento pendente - sem nf vinculada (credito)",
+            "recebimento parcialmente utilizado (credito)",
+            "recebimento - saldo nao utilizado / parcial (credito)",
         ):
             key = "credit_residual"
 
         elif kind in (
             "debito residual",
+            "pagamento pendente - sem provisao vinculada (debito)",
             "pagamento parcialmente utilizado",
             "pagamento parcialmente utilizado (debito)",
+            "pagamento - saldo nao utilizado / parcial (debito)",
             "provisao vinculada a baixa (credito)",
+            "faturamento em aberto - sem recebimento (debito)",
+            "faturamento - baixa parcial (debito)",
+            "nota parcialmente baixada (debito)",
         ):
             key = "debit_residual"
 

@@ -61,7 +61,7 @@ class TestAutoRepairAndMultiFile(unittest.TestCase):
             if os.path.exists(temp_path):
                 os.remove(temp_path)
 
-    def test_composition_partial_shows_both_debit_and_credit(self):
+    def test_composition_partial_shows_only_real_ledger_row(self):
         from app.engine.composition import composition
         job = {'initial_balance': '0.00', 'final_reported_balance': '-208.32'}
         tx = [
@@ -79,12 +79,15 @@ class TestAutoRepairAndMultiFile(unittest.TestCase):
             }
         ]
         res = composition(job, tx)
-        self.assertEqual(len(res['rows']), 2)
-        kinds = [r['kind'] for r in res['rows']]
-        self.assertIn("Nota parcialmente baixada (Crédito)", kinds)
-        self.assertIn("Baixa parcial vinculada (Débito)", kinds)
-        total = sum(Decimal(r['value']) for r in res['rows'])
-        self.assertEqual(total, Decimal('-208.32'))
+        self.assertEqual(len(res['rows']), 1)
+        row = res['rows'][0]
+        self.assertEqual(row['kind'], "Nota fiscal - Baixa parcial (Crédito)")
+        self.assertEqual(row['value'], '-208.32')
+        self.assertEqual(row['original'], '4480.00')
+        self.assertEqual(row['matched_amount'], '4271.68')
+        self.assertEqual(row['remaining_amount'], '208.32')
+        self.assertEqual(row['status'], 'PARCIALMENTE CONCILIADO')
+        self.assertEqual(row['transaction_id'], 'tx1')
         self.assertTrue(res['valid'])
 
         from app.engine.closing_v5 import closing_summary_v5
@@ -93,6 +96,51 @@ class TestAutoRepairAndMultiFile(unittest.TestCase):
         self.assertEqual(closing['unknown_count'], 0)
         self.assertEqual(Decimal(closing['credit_residual']), Decimal('-208.32'))
         self.assertEqual(Decimal(closing['other_residual']), Decimal('0.00'))
+
+    def test_composition_receivable_partial_no_synthetic_rows(self):
+        from app.engine.composition import composition
+        job = {
+            'account_type': 'RECEIVABLE',
+            'initial_balance': '0.00',
+            'final_reported_balance': '352.01',
+        }
+        tx = [
+            {
+                'id': 'tx_deb',
+                'trans_date': '2026-02-09',
+                'trans_type': 'DEBIT',
+                'amount': '600.02',
+                'remaining_amount': '352.02',
+                'matched_amount': '248.00',
+                'status': 'PARCIALMENTE_CONCILIADO',
+                'extracted_nf': '45690',
+                'extracted_supplier': 'CB MAR COMERCIO DE VEICULOS LTDA',
+                'history': 'SERVICOS PRESTADOS CONFORME NOTA FISCAL 45690 CB MAR COMERCIO DE VEICULOS LTDA',
+            },
+            {
+                'id': 'tx_cred',
+                'trans_date': '2026-10-01',
+                'trans_type': 'CREDIT',
+                'amount': '600.02',
+                'remaining_amount': '0.01',
+                'matched_amount': '600.01',
+                'status': 'PARCIALMENTE_CONCILIADO',
+                'extracted_nf': '45690',
+                'extracted_supplier': 'CB MAR COMERCIO DE VEICULOS LTDA',
+                'history': 'RECEBIMENTO NF 45690 CB MAR COMERCIO DE VEICULOS LTDA',
+            },
+        ]
+        res = composition(job, tx)
+        self.assertEqual(len(res['rows']), 2)
+        self.assertEqual([r['transaction_id'] for r in res['rows']], ['tx_deb', 'tx_cred'])
+        self.assertEqual(res['rows'][0]['value'], '352.02')
+        self.assertEqual(res['rows'][0]['kind'], 'Faturamento - Baixa parcial (Débito)')
+        self.assertEqual(res['rows'][0]['status'], 'PARCIALMENTE CONCILIADO')
+        self.assertEqual(res['rows'][1]['value'], '-0.01')
+        self.assertEqual(res['rows'][1]['kind'], 'Recebimento - Saldo não utilizado / Parcial (Crédito)')
+        self.assertEqual(res['rows'][1]['status'], 'PARCIALMENTE CONCILIADO')
+        self.assertEqual(res['total'], '352.01')
+        self.assertTrue(res['valid'])
 
     def test_tax_retention_extraction_and_supplier_consolidation(self):
         from app.engine.extractor import extract_transaction_info
