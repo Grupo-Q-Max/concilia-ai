@@ -10,9 +10,9 @@ import {
     Sparkles, CheckCircle2, AlertTriangle,
     RefreshCw, Search, ArrowRight, Loader2,
     ChevronDown, ChevronUp, ChevronsUpDown, CheckCheck, X,
-    FileSpreadsheet, Scale
+    FileSpreadsheet, Scale, Undo2
 } from "lucide-react";
-import { api, getSmartSuggestions, getOpeningSuggestionsV5, approveOpeningV5, OpeningSuggestionV5, Transaction } from "@/lib/api";
+import { api, getSmartSuggestions, getOpeningSuggestionsV5, approveOpeningV5, undoReconciliationV5, OpeningSuggestionV5, Transaction } from "@/lib/api";
 
 interface Suggestion {
     id: string;
@@ -148,6 +148,8 @@ export default function SmartSuggestions({
     const [approvingId, setApprovingId] = useState<string | null>(null);
     const [error, setError] = useState("");
     const [message, setMessage] = useState("");
+    const [lastUndoable, setLastUndoable] = useState<Array<{ matchId: string; origin: "CURRENT" | "OPENING"; label: string }>>([]);
+    const [undoing, setUndoing] = useState(false);
     const [filter, setFilter] = useState("TODOS");
     const [search, setSearch] = useState("");
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -384,6 +386,7 @@ export default function SmartSuggestions({
 
         let completed = 0;
         const failed: string[] = [];
+        const undoableBatch: Array<{ matchId: string; origin: "CURRENT" | "OPENING"; label: string }> = [];
 
         try {
             for (let i = 0; i < list.length; i++) {
@@ -406,6 +409,10 @@ export default function SmartSuggestions({
                         if (!result.success) {
                             failed.push(`NF ${currentNf}: ${result.detail || "Falha ao registrar baixa do saldo anterior."}`);
                             continue;
+                        }
+                        const matchId = result.reconciliation_id || result.match_id || result.id;
+                        if (matchId) {
+                            undoableBatch.push({ matchId: String(matchId), origin: "OPENING", label: `NF ${currentNf}` });
                         }
                     } else {
                         const requiresIndividual = Boolean(
@@ -438,6 +445,10 @@ export default function SmartSuggestions({
                         if (!result.success) {
                             failed.push(`NF ${currentNf}: ${result.detail || "Falha ao registrar baixa."}`);
                             continue;
+                        }
+                        const matchId = result.reconciliation_id || result.match_id || result.id;
+                        if (matchId) {
+                            undoableBatch.push({ matchId: String(matchId), origin: "CURRENT", label: `NF ${currentNf}` });
                         }
                     }
 
@@ -479,8 +490,44 @@ export default function SmartSuggestions({
                 setMessage(`${completed} conciliacao(oes) registrada(s) com sucesso de ${list.length}.`);
             }
 
+            setLastUndoable(undoableBatch);
             lock.current = false;
             setBusy(false);
+        }
+    }
+
+    async function handleQuickUndo() {
+        if (undoing || busy || lastUndoable.length === 0) return;
+        const count = lastUndoable.length;
+        if (!window.confirm(`Desfazer ${count === 1 ? "a última baixa registrada (" + lastUndoable[0].label + ")" : "as últimas " + count + " baixas registradas"}?`)) {
+            return;
+        }
+        setUndoing(true);
+        setError("");
+        let undone = 0;
+        const errors: string[] = [];
+        try {
+            for (let i = lastUndoable.length - 1; i >= 0; i--) {
+                const entry = lastUndoable[i];
+                try {
+                    await undoReconciliationV5(jobId, entry.matchId, entry.origin, "Desfeito pelo usuário no atalho rápido da Conciliação");
+                    undone++;
+                } catch (err) {
+                    errors.push(`${entry.label}: ${err instanceof Error ? err.message : String(err)}`);
+                }
+            }
+            setLastUndoable([]);
+            if (undone > 0) {
+                try { await onRefresh(); } catch { /* ignore */ }
+                await load();
+            }
+            if (errors.length > 0) {
+                setError(`Algumas baixas não puderam ser desfeitas: ${errors.join("; ")}`);
+            } else {
+                setMessage(`${undone} baixa(s) desfeita(s) com sucesso. Lançamentos devolvidos para a fila.`);
+            }
+        } finally {
+            setUndoing(false);
         }
     }
 
@@ -575,54 +622,90 @@ export default function SmartSuggestions({
         <section className="space-y-4">
 
             {/* SUB-TABS SELECTOR: COMPOSIÇÃO DO SALDO FINAL | CONCILIAÇÃO | SALDO ANTERIOR (IMPORTAÇÃO) */}
-            <div className="flex flex-wrap border-b border-slate-200 gap-2 sm:gap-3 pb-0">
-                {compositionNode && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-0">
+                <div className="flex flex-wrap gap-2 sm:gap-3">
+                    {compositionNode && (
+                        <button
+                            type="button"
+                            onClick={() => setSubTab("composition")}
+                            className={`pb-3 px-3 text-sm font-bold flex items-center gap-2 border-b-2 transition-all cursor-pointer ${
+                                subTab === "composition"
+                                    ? "border-blue-600 text-blue-700"
+                                    : "border-transparent text-slate-500 hover:text-slate-800"
+                            }`}
+                        >
+                            <Scale className="w-4 h-4 text-blue-600" />
+                            <span>Composição do Saldo Final</span>
+                        </button>
+                    )}
                     <button
                         type="button"
-                        onClick={() => setSubTab("composition")}
+                        onClick={() => setSubTab("current")}
                         className={`pb-3 px-3 text-sm font-bold flex items-center gap-2 border-b-2 transition-all cursor-pointer ${
-                            subTab === "composition"
+                            subTab === "current"
                                 ? "border-blue-600 text-blue-700"
                                 : "border-transparent text-slate-500 hover:text-slate-800"
                         }`}
                     >
-                        <Scale className="w-4 h-4 text-blue-600" />
-                        <span>Composição do Saldo Final</span>
+                        <Sparkles className="w-4 h-4 text-sky-500" />
+                        <span>Conciliação ({items.length})</span>
                     </button>
+                    <button
+                        type="button"
+                        onClick={() => setSubTab("opening")}
+                        className={`pb-3 px-3 text-sm font-bold flex items-center gap-2 border-b-2 transition-all cursor-pointer ${
+                            subTab === "opening"
+                                ? "border-blue-600 text-blue-700"
+                                : "border-transparent text-slate-500 hover:text-slate-800"
+                        }`}
+                    >
+                        <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                        <span>Saldo Anterior (Importação)</span>
+                        {composition?.opening_attached && (
+                            <span className="rounded-full bg-emerald-100 text-emerald-700 px-2 py-0.5 text-[10px] font-bold">
+                                Importado
+                            </span>
+                        )}
+                    </button>
+                </div>
+
+                {compositionNode && (
+                    <div className="pb-2">
+                        <ExportSuggestionsButton
+                            key={`comp-${jobId}`}
+                            jobId={jobId}
+                            tab="composition"
+                            label="Exportar Composição (.xlsx)"
+                            disabled={busy}
+                            compact
+                        />
+                    </div>
                 )}
-                <button
-                    type="button"
-                    onClick={() => setSubTab("current")}
-                    className={`pb-3 px-3 text-sm font-bold flex items-center gap-2 border-b-2 transition-all cursor-pointer ${
-                        subTab === "current"
-                            ? "border-blue-600 text-blue-700"
-                            : "border-transparent text-slate-500 hover:text-slate-800"
-                    }`}
-                >
-                    <Sparkles className="w-4 h-4 text-sky-500" />
-                    <span>Conciliação ({items.length})</span>
-                </button>
-                <button
-                    type="button"
-                    onClick={() => setSubTab("opening")}
-                    className={`pb-3 px-3 text-sm font-bold flex items-center gap-2 border-b-2 transition-all cursor-pointer ${
-                        subTab === "opening"
-                            ? "border-blue-600 text-blue-700"
-                            : "border-transparent text-slate-500 hover:text-slate-800"
-                    }`}
-                >
-                    <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
-                    <span>Saldo Anterior (Importação)</span>
-                    {composition?.opening_attached && (
-                        <span className="rounded-full bg-emerald-100 text-emerald-700 px-2 py-0.5 text-[10px] font-bold">
-                            Importado
-                        </span>
-                    )}
-                </button>
             </div>
 
             {subTab === "composition" && compositionNode ? (
-                <>{compositionNode}</>
+                <div className="space-y-4">
+                    {!loading && items.length > 0 && (
+                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-950">
+                            <div className="flex items-center gap-2">
+                                <Sparkles className="w-4 h-4 text-amber-600 shrink-0" />
+                                <span>
+                                    Ainda existem <strong>{items.length}</strong> sugestão(ões) pendente(s) na aba <strong>Conciliação</strong>
+                                    {eligible.length > 0 ? <> (<strong>{eligible.length}</strong> compatível(is) pronta(s) para aprovação em lote)</> : null}. Revise antes de exportar o fechamento.
+                                </span>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setSubTab("current")}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer shrink-0"
+                            >
+                                <span>Ir para Conciliação</span>
+                                <ArrowRight className="w-3.5 h-3.5" />
+                            </button>
+                        </div>
+                    )}
+                    {compositionNode}
+                </div>
             ) : subTab === "opening" ? (
                 <OpeningReconciliation
                     revision={revision}
@@ -883,17 +966,30 @@ export default function SmartSuggestions({
             {message && (
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800 flex flex-wrap items-center justify-between gap-3">
                     <p className="font-medium">{message}</p>
-                    <button
-                        disabled={busy}
-                        onClick={() => {
-                            void onRefresh().catch(e =>
-                                setError(e instanceof Error ? e.message : String(e))
-                            );
-                        }}
-                        className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-blue-700"
-                    >
-                        Atualizar todas as abas
-                    </button>
+                    <div className="flex items-center gap-2">
+                        {lastUndoable.length > 0 && (
+                            <button
+                                type="button"
+                                disabled={busy || undoing}
+                                onClick={() => void handleQuickUndo()}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-50 disabled:opacity-50 transition-colors cursor-pointer"
+                            >
+                                <Undo2 className="w-3.5 h-3.5" />
+                                <span>{undoing ? "Desfazendo..." : `Desfazer (${lastUndoable.length})`}</span>
+                            </button>
+                        )}
+                        <button
+                            disabled={busy || undoing}
+                            onClick={() => {
+                                void onRefresh().catch(e =>
+                                    setError(e instanceof Error ? e.message : String(e))
+                                );
+                            }}
+                            className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-blue-700"
+                        >
+                            Atualizar todas as abas
+                        </button>
+                    </div>
                 </div>
             )}
 
