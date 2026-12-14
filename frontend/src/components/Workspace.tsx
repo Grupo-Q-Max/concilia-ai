@@ -222,9 +222,31 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
 
     try {
 
-      const snapshot = await fetchJobSnapshotV5(id);
+      const snapshot = await fetchJobSnapshotV5(id).catch(async (err: unknown) => {
+        if (!isCurrent()) return null;
+        if (!(err instanceof JobReadError) || err.status !== 404) throw err;
 
-      if (!isCurrent()) return;
+        const available = await api.getJobs().catch(() => null);
+        if (!isCurrent()) return null;
+        if (!Array.isArray(available)) throw err;
+
+        setJobs(available);
+        if (available.some((job) => job.id === id)) {
+          return fetchJobSnapshotV5(id);
+        }
+
+        const nextId = available[0]?.id ?? null;
+        setDocumentNotice("O Razão selecionado não está mais disponível. A lista de documentos foi atualizada.");
+        setContinuationNotice(null);
+        setUploadContinuation(null);
+        setCurrentTab("dashboard");
+        setLoading(Boolean(nextId));
+        activeDocumentV5.current = nextId;
+        setActiveJobId(nextId);
+        return null;
+      });
+
+      if (!snapshot || !isCurrent()) return;
 
       setJobSummary(snapshot.summary);
       setReconciledItems(snapshot.reconciled);
@@ -239,29 +261,7 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
       notifyRefreshV5(id, "snapshot");
 
     } catch (err) {
-
-      if (!isCurrent()) return;
-
-      if (err instanceof JobReadError && err.status === 404) {
-        const available = await api.getJobs().catch(() => null);
-        if (!isCurrent()) return;
-        if (Array.isArray(available)) {
-          setJobs(available);
-          if (!available.some((job) => job.id === id)) {
-            const nextId = available[0]?.id ?? null;
-            setDocumentNotice("O Razão selecionado não está mais disponível. A lista de documentos foi atualizada.");
-            setContinuationNotice(null);
-            setUploadContinuation(null);
-            setCurrentTab("dashboard");
-            setLoading(Boolean(nextId));
-            activeDocumentV5.current = nextId;
-            setActiveJobId(nextId);
-            return;
-          }
-        }
-      }
-
-      throw err;
+      if (isCurrent()) throw err;
 
     } finally {
 

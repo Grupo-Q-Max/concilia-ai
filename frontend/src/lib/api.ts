@@ -25,14 +25,19 @@ async function checkScanReview(response: Response) {
 }
 
 export class JobReadError extends Error {
-  constructor(public readonly status: number, section: string) {
-    super(`Falha ao carregar ${section} (HTTP ${status}).`);
+  constructor(public readonly status: number, section: string, detail?: string) {
+    const message = `Falha ao carregar ${section} (HTTP ${status}).`;
+    super(detail ? `${message} ${detail}` : message);
   }
 }
 
 async function readJobSection(jobId: string, path: string, section: string) {
   const res = await authFetch(`${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/${path}`, { cache: "no-store" });
-  if (!res.ok) throw new JobReadError(res.status, section);
+  if (!res.ok) {
+    const body = res.status === 404 ? await res.json().catch(() => null) : null;
+    const detail = typeof body?.detail === "string" ? body.detail.trim() : undefined;
+    throw new JobReadError(res.status, section, detail);
+  }
   return res.json();
 }
 
