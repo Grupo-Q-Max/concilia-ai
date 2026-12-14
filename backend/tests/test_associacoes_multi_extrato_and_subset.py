@@ -26,6 +26,31 @@ class TestAssociacoesMultiExtratoAndSubsetSum(unittest.TestCase):
         amounts = sorted(round(d["amount"], 2) for d in divergent)
         self.assertEqual(amounts, [-11.48, 0.65])
 
+    def test_ok_day_with_74_boletos_produces_zero_divergent_items(self):
+        from app.engine.elyon_processor import compute_divergent_items
+
+        # 74 transformed boleto items summing to 588781.33 vs 1 BOLETOS RECEBIDOS 588781.33
+        boletos = [
+            {"date": "2026-10-14", "date_br": "14/10/2026", "history": f"RECEBIMENTO Boleto 1070498 #{i}", "amount": 7956.50}
+            for i in range(73)
+        ]
+        # Adjust last item so exact total is 588781.33
+        rem = round(588781.33 - 73 * 7956.50, 2)
+        boletos.append({"date": "2026-10-14", "date_br": "14/10/2026", "history": "RECEBIMENTO Boleto 1070498 #74", "amount": rem})
+
+        extrato_ok = [
+            {"date": "2026-10-14", "date_br": "14/10/2026", "history": "BOLETOS RECEBIDOS 14/10S", "amount": 588781.33},
+        ]
+        self.assertEqual(compute_divergent_items(extrato_ok, boletos), [])
+
+        # Even if there is an extra bank fee (-11.48) on the same day, the 74 positive boletos still match!
+        extrato_with_fee = extrato_ok + [
+            {"date": "2026-10-14", "date_br": "14/10/2026", "history": "TAR COBRANCA", "amount": -11.48},
+        ]
+        div_fee = compute_divergent_items(extrato_with_fee, boletos)
+        self.assertEqual(len(div_fee), 1)
+        self.assertEqual(round(div_fee[0]["amount"], 2), -11.48)
+
     def test_multiple_extrato_files_merged_simultaneously(self):
         from app.engine.associacoes_processor import process_associacoes_files
 
