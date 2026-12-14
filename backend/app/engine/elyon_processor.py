@@ -1260,6 +1260,9 @@ def _find_same_sign_subset_sum(
     ]
     if len(filtered) < 2:
         return None
+    # Fast O(N) check: all remaining same-sign candidates together sum exactly to target (handles 70+ boletos!)
+    if sum(v for _, v in filtered) == target_abs:
+        return [idx for idx, _ in filtered]
     # Sort descending by magnitude for fast pruning
     filtered.sort(key=lambda x: x[1], reverse=True)
     # Limit pool to at most 40 candidates to keep search instant
@@ -1343,6 +1346,18 @@ def compute_divergent_items(
             if bucket:
                 matched_e.add(e_idx)
                 matched_r.add(bucket.pop(0))
+
+        # Pass 1.5: If the day total itself is OK (exact 0.00 diff), all remaining items on this day are reconciled
+        if e_list and r_list and sum(e_cents) == sum(r_cents):
+            continue
+
+        # Pass 1.6: Exact match by total of all remaining items of the same sign (e.g., 74 boletos on a day that also has a bank fee)
+        for sign_val in (1, -1):
+            rem_e_s = [i for i in range(len(e_list)) if i not in matched_e and e_cents[i] * sign_val > 0]
+            rem_r_s = [j for j in range(len(r_list)) if j not in matched_r and r_cents[j] * sign_val > 0]
+            if rem_e_s and rem_r_s and sum(e_cents[i] for i in rem_e_s) == sum(r_cents[j] for j in rem_r_s):
+                matched_e.update(rem_e_s)
+                matched_r.update(rem_r_s)
 
         # Pass 2: 1 Extrato == sum of N Relatorio/Transformado (same day, same sign)
         rem_e_indices = sorted(

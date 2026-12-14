@@ -113,13 +113,15 @@ const findSameSignSubsetSum = (
   if (targetCents === 0 || candidates.length < 2) return null;
   const targetAbs = Math.abs(targetCents);
   const sign = targetCents > 0 ? 1 : -1;
-  const filtered = candidates
+  const filteredAll = candidates
     .filter((c) => c.cents !== 0 && (c.cents > 0 ? 1 : -1) === sign && Math.abs(c.cents) < targetAbs)
-    .map((c) => ({ idx: c.idx, abs: Math.abs(c.cents) }))
-    .sort((a, b) => b.abs - a.abs)
-    .slice(0, 40);
+    .map((c) => ({ idx: c.idx, abs: Math.abs(c.cents) }));
+  if (filteredAll.length < 2) return null;
+  if (filteredAll.reduce((acc, x) => acc + x.abs, 0) === targetAbs) {
+    return filteredAll.map((x) => x.idx);
+  }
+  const filtered = filteredAll.sort((a, b) => b.abs - a.abs).slice(0, 40);
   const n = filtered.length;
-  if (n < 2) return null;
 
   const suffix = new Array<number>(n + 1).fill(0);
   for (let i = n - 1; i >= 0; i--) suffix[i] = suffix[i + 1] + filtered[i].abs;
@@ -178,6 +180,40 @@ const renderDayDrilldown = (
       const rIdx = arr.shift()!;
       matchedExt.add(eIdx);
       matchedRel.add(rIdx);
+    }
+  });
+
+  // Passo 1.5: Se o total do dia já fechou (diferença = 0,00), todos os restantes do dia estão conciliados
+  const sumExtDay = extCents.reduce((a, b) => a + b, 0);
+  const sumRelDay = relCents.reduce((a, b) => a + b, 0);
+  if (extList.length > 0 && relList.length > 0 && sumExtDay === sumRelDay) {
+    extCents.forEach((_, idx) => {
+      if (!matchedExt.has(idx)) {
+        matchedExt.add(idx);
+        sumMatchedExt.add(idx);
+      }
+    });
+    relCents.forEach((_, idx) => {
+      if (!matchedRel.has(idx)) {
+        matchedRel.add(idx);
+        sumMatchedRel.add(idx);
+      }
+    });
+  }
+
+  // Passo 1.6: Soma total de todos os itens restantes do mesmo sinal (ex.: 74 boletos positivos em dia com tarifa bancária)
+  [1, -1].forEach((signVal) => {
+    const remE: number[] = [];
+    const remR: number[] = [];
+    extCents.forEach((c, i) => { if (!matchedExt.has(i) && c * signVal > 0) remE.push(i); });
+    relCents.forEach((c, j) => { if (!matchedRel.has(j) && c * signVal > 0) remR.push(j); });
+    if (remE.length > 0 && remR.length > 0) {
+      const sE = remE.reduce((a, i) => a + extCents[i], 0);
+      const sR = remR.reduce((a, j) => a + relCents[j], 0);
+      if (sE === sR) {
+        remE.forEach((i) => { matchedExt.add(i); sumMatchedExt.add(i); });
+        remR.forEach((j) => { matchedRel.add(j); sumMatchedRel.add(j); });
+      }
     }
   });
 
