@@ -103,36 +103,138 @@ const fmtMoney = (val: string | number) => {
   return n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 };
 
-// Pareia 1-para-1 os lançamentos de um dia por valor (centavos) e destaca os sem par
+// Encontra subconjunto (2..8 itens do mesmo sinal) cuja soma em centavos bate exatamente com targetCents
+const findSameSignSubsetSum = (
+  targetCents: number,
+  candidates: Array<{ idx: number; cents: number }>,
+  maxItems = 8,
+  maxNodes = 8000
+): number[] | null => {
+  if (targetCents === 0 || candidates.length < 2) return null;
+  const targetAbs = Math.abs(targetCents);
+  const sign = targetCents > 0 ? 1 : -1;
+  const filtered = candidates
+    .filter((c) => c.cents !== 0 && (c.cents > 0 ? 1 : -1) === sign && Math.abs(c.cents) < targetAbs)
+    .map((c) => ({ idx: c.idx, abs: Math.abs(c.cents) }))
+    .sort((a, b) => b.abs - a.abs)
+    .slice(0, 40);
+  const n = filtered.length;
+  if (n < 2) return null;
+
+  const suffix = new Array<number>(n + 1).fill(0);
+  for (let i = n - 1; i >= 0; i--) suffix[i] = suffix[i + 1] + filtered[i].abs;
+  if (suffix[0] < targetAbs) return null;
+
+  let nodes = 0;
+  const chosen: number[] = [];
+
+  const dfs = (start: number, rem: number, depth: number): boolean => {
+    if (rem === 0 && depth >= 2) return true;
+    if (depth >= maxItems || start >= n || rem < 0) return false;
+    if (rem > suffix[start]) return false;
+    nodes++;
+    if (nodes > maxNodes) return false;
+    for (let i = start; i < n; i++) {
+      const val = filtered[i].abs;
+      if (val > rem) continue;
+      if (rem > suffix[i]) break;
+      chosen.push(filtered[i].idx);
+      if (dfs(i + 1, rem - val, depth + 1)) return true;
+      chosen.pop();
+      if (nodes > maxNodes) return false;
+    }
+    return false;
+  };
+
+  return dfs(0, targetAbs, 0) ? [...chosen] : null;
+};
+
+// Pareia 1-para-1 e 1-para-N / N-para-1 (soma no mesmo dia) os lançamentos por valor em centavos
 const renderDayDrilldown = (
   dateBr: string,
   extList: { history: string; amount: number }[],
   relList: { history: string; amount: number }[],
   rightTitle: string
 ) => {
+  const extCents = extList.map((e) => Math.round(e.amount * 100));
+  const relCents = relList.map((r) => Math.round(r.amount * 100));
+
   const relCentsPool = new Map<number, number[]>();
-  relList.forEach((r, idx) => {
-    const c = Math.round(r.amount * 100);
+  relCents.forEach((c, idx) => {
     const arr = relCentsPool.get(c) || [];
     arr.push(idx);
     relCentsPool.set(c, arr);
   });
 
+  const matchedExt = new Set<number>();
   const matchedRel = new Set<number>();
-  const extTagged = extList.map((e) => {
-    const c = Math.round(e.amount * 100);
+  const sumMatchedExt = new Set<number>();
+  const sumMatchedRel = new Set<number>();
+
+  // Passo 1: 1-para-1 exato
+  extCents.forEach((c, eIdx) => {
     const arr = relCentsPool.get(c);
     if (arr && arr.length > 0) {
-      const idx = arr.shift()!;
-      matchedRel.add(idx);
-      return { ...e, matched: true };
+      const rIdx = arr.shift()!;
+      matchedExt.add(eIdx);
+      matchedRel.add(rIdx);
     }
-    return { ...e, matched: false };
   });
+
+  // Passo 2: 1 Extrato == soma de N Transformado/Relatório (mesmo dia e mesmo sinal)
+  const remExtOrder = extCents
+    .map((c, idx) => ({ idx, abs: Math.abs(c) }))
+    .filter((x) => !matchedExt.has(x.idx))
+    .sort((a, b) => b.abs - a.abs);
+
+  remExtOrder.forEach(({ idx: eIdx }) => {
+    const remRelCands: Array<{ idx: number; cents: number }> = [];
+    relCents.forEach((c, rIdx) => {
+      if (!matchedRel.has(rIdx)) remRelCands.push({ idx: rIdx, cents: c });
+    });
+    const subset = findSameSignSubsetSum(extCents[eIdx], remRelCands);
+    if (subset) {
+      matchedExt.add(eIdx);
+      sumMatchedExt.add(eIdx);
+      subset.forEach((rIdx) => {
+        matchedRel.add(rIdx);
+        sumMatchedRel.add(rIdx);
+      });
+    }
+  });
+
+  // Passo 3: soma de N Extrato == 1 Transformado/Relatório (mesmo dia e mesmo sinal)
+  const remRelOrder = relCents
+    .map((c, idx) => ({ idx, abs: Math.abs(c) }))
+    .filter((x) => !matchedRel.has(x.idx))
+    .sort((a, b) => b.abs - a.abs);
+
+  remRelOrder.forEach(({ idx: rIdx }) => {
+    const remExtCands: Array<{ idx: number; cents: number }> = [];
+    extCents.forEach((c, eIdx) => {
+      if (!matchedExt.has(eIdx)) remExtCands.push({ idx: eIdx, cents: c });
+    });
+    const subset = findSameSignSubsetSum(relCents[rIdx], remExtCands);
+    if (subset) {
+      matchedRel.add(rIdx);
+      sumMatchedRel.add(rIdx);
+      subset.forEach((eIdx) => {
+        matchedExt.add(eIdx);
+        sumMatchedExt.add(eIdx);
+      });
+    }
+  });
+
+  const extTagged = extList.map((e, idx) => ({
+    ...e,
+    matched: matchedExt.has(idx),
+    bySum: sumMatchedExt.has(idx),
+  }));
 
   const relTagged = relList.map((r, idx) => ({
     ...r,
     matched: matchedRel.has(idx),
+    bySum: sumMatchedRel.has(idx),
   }));
 
   const extSorted = [...extTagged].sort((a, b) => Number(a.matched) - Number(b.matched));
@@ -169,7 +271,7 @@ const renderDayDrilldown = (
                         className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${it.matched ? "bg-emerald-100 text-emerald-800" : "bg-rose-600 text-white"
                           }`}
                       >
-                        {it.matched ? "OK" : "SEM PAR"}
+                        {it.matched ? (it.bySum ? "OK (Soma)" : "OK") : "SEM PAR"}
                       </span>
                       <span className="truncate" title={it.history}>{it.history}</span>
                     </div>
@@ -210,7 +312,7 @@ const renderDayDrilldown = (
                         className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${it.matched ? "bg-emerald-100 text-emerald-800" : "bg-amber-600 text-white"
                           }`}
                       >
-                        {it.matched ? "OK" : "SEM PAR"}
+                        {it.matched ? (it.bySum ? "OK (Soma)" : "OK") : "SEM PAR"}
                       </span>
                       <span className="truncate" title={it.history}>{it.history}</span>
                     </div>
@@ -283,7 +385,7 @@ export default function BankReconciliationView({
 
   // ASSOCIAÇÕES E CONDOMÍNIO specialized state
   const [assocFiles, setAssocFiles] = useState<File[]>([]);
-  const [assocExtratoFile, setAssocExtratoFile] = useState<File | null>(null);
+  const [assocExtratoFiles, setAssocExtratoFiles] = useState<File[]>([]);
   const [assocDragOver, setAssocDragOver] = useState(false);
   const [assocBusy, setAssocBusy] = useState(false);
   const [assocExportBusy, setAssocExportBusy] = useState(false);
@@ -668,7 +770,7 @@ export default function BankReconciliationView({
     setAssocFiles((prev) => prev.filter((_, i) => i !== index));
   };
 
-  const runAssocProcess = async (extratoOverride?: File | null) => {
+  const runAssocProcess = async (extratosOverride?: File[]) => {
     setError("");
     setSuccessMsg("");
     if (assocFiles.length === 0) {
@@ -676,23 +778,23 @@ export default function BankReconciliationView({
       return;
     }
 
-    const activeExtrato = extratoOverride !== undefined ? extratoOverride : assocExtratoFile;
+    const activeExtratos = extratosOverride !== undefined ? extratosOverride : assocExtratoFiles;
     setAssocBusy(true);
     try {
-      const res = await processAssociacoesBankFiles(assocFiles, activeExtrato);
+      const res = await processAssociacoesBankFiles(assocFiles, activeExtratos);
       setAssocResult(res);
-      setAssocSubTab(activeExtrato ? "conferencia" : "transformado");
-      if (activeExtrato && (res.summary.count_extrato || 0) === 0) {
+      setAssocSubTab(activeExtratos.length > 0 ? "conferencia" : "transformado");
+      if (activeExtratos.length > 0 && (res.summary.count_extrato || 0) === 0) {
         setError(
-          `O arquivo de extrato "${activeExtrato.name}" foi lido, mas nenhum lançamento com data e valor foi reconhecido. Verifique o arquivo enviado.`
+          `Os extratos enviados (${activeExtratos.map((f) => f.name).join(", ")}) foram lidos, mas nenhum lançamento com data e valor foi reconhecido. Verifique os arquivos enviados.`
         );
-      } else if (activeExtrato) {
+      } else if (activeExtratos.length > 0) {
         setSuccessMsg(
-          `Conferência atualizada com o extrato "${activeExtrato.name}"! ${res.summary.count_extrato} lançamento(s) lido(s) do extrato em ${res.summary.days_total || 0} data(s).`
+          `Conferência atualizada com ${activeExtratos.length} extrato(s) (${activeExtratos.map((f) => f.name).join(", ")})! ${res.summary.count_extrato} lançamento(s) lido(s) em ${res.summary.days_total || 0} data(s).`
         );
       } else {
         setSuccessMsg(
-          `Consolidação e transformação concluídas! ${res.summary.files_count} arquivo(s) processado(s) com ${res.summary.count_total} lançamento(s) (${res.summary.count_recebimentos} recebimentos e ${res.summary.count_pagamentos} pagamentos). Agora você pode anexar o Extrato Bancário abaixo para conferência dia a dia.`
+          `Consolidação e transformação concluídas! ${res.summary.files_count} arquivo(s) processado(s) com ${res.summary.count_total} lançamento(s) (${res.summary.count_recebimentos} recebimentos e ${res.summary.count_pagamentos} pagamentos). Agora você pode anexar um ou mais Extratos Bancários abaixo para conferência dia a dia.`
         );
       }
     } catch (err: any) {
@@ -704,13 +806,34 @@ export default function BankReconciliationView({
 
   const handleProcessAssoc = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAssocExtratoFile(null);
-    await runAssocProcess(null);
+    setAssocExtratoFiles([]);
+    await runAssocProcess([]);
   };
 
-  const handleAttachAssocExtrato = async (file: File | null) => {
-    setAssocExtratoFile(file);
-    await runAssocProcess(file);
+  const handleAddAssocExtratos = async (incoming: File[]) => {
+    if (!incoming.length) return;
+    const seen = new Set(assocExtratoFiles.map((f) => `${f.name}:${f.size}`));
+    const merged = [...assocExtratoFiles];
+    incoming.forEach((f) => {
+      const key = `${f.name}:${f.size}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(f);
+      }
+    });
+    setAssocExtratoFiles(merged);
+    await runAssocProcess(merged);
+  };
+
+  const handleRemoveAssocExtrato = async (index: number) => {
+    const next = assocExtratoFiles.filter((_, i) => i !== index);
+    setAssocExtratoFiles(next);
+    await runAssocProcess(next);
+  };
+
+  const handleClearAssocExtratos = async () => {
+    setAssocExtratoFiles([]);
+    await runAssocProcess([]);
   };
 
   const handleExportAssocExcel = async () => {
@@ -744,7 +867,7 @@ export default function BankReconciliationView({
   const handleClearAssoc = () => {
     setAssocResult(null);
     setAssocFiles([]);
-    setAssocExtratoFile(null);
+    setAssocExtratoFiles([]);
     setAssocOnlyDiff(false);
     setAssocSearch("");
     setAssocOriginFilter("ALL");
@@ -2484,36 +2607,69 @@ export default function BankReconciliationView({
           {/* RESULTADO ASSOCIAÇÕES E CONDOMÍNIO */}
           {assocResult && (
             <div className="space-y-5">
-              {/* PASSO 2: CONFERÊNCIA COM EXTRATO BANCÁRIO (IGUAL AO ELYON) */}
+              {/* PASSO 2: CONFERÊNCIA COM EXTRATO BANCÁRIO (MÚLTIPLOS EXTRATOS SIMULTÂNEOS) */}
               <div
-                {...makeDropProps("assoc_extrato", (f) => void handleAttachAssocExtrato(f))}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragZone("assoc_extrato");
+                }}
+                onDragLeave={() => setDragZone(null)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragZone(null);
+                  const dropped = Array.from(e.dataTransfer.files || []);
+                  if (dropped.length > 0) void handleAddAssocExtratos(dropped);
+                }}
                 className={`rounded-2xl border-2 border-dashed p-5 transition ${dragZone === "assoc_extrato"
                   ? "border-blue-500 bg-blue-50/80"
-                  : assocExtratoFile
+                  : assocExtratoFiles.length > 0
                     ? "border-emerald-300 bg-emerald-50/40"
                     : "border-blue-300 bg-blue-50/30 hover:border-blue-400"
                   }`}
               >
                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-                  <div className="space-y-1">
+                  <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="inline-flex items-center rounded-full bg-blue-600 px-2.5 py-0.5 text-[10px] font-black text-white">
                         Passo 2 • Conferência com Extrato
                       </span>
                       <h4 className="text-xs sm:text-sm font-black text-slate-900">
-                        Anexar Extrato Bancário para Conferência Dia a Dia
+                        Anexar Extrato(s) Bancário(s) para Conferência Dia a Dia
                       </h4>
                     </div>
                     <p className="text-[11px] text-slate-600">
-                      Arraste o extrato aqui ou clique para selecionar (<code>.pdf</code>, <code>.xlsx</code>, <code>.xls</code> ou <code>.csv</code> — suporta Extrato Mensal Itaú em PDF, Santander PDF, Bradesco, BB, etc.).
+                      Arraste um ou mais extratos aqui (ex.: mês 10 + mês 11 juntos) ou clique para adicionar (<code>.pdf</code>, <code>.xlsx</code>, <code>.xls</code> ou <code>.csv</code> — suporta Itaú PDF, Santander, Bradesco, BB, Stone, etc.).
                     </p>
-                    {assocExtratoFile && (
-                      <p className="text-xs font-bold text-emerald-700 flex items-center gap-1.5 pt-1">
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                        <span>
-                          Extrato carregado: {assocExtratoFile.name} ({assocResult.summary.count_extrato || 0} lançamento(s) reconhecido(s))
-                        </span>
-                      </p>
+                    {assocExtratoFiles.length > 0 && (
+                      <div className="space-y-1.5 pt-1">
+                        <p className="text-xs font-bold text-emerald-700 flex items-center gap-1.5">
+                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            {assocExtratoFiles.length} extrato(s) carregado(s) ({assocResult.summary.count_extrato || 0} lançamento(s) reconhecido(s) no total)
+                          </span>
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {assocExtratoFiles.map((ef, idx) => (
+                            <span
+                              key={`${ef.name}-${idx}`}
+                              className="inline-flex items-center gap-1.5 rounded-full bg-white border border-emerald-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 shadow-2xs"
+                            >
+                              <FileSpreadsheet className="h-3 w-3 text-emerald-600 shrink-0" />
+                              <span className="max-w-[240px] truncate" title={ef.name}>{ef.name}</span>
+                              <button
+                                type="button"
+                                disabled={assocBusy}
+                                onClick={() => void handleRemoveAssocExtrato(idx)}
+                                className="rounded-full p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 transition cursor-pointer disabled:opacity-40"
+                                title={`Remover ${ef.name}`}
+                                aria-label={`Remover ${ef.name}`}
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
                     )}
                   </div>
 
@@ -2524,29 +2680,30 @@ export default function BankReconciliationView({
                       ) : (
                         <UploadCloud className="h-4 w-4" />
                       )}
-                      <span>{assocExtratoFile ? "Trocar Extrato" : "Selecionar Extrato"}</span>
+                      <span>{assocExtratoFiles.length > 0 ? "+ Adicionar Extrato(s)" : "Selecionar Extrato(s)"}</span>
                       <input
                         type="file"
+                        multiple
                         accept=".pdf,.xlsx,.xls,.xlsm,.csv"
                         disabled={assocBusy}
                         onChange={(e) => {
-                          const f = e.target.files?.[0] || null;
+                          const picked = Array.from(e.target.files || []);
                           e.target.value = "";
-                          if (f) void handleAttachAssocExtrato(f);
+                          if (picked.length > 0) void handleAddAssocExtratos(picked);
                         }}
                         className="hidden"
                       />
                     </label>
 
-                    {assocExtratoFile && (
+                    {assocExtratoFiles.length > 0 && (
                       <button
                         type="button"
                         disabled={assocBusy}
-                        onClick={() => void handleAttachAssocExtrato(null)}
+                        onClick={() => void handleClearAssocExtratos()}
                         className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition cursor-pointer disabled:opacity-50"
                       >
                         <X className="h-3.5 w-3.5" />
-                        <span>Remover</span>
+                        <span>Limpar todos</span>
                       </button>
                     )}
                   </div>

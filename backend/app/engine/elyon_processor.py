@@ -1239,13 +1239,80 @@ def process_elyon_separate_files(
     return build_elyon_result(pagos_entries, recebidos_entries, extrato_entries, bank_filter=bank_filter)
 
 
+def _find_same_sign_subset_sum(
+    target_cents: int,
+    candidates: List[Tuple[int, int]],
+    max_items: int = 8,
+    max_nodes: int = 8000,
+) -> Optional[List[int]]:
+    """
+    Finds a subset of 2..max_items candidate indices whose signed cent amounts
+    sum exactly to target_cents (all sharing the same sign as target_cents).
+    """
+    if target_cents == 0 or len(candidates) < 2:
+        return None
+    target_abs = abs(target_cents)
+    sign = 1 if target_cents > 0 else -1
+    filtered = [
+        (idx, abs(c))
+        for idx, c in candidates
+        if c != 0 and (1 if c > 0 else -1) == sign and abs(c) < target_abs
+    ]
+    if len(filtered) < 2:
+        return None
+    # Sort descending by magnitude for fast pruning
+    filtered.sort(key=lambda x: x[1], reverse=True)
+    # Limit pool to at most 40 candidates to keep search instant
+    filtered = filtered[:40]
+    n = len(filtered)
+    suffix_sums = [0] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        suffix_sums[i] = suffix_sums[i + 1] + filtered[i][1]
+    if suffix_sums[0] < target_abs:
+        return None
+
+    nodes = [0]
+    chosen: List[int] = []
+
+    def dfs(start: int, rem: int, depth: int) -> bool:
+        if rem == 0 and depth >= 2:
+            return True
+        if depth >= max_items or start >= n or rem < 0:
+            return False
+        if rem > suffix_sums[start]:
+            return False
+        nodes[0] += 1
+        if nodes[0] > max_nodes:
+            return False
+        for i in range(start, n):
+            val = filtered[i][1]
+            if val > rem:
+                continue
+            if rem > suffix_sums[i]:
+                break
+            chosen.append(filtered[i][0])
+            if dfs(i + 1, rem - val, depth + 1):
+                return True
+            chosen.pop()
+            if nodes[0] > max_nodes:
+                return False
+        return False
+
+    if dfs(0, target_abs, 0):
+        return list(chosen)
+    return None
+
+
 def compute_divergent_items(
     extrato_items: List[Dict[str, Any]],
     relatorio_items: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
     """
-    Pairs daily statement items vs report/transformed items 1-to-1 by exact amount (in cents)
-    and returns all unmatched ('SEM PAR') items sorted by date for direct follow-up.
+    Pairs daily statement items vs report/transformed items:
+      1) 1-to-1 by exact amount (in cents) on the same day
+      2) 1-to-N (1 Extrato = sum of N Relatorio/Transformado on the same day, same sign)
+      3) N-to-1 (sum of N Extrato = 1 Relatorio/Transformado on the same day, same sign)
+    and returns all remaining unmatched ('SEM PAR') items sorted by date for direct follow-up.
     """
     ext_by_date: Dict[str, List[Dict[str, Any]]] = {}
     for e in extrato_items or []:
@@ -1260,18 +1327,51 @@ def compute_divergent_items(
         e_list = ext_by_date.get(d_iso, [])
         r_list = rel_by_date.get(d_iso, [])
 
-        pool: Dict[int, List[int]] = {}
-        for idx, r in enumerate(r_list):
-            cents = int(round(float(r.get("amount", 0)) * 100))
-            pool.setdefault(cents, []).append(idx)
+        e_cents = [int(round(float(e.get("amount", 0)) * 100)) for e in e_list]
+        r_cents = [int(round(float(r.get("amount", 0)) * 100)) for r in r_list]
 
+        pool: Dict[int, List[int]] = {}
+        for idx, c in enumerate(r_cents):
+            pool.setdefault(c, []).append(idx)
+
+        matched_e = set()
         matched_r = set()
-        for e in e_list:
-            cents = int(round(float(e.get("amount", 0)) * 100))
-            bucket = pool.get(cents)
+
+        # Pass 1: 1-to-1 exact match
+        for e_idx, c in enumerate(e_cents):
+            bucket = pool.get(c)
             if bucket:
+                matched_e.add(e_idx)
                 matched_r.add(bucket.pop(0))
-            else:
+
+        # Pass 2: 1 Extrato == sum of N Relatorio/Transformado (same day, same sign)
+        rem_e_indices = sorted(
+            [i for i in range(len(e_list)) if i not in matched_e],
+            key=lambda i: abs(e_cents[i]),
+            reverse=True,
+        )
+        for e_idx in rem_e_indices:
+            rem_r_cands = [(j, r_cents[j]) for j in range(len(r_list)) if j not in matched_r]
+            subset = _find_same_sign_subset_sum(e_cents[e_idx], rem_r_cands)
+            if subset:
+                matched_e.add(e_idx)
+                matched_r.update(subset)
+
+        # Pass 3: sum of N Extrato == 1 Relatorio/Transformado (same day, same sign)
+        rem_r_indices = sorted(
+            [j for j in range(len(r_list)) if j not in matched_r],
+            key=lambda j: abs(r_cents[j]),
+            reverse=True,
+        )
+        for r_idx in rem_r_indices:
+            rem_e_cands = [(i, e_cents[i]) for i in range(len(e_list)) if i not in matched_e]
+            subset = _find_same_sign_subset_sum(r_cents[r_idx], rem_e_cands)
+            if subset:
+                matched_r.add(r_idx)
+                matched_e.update(subset)
+
+        for e_idx, e in enumerate(e_list):
+            if e_idx not in matched_e:
                 unmatched.append({
                     "date": d_iso,
                     "date_br": e.get("date_br") or d_iso,
@@ -1280,8 +1380,8 @@ def compute_divergent_items(
                     "amount": float(e.get("amount", 0)),
                 })
 
-        for idx, r in enumerate(r_list):
-            if idx not in matched_r:
+        for r_idx, r in enumerate(r_list):
+            if r_idx not in matched_r:
                 unmatched.append({
                     "date": d_iso,
                     "date_br": r.get("date_br") or d_iso,

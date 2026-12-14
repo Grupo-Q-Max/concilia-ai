@@ -1317,13 +1317,16 @@ export interface AssociacoesProcessResult {
 
 export async function processAssociacoesBankFiles(
   files: File[],
-  extratoFile?: File | null
+  extratoFiles?: File[] | File | null
 ): Promise<AssociacoesProcessResult> {
   const form = new FormData();
   files.forEach((f) => form.append("files", f));
-  if (extratoFile) {
-    form.append("extrato_file", extratoFile);
-  }
+  const extratos = Array.isArray(extratoFiles)
+    ? extratoFiles
+    : extratoFiles
+      ? [extratoFiles]
+      : [];
+  extratos.forEach((ef) => form.append("extrato_files", ef));
 
   const res = await authFetch(`${API_BASE}/bank/companies/associacoes/process`, {
     method: "POST",
