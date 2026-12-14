@@ -548,6 +548,7 @@ def bank_company_elyon_export_excel_endpoint(
 def bank_company_associacoes_process_endpoint(
     files: List[UploadFile] = File(...),
     extrato_file: Optional[UploadFile] = File(None),
+    extrato_files: Optional[List[UploadFile]] = File(None),
 ):
     """
     Executa a rotina específica de ASSOCIAÇÕES E CONDOMÍNIO (equivalente às macros
@@ -555,7 +556,7 @@ def bank_company_associacoes_process_endpoint(
     - Consolida múltiplos arquivos Excel/CSV (todas as abas) em `Consolidado`
     - Transforma em `Transformado` (`DATA`, `HISTÓRICO`, `VALOR`), prefixando
       `PAGAMENTO ` (crédito -> negativo) e `RECEBIMENTO ` (débito -> positivo).
-    - Opcionalmente confere os totais diários contra um `extrato_file` (.pdf, .xlsx, .xls, .xlsm, .csv).
+    - Opcionalmente confere os totais diários contra um ou mais extratos (`extrato_files` / `extrato_file`).
     """
     import tempfile
     from app.engine.associacoes_processor import process_associacoes_files
@@ -563,8 +564,18 @@ def bank_company_associacoes_process_endpoint(
     allowed_exts = (".xlsx", ".xls", ".xlsm", ".csv")
     allowed_extrato_exts = (".xlsx", ".xls", ".xlsm", ".csv", ".pdf")
     validate_upload_batch([upload for upload in files if upload and upload.filename], allowed_exts)
+    incoming_extratos: List[UploadFile] = []
+    if extrato_file and extrato_file.filename:
+        incoming_extratos.append(extrato_file)
+    if extrato_files:
+        for ef in extrato_files:
+            if ef and ef.filename:
+                incoming_extratos.append(ef)
+    if incoming_extratos:
+        validate_upload_batch(incoming_extratos, allowed_extrato_exts)
+
     tmp_specs: List[Tuple[str, str]] = []
-    tmp_extrato: Optional[str] = None
+    tmp_extratos: List[str] = []
     try:
         for uf in files:
             if not uf or not uf.filename:
@@ -582,18 +593,18 @@ def bank_company_associacoes_process_endpoint(
         if not tmp_specs:
             raise HTTPException(400, "Envie ao menos um arquivo de extrato para consolidar e transformar.")
 
-        if extrato_file and extrato_file.filename:
-            ext_suf = validate_uploaded_file_v5(extrato_file, allowed_extrato_exts)["suffix"]
+        for ef in incoming_extratos:
+            ext_suf = validate_uploaded_file_v5(ef, allowed_extrato_exts)["suffix"]
             if ext_suf not in allowed_extrato_exts:
                 raise HTTPException(
                     400,
-                    f"Extrato '{extrato_file.filename}' com formato não suportado. Envie PDF, Excel (.xlsx, .xls, .xlsm) ou CSV."
+                    f"Extrato '{ef.filename}' com formato não suportado. Envie PDF, Excel (.xlsx, .xls, .xlsm) ou CSV."
                 )
             with tempfile.NamedTemporaryFile(delete=False, suffix=ext_suf) as tf_ext:
-                shutil.copyfileobj(extrato_file.file, tf_ext)
-                tmp_extrato = tf_ext.name
+                shutil.copyfileobj(ef.file, tf_ext)
+                tmp_extratos.append(tf_ext.name)
 
-        return process_associacoes_files(tmp_specs, extrato_path=tmp_extrato)
+        return process_associacoes_files(tmp_specs, extrato_paths=tmp_extratos or None)
     except HTTPException:
         raise
     except Exception as exc:
@@ -604,9 +615,9 @@ def bank_company_associacoes_process_endpoint(
                 os.remove(tp)
             except OSError:
                 pass
-        if tmp_extrato:
+        for ep in tmp_extratos:
             try:
-                os.remove(tmp_extrato)
+                os.remove(ep)
             except OSError:
                 pass
 

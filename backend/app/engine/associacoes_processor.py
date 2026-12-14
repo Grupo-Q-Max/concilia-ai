@@ -65,6 +65,7 @@ def _detect_sheet_columns(rows: List[List[Any]]) -> Tuple[int, int, int, int, in
 def process_associacoes_files(
     file_specs: List[Tuple[str, str]],
     extrato_path: Optional[str] = None,
+    extrato_paths: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Consolidates multiple uploaded files [(tmp_path, original_filename), ...] and
@@ -177,21 +178,31 @@ def process_associacoes_files(
 
     total_liquido = (total_recebimentos + total_pagamentos).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
-    # Conferência opcional com Extrato Bancário (igual ao ELYON: compara totais por dia)
-    extrato_entries: List[Dict[str, Any]] = []
+    # Conferência opcional com um ou mais Extratos Bancários (compara totais por dia)
+    all_extrato_paths: List[str] = []
     if extrato_path:
-        if Path(extrato_path).suffix.lower() == ".pdf":
-            extrato_entries = _extract_extrato_from_pdf(extrato_path)
+        all_extrato_paths.append(extrato_path)
+    if extrato_paths:
+        for ep in extrato_paths:
+            if ep and ep not in all_extrato_paths:
+                all_extrato_paths.append(ep)
+
+    extrato_entries: List[Dict[str, Any]] = []
+    for ep in all_extrato_paths:
+        parsed_ep: List[Dict[str, Any]] = []
+        if Path(ep).suffix.lower() == ".pdf":
+            parsed_ep = _extract_extrato_from_pdf(ep)
         else:
-            s_ext = _read_all_sheets(extrato_path)
+            s_ext = _read_all_sheets(ep)
             preferred = _find_sheet_by_keywords(s_ext, ("extrato", "lancament", "moviment"))
             if preferred is not None:
-                extrato_entries = _extract_extrato_rows(preferred)
-            if not extrato_entries:
+                parsed_ep = _extract_extrato_rows(preferred)
+            if not parsed_ep:
                 for sheet_rows in s_ext.values():
-                    extrato_entries = _extract_extrato_rows(sheet_rows)
-                    if extrato_entries:
+                    parsed_ep = _extract_extrato_rows(sheet_rows)
+                    if parsed_ep:
                         break
+        extrato_entries.extend(parsed_ep)
 
     conferencia: List[Dict[str, Any]] = []
     days_ok = 0
@@ -199,7 +210,7 @@ def process_associacoes_files(
     total_extrato = Decimal("0.00")
     total_diferenca = Decimal("0.00")
 
-    if extrato_path:
+    if all_extrato_paths:
         ext_by_date: Dict[str, Decimal] = {}
         for e in extrato_entries:
             d = e["date"]
@@ -245,9 +256,10 @@ def process_associacoes_files(
 
     return {
         "company": "ASSOCIACOES_CONDOMINIO",
-        "has_extrato": bool(extrato_path),
+        "has_extrato": bool(all_extrato_paths),
         "summary": {
             "files_count": len(file_specs),
+            "extrato_files_count": len(all_extrato_paths),
             "count_total": len(transformado),
             "count_recebimentos": count_recebimentos,
             "count_pagamentos": count_pagamentos,
