@@ -9,8 +9,32 @@ from app.engine.auto_repair import auto_repair_ledger_dataframe, clean_cell_valu
 from app.engine.parser import parse_currency, find_header_row, parse_accounting_ledger
 import tempfile
 import os
+from pathlib import Path
 
 class TestAutoRepairAndMultiFile(unittest.TestCase):
+
+    def test_ledger_allows_repeated_account_and_rejects_distinct_accounts(self):
+        from app.engine.import_mapping_v5 import inspect_ledger_v5
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "razao.xlsx"
+            for second_account in ("2.1.30.100.000", "2.1.30.100.001"):
+                with self.subTest(second_account=second_account):
+                    pd.DataFrame([
+                        ["Conta: 2.1.30.100.000", None, None, None, None],
+                        [None, "SALDO ANTERIOR", None, None, 0],
+                        ["Data", "Histórico", "Débito", "Crédito", "Saldo"],
+                        ["01/11/2026", "NF 1001 ALFA", None, 100, -100],
+                        ["Conta:", 513, second_account, "FORNECEDORES", None],
+                        ["02/11/2026", "NF 2002 BETA", None, 50, -150],
+                    ]).to_excel(path, index=False, header=False)
+                    if second_account == "2.1.30.100.000":
+                        self.assertEqual(len(parse_accounting_ledger(path)["transactions"]), 2)
+                        self.assertIsNotNone(inspect_ledger_v5(path)["automatic_mapping"])
+                    else:
+                        for reader in (parse_accounting_ledger, inspect_ledger_v5):
+                            with self.assertRaisesRegex(ValueError, "mais de uma conta contábil"):
+                                reader(path)
 
     def test_parse_currency_edge_cases(self):
         self.assertEqual(parse_currency("- 1.500,00"), Decimal("-1500.00"))

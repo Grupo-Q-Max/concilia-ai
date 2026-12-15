@@ -25,18 +25,31 @@ async function checkScanReview(response: Response) {
 }
 
 export class JobReadError extends Error {
-  constructor(public readonly status: number, section: string, detail?: string) {
+  constructor(public readonly status: number, section: string, detail?: string, reference?: string) {
     const message = `Falha ao carregar ${section} (HTTP ${status}).`;
-    super(detail ? `${message} ${detail}` : message);
+    super([message, detail, reference && `Referência ${reference}.`].filter(Boolean).join(" "));
   }
 }
 
-async function readJobSection(jobId: string, path: string, section: string) {
-  const res = await authFetch(`${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/${path}`, { cache: "no-store" });
+const JOB_SECTION_RETRY_DELAYS_MS = [250, 750, 1500];
+
+async function readJobSection(jobId: string, path: string, section: string, signal?: AbortSignal) {
+  const url = `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/${path}`;
+  const request: RequestInit = { cache: "no-store", signal };
+  let res = await authFetch(url, request);
+
+  for (const delay of JOB_SECTION_RETRY_DELAYS_MS) {
+    if (res.status !== 404 || res.headers.get("X-Concilia-Job-Status") === "expired") break;
+    await res.body?.cancel().catch(() => {});
+    await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    signal?.throwIfAborted();
+    res = await authFetch(url, request);
+  }
+
   if (!res.ok) {
     const body = res.status === 404 ? await res.json().catch(() => null) : null;
     const detail = typeof body?.detail === "string" ? body.detail.trim() : undefined;
-    throw new JobReadError(res.status, section, detail);
+    throw new JobReadError(res.status, section, detail, res.headers.get("X-Concilia-Request-ID") ?? undefined);
   }
   return res.json();
 }
@@ -175,8 +188,8 @@ export const api = {
     return res.json();
   },
 
-  async getJobs() {
-    const res = await authFetch(`${API_BASE}/jobs`, { cache: "no-store" });
+  async getJobs(signal?: AbortSignal) {
+    const res = await authFetch(`${API_BASE}/jobs`, { cache: "no-store", signal });
     if (!res.ok) {
       throw new Error(`Erro ao carregar documentos (HTTP ${res.status})`);
     }
@@ -476,8 +489,8 @@ export const api = {
     );
   },
 
-  getSummary(jobId: string) {
-    return readJobSection(jobId, "summary?include_reconciled=true", "o resumo e as baixas");
+  getSummary(jobId: string, signal?: AbortSignal) {
+    return readJobSection(jobId, "summary?include_reconciled=true", "o resumo e as baixas", signal);
   },
 
   async getTransactions(jobId: string, params?: { trans_type?: string; status?: string; search?: string }) {
@@ -489,16 +502,16 @@ export const api = {
     return res.json();
   },
 
-  getOpen(jobId: string) {
-    return readJobSection(jobId, "open", "as notas em aberto");
+  getOpen(jobId: string, signal?: AbortSignal) {
+    return readJobSection(jobId, "open", "as notas em aberto", signal);
   },
 
-  getDivergences(jobId: string) {
-    return readJobSection(jobId, "divergences", "as divergências");
+  getDivergences(jobId: string, signal?: AbortSignal) {
+    return readJobSection(jobId, "divergences", "as divergências", signal);
   },
 
-  getSupplierSummary(jobId: string) {
-    return readJobSection(jobId, "supplier-summary", "o resumo por fornecedor ou cliente");
+  getSupplierSummary(jobId: string, signal?: AbortSignal) {
+    return readJobSection(jobId, "supplier-summary", "o resumo por fornecedor ou cliente", signal);
   },
 
   // CONCILIA_V5_APPROVAL_UI_30A3C2
@@ -580,6 +593,7 @@ export async function deleteHistory(jobId?: string) {
 
 export interface OpeningPreviewV5 {
   filename: string;
+  sheet_name?: string | null;
   row_count: number;
   column_count: number;
   header_row: number;

@@ -346,6 +346,31 @@ def find_header_row(df: pd.DataFrame) -> Tuple[int, Dict[str, int]]:
     )
 
 
+def single_ledger_account_code(df: pd.DataFrame) -> str:
+    account_label = re.compile(r"^Conta\s*:\s*(.*)$", re.IGNORECASE)
+    full_code = re.compile(r"^\d+(?:\.\d+){2,}\b")
+    short_code = re.compile(r"^\d+(?:\.\d+)?\b")
+    account_code = ""
+    for row in df.itertuples(index=False, name=None):
+        cells = [str(cell).strip() for cell in row if pd.notna(cell) and str(cell).strip()]
+        label = account_label.match(cells[0]) if cells else None
+        if not label:
+            continue
+        fields = [label[1], *cells[1:]]
+        code = next((match[0] for field in fields if (match := full_code.match(field))), "")
+        if not code:
+            code = next((match[0] for field in fields if (match := short_code.match(field))), "")
+        if not code:
+            continue
+        if account_code and code != account_code:
+            raise ValueError(
+                "A planilha contém mais de uma conta contábil. "
+                "Exporte um Razão para cada conta e importe os arquivos separadamente."
+            )
+        account_code = code
+    return account_code
+
+
 def parse_accounting_ledger(
     file_path: str,
     *,
@@ -364,7 +389,7 @@ def parse_accounting_ledger(
     company_name = ""
     cnpj = ""
     period = ""
-    account_code = ""
+    account_code = single_ledger_account_code(df)
     initial_balance = Decimal('0.00')
     raw_initial_balance_str = ""
     has_explicit_initial_balance = False
@@ -413,11 +438,6 @@ def parse_accounting_ledger(
         if m_per and not period:
             period = m_per.group(1).strip()
             
-        # Account
-        m_acc = re.search(r'(?i)(?:Conta)[:\s]+([\d\.]+)', row_text)
-        if m_acc and not account_code:
-            account_code = m_acc.group(1).strip()
-            
         # Initial Balance
         if 'SALDO ANTERIOR' in row_text.upper():
             has_explicit_initial_balance = True
@@ -435,22 +455,6 @@ def parse_accounting_ledger(
         maxsplit=1,
         flags=re.IGNORECASE
     )[0].strip()
-
-    for i in range(min(header_idx + 5, len(df))):
-        cells = [
-            str(x).strip()
-            for x in df.iloc[i].values
-            if pd.notna(x)
-        ]
-
-        text = " ".join(cells)
-
-        if re.search(r"\bConta\s*:", text, re.I):
-            match = re.search(
-                r"\b\d+(?:\.\d+){2,}\b", text
-            )
-            if match:
-                account_code = match.group(0)
 
     # 2. Extract Transactions
     transactions = []

@@ -170,8 +170,10 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
       const detected = res.mapping;
       const preMapped: Record<string, number> = {};
       const natureColumn = detected[isReceivable ? "debit" : "credit"];
-      const openAmount = natureColumn ?? detected.open_amount ?? detected.value ?? detected.amount;
-      const settlement = detected.settlement ?? (natureColumn === undefined ? undefined : detected[isReceivable ? "credit" : "debit"]);
+      const openAmount = detected.signed_amount ?? natureColumn ?? detected.open_amount ?? detected.value ?? detected.amount;
+      const settlement = detected.signed_amount === undefined
+        ? detected.settlement ?? (natureColumn === undefined ? undefined : detected[isReceivable ? "credit" : "debit"])
+        : undefined;
       const separate = detected.nf_supplier === undefined && (detected.nf !== undefined || detected.supplier !== undefined);
       for (const field of getOpeningFields(accountType, separate)) {
         const column = field.key === "open_amount" ? openAmount : field.key === "settlement" ? settlement : detected[field.key];
@@ -315,7 +317,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
             </div>
             <div>
               <h2 className="text-base font-bold text-slate-900">
-                Importar Saldo Anterior ({counterpartyLabel}s)
+                Importar Saldo Anterior ({isReceivable ? "Clientes" : "Fornecedores"})
               </h2>
               <p className="text-xs text-slate-500">
                 Concilia AI · Conciliação de Exercícios Anteriores
@@ -441,6 +443,7 @@ export const OpeningUploadModal: React.FC<OpeningUploadModalProps> = ({
                 <div>
                   <p className="font-bold text-slate-800 text-sm break-all">{file?.name}</p>
                   <p className="text-xs text-slate-500">
+                    {preview.sheet_name && `Aba ${preview.sheet_name} · `}
                     {preview.row_count} linhas · {preview.column_count} colunas identificadas
                   </p>
                 </div>

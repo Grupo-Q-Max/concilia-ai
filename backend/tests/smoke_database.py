@@ -1,5 +1,8 @@
 """Run against the disposable MySQL and PostgreSQL instances created by CI."""
 
+import json
+from decimal import Decimal
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -7,6 +10,23 @@ from fastapi.testclient import TestClient
 from app.admin import save_admin
 from app.database import database_engine
 from app.main import app
+
+
+def upload_ledger(client, headers, filename):
+    content = (Path(__file__).parent / "fixtures" / filename).read_bytes()
+    files = {"file": (filename, content, "text/csv")}
+    mapping = json.dumps({"date": 0, "history": 1, "debit": 2, "credit": 3, "balance": 4})
+    preview = client.post("/api/import/validate", headers=headers, files=files, data={
+        "header_row": "4", "mapping_json": mapping,
+    })
+    assert preview.status_code == 200 and preview.json()["valid"], preview.text
+    uploaded = client.post("/api/upload", headers=headers, files=files, data={
+        "header_row": "4",
+        "column_mapping": mapping,
+        "mapping_fingerprint": preview.json()["mapping_fingerprint"],
+    })
+    assert uploaded.status_code == 200, uploaded.text
+    return uploaded.json()["job_id"]
 
 
 if __name__ == "__main__":
@@ -23,3 +43,38 @@ if __name__ == "__main__":
         jobs = client.get("/api/jobs", headers=headers)
         assert jobs.status_code == 200, jobs.text
         assert jobs.json() == [], jobs.text
+
+        previous_job = upload_ledger(client, headers, "razao-outubro.csv")
+        result = client.get(f"/api/reconciliation/{previous_job}/summary?include_reconciled=true", headers=headers)
+        assert result.status_code == 200, result.text
+        summary = result.json()
+        assert len(summary["reconciled"]) == 1, summary["reconciled"]
+        assert Decimal(summary["summary"]["composition_v3"]["total"]) == Decimal("-90.00")
+
+        report = client.get(f"/api/reconciliation/{previous_job}/export/tab/composition", headers=headers)
+        assert report.status_code == 200, report.status_code
+        job = upload_ledger(client, headers, "razao-novembro.csv")
+        opening_url = f"/api/reconciliation/{job}/opening"
+        files = {"file": ("composicao.xlsx", report.content, report.headers["content-type"])}
+        preview = client.post(f"{opening_url}/preview", headers=headers, files=files)
+        assert preview.status_code == 200, preview.text
+        columns = preview.json()["mapping"]
+        assert preview.json()["sheet_name"] == "Composicao", preview.json()
+        mapping = json.dumps({
+            **{key: columns[key] for key in ("date", "history", "nf", "supplier")},
+            "open_amount": columns["signed_amount"],
+        })
+        header_row = str(preview.json()["header_row"])
+        checked = client.post(f"{opening_url}/validate", headers=headers, files=files, data={
+            "header_row": header_row, "mapping_json": mapping,
+        })
+        assert checked.status_code == 200 and checked.json()["difference"] == "0.00", checked.text
+        attached = client.post(opening_url, headers=headers, files=files, data={
+            "header_row": header_row, "column_mapping": mapping,
+        })
+        assert attached.status_code == 200 and attached.json()["count"] == 1, attached.text
+        result = client.get(f"/api/reconciliation/{job}/summary", headers=headers)
+        assert result.status_code == 200, result.text
+        composition = result.json()["summary"]["composition_v3"]
+        assert composition["opening_complete"] and Decimal(composition["total"]) == Decimal("-115.00"), composition
+    print(f"{database_engine()}: importação, conciliação, exportação e saldo anterior validados.")

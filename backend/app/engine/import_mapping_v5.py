@@ -5,7 +5,8 @@ import pandas as pd
 
 from app.engine.parser import (
     universal_read_spreadsheet,
-    find_header_row
+    find_header_row,
+    single_ledger_account_code,
 )
 
 REQUIRED_FIELDS = (
@@ -98,6 +99,7 @@ def inspect_ledger_v5(file_path, header_row=None):
 
     from app.engine.auto_repair import auto_repair_ledger_dataframe
     df, repairs = auto_repair_ledger_dataframe(df)
+    single_ledger_account_code(df)
 
     detected = None
     warning = None

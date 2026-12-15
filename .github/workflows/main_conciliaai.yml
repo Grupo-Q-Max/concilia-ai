@@ -39,11 +39,25 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: python -m pip install -r backend/requirements.txt
       - working-directory: frontend
         run: |
           npm ci
           npm run typecheck
           npm run build
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-test-results
+          path: frontend/test-results/
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: concilia-azure
@@ -91,6 +105,7 @@ jobs:
           ENVIRONMENT: test
           CONCILIA_DATA_DIR: ${{ runner.temp }}/concilia-database-smoke
         run: |
+          DB_TYPE=sqlite PYTHONPATH=. python tests/smoke_database.py
           DB_TYPE=mysql DATABASE_URL='mysql://concilia:ci-db-password@127.0.0.1:3306/concilia' PYTHONPATH=. python tests/smoke_database.py
           DB_TYPE=postgresql DATABASE_URL='postgresql://concilia:ci-db-password@127.0.0.1:5432/concilia' PYTHONPATH=. python tests/smoke_database.py
 

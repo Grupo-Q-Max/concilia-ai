@@ -222,17 +222,17 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
 
     try {
 
-      const snapshot = await fetchJobSnapshotV5(id).catch(async (err: unknown) => {
+      const snapshot = await fetchJobSnapshotV5(id, ticket.signal).catch(async (err: unknown) => {
         if (!isCurrent()) return null;
         if (!(err instanceof JobReadError) || err.status !== 404) throw err;
 
-        const available = await api.getJobs().catch(() => null);
+        const available = await api.getJobs(ticket.signal).catch(() => null);
         if (!isCurrent()) return null;
         if (!Array.isArray(available)) throw err;
 
         setJobs(available);
         if (available.some((job) => job.id === id)) {
-          return fetchJobSnapshotV5(id);
+          throw err;
         }
 
         const nextId = available[0]?.id ?? null;

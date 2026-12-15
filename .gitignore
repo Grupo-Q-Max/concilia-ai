@@ -91,3 +91,5 @@ Resultado_*.txt
 Validacao_*.txt
 Relatorio_*.json
 scratch/
+/frontend/test-results/
+/frontend/playwright-report/
