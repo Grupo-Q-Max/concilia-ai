@@ -163,7 +163,7 @@ def restore_transaction(conn, job_id, t, amount, *, account_type="PAYABLE"):
 
 def undo_match(conn, job_id, match_id, origin, reason):
 
-    # Caller must own BEGIN IMMEDIATE and commit or rollback.
+    # The caller holds the reconciliation job lock and owns the transaction.
 
     if not conn.in_transaction:
         raise ValueError("Operacao exige transacao ativa.")

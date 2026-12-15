@@ -2579,13 +2579,8 @@ def attach_opening(
     conn = get_connection()
     try:
         with conn:
-            conn.execute("BEGIN IMMEDIATE")
-
-            from app.engine.opening_storage_v5 import (
-                ensure_opening_storage
-            )
-
-            ensure_opening_storage(conn)
+            lock_reconciliation_job(conn, job_id)
+            assert_job_owner(conn, job_id, current_user)
 
             if conn.execute(
                 "SELECT 1 FROM opening_matches_v5 WHERE job_id=? LIMIT 1",
@@ -3386,13 +3381,8 @@ def undo_match_v5(job_id: str, payload: UndoMatchV5Request, authorization: Optio
     conn = get_connection()
 
     try:
+        job = lock_reconciliation_job(conn, job_id)
         assert_job_owner(conn, job_id, current_user)
-        conn.execute("BEGIN IMMEDIATE")
-
-        job = conn.execute(
-            "SELECT * FROM jobs WHERE id=?",
-            (job_id,)
-        ).fetchone()
 
         if not job:
             raise HTTPException(

@@ -77,4 +77,13 @@ if __name__ == "__main__":
         assert result.status_code == 200, result.text
         composition = result.json()["summary"]["composition_v3"]
         assert composition["opening_complete"] and Decimal(composition["total"]) == Decimal("-115.00"), composition
+
+        undone = client.post(f"/api/reconciliation/{previous_job}/undo-match", headers=headers, json={
+            "match_id": summary["reconciled"][0]["id"],
+            "origin": "CURRENT",
+            "reason": "Conferência da transação de teste",
+            "confirm": True,
+        })
+        assert undone.status_code == 200, undone.text
+        assert Decimal(undone.json()["composition_total"]) == Decimal("-90.00"), undone.json()
     print(f"{database_engine()}: importação, conciliação, exportação e saldo anterior validados.")
