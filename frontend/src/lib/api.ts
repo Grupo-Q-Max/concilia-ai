@@ -576,6 +576,7 @@ export async function deleteHistory(jobId?: string) {
 
 export interface OpeningPreviewV5 {
   filename: string;
+  sheet_name?: string | null;
   row_count: number;
   column_count: number;
   header_row: number;

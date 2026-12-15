@@ -136,6 +136,42 @@ class ReconciliationContinuityTests(TestCase):
         self.assertEqual(payments[1][payments[0].index("Valor desta baixa")], 90)
         self.assertIn("Comprovante 459 conferido", payments[1])
 
+        next_ledger = self.upload("novembro.csv", source("11", "-150,00", [
+            ["02/11/2026", "NOTA FISCAL 80001 FORNECEDOR BETA", "", "10,00", "-160,00"],
+        ]))
+        self.assertEqual(next_ledger.status_code, 200, next_ledger.text)
+        opening_url = f"/api/reconciliation/{next_ledger.json()['job_id']}/opening"
+        for export_path, sheet_name in (
+            ("export/tab/composition", "Composicao"),
+            ("export/excel", "Composicao do saldo"),
+            ("export/tab/opening-suggestions", "Composicao anterior"),
+        ):
+            with self.subTest(sheet=sheet_name):
+                report = export if sheet_name == "Composicao" else self.client.get(
+                    f"/api/reconciliation/{job}/{export_path}", headers=self.headers
+                )
+                self.assertEqual(report.status_code, 200, report.text[:200])
+                opening_file = {"file": ("composicao.xlsx", report.content, report.headers["content-type"])}
+                preview = self.client.post(f"{opening_url}/preview", headers=self.headers, files=opening_file)
+                self.assertEqual(preview.status_code, 200, preview.text)
+                self.assertEqual(preview.json()["sheet_name"], sheet_name)
+                detected = preview.json()["mapping"]
+                mapping = json.dumps({
+                    **{key: detected[key] for key in ("date", "history", "nf", "supplier")},
+                    "open_amount": detected["signed_amount"],
+                })
+                header = str(preview.json()["header_row"])
+                validated = self.client.post(f"{opening_url}/validate", headers=self.headers, files=opening_file, data={
+                    "header_row": header, "mapping_json": mapping,
+                })
+                self.assertEqual(validated.status_code, 200, validated.text)
+                self.assertEqual(validated.json()["difference"], "0.00")
+                attached = self.client.post(opening_url, headers=self.headers, files=opening_file, data={
+                    "header_row": header, "column_mapping": mapping,
+                })
+                self.assertEqual(attached.status_code, 200, attached.text)
+                self.assertEqual(attached.json()["count"], 150)
+
     def test_receivable_suggestion_with_low_evidence_requires_individual_confirmation(self):
         ledger = source("10", "0,00", [
             ["01/10/2026", "NOTA FISCAL 70001 CLIENTE ALFA", "90,00", "", "90,00"],
