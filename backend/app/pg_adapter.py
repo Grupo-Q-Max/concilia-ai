@@ -168,6 +168,12 @@ class PostgresConnection:
     def rollback(self):
         self._raw_conn.rollback()
 
+    @property
+    def in_transaction(self) -> bool:
+        from psycopg2.extensions import TRANSACTION_STATUS_INERROR, TRANSACTION_STATUS_INTRANS
+
+        return self._raw_conn.get_transaction_status() in (TRANSACTION_STATUS_INTRANS, TRANSACTION_STATUS_INERROR)
+
     def close(self):
         self._raw_conn.close()
 

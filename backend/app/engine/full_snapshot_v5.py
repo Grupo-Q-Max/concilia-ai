@@ -316,7 +316,7 @@ def undo_history_rows_v5(conn, job_id):
     return result
 
 
-def collect_full_snapshot_v5(conn, job_id):
+def collect_full_snapshot_v5(conn, job_id, user):
 
     # Importacao local para evitar dependencia circular.
     from app.api.routes import (
@@ -324,6 +324,7 @@ def collect_full_snapshot_v5(conn, job_id):
         refresh_live_summary,
         build_suggestions_v5,
     )
+    from app.auth import assert_job_owner
 
     if conn.in_transaction:
 
@@ -336,6 +337,7 @@ def collect_full_snapshot_v5(conn, job_id):
 
     try:
 
+        assert_job_owner(conn, job_id, user)
         row = conn.execute(
             "SELECT * FROM jobs WHERE id=?",
             (job_id,)

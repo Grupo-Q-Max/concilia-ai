@@ -105,9 +105,11 @@ jobs:
           ENVIRONMENT: test
           CONCILIA_DATA_DIR: ${{ runner.temp }}/concilia-database-smoke
         run: |
-          DB_TYPE=sqlite PYTHONPATH=. python tests/smoke_database.py
-          DB_TYPE=mysql DATABASE_URL='mysql://concilia:ci-db-password@127.0.0.1:3306/concilia' PYTHONPATH=. python tests/smoke_database.py
-          DB_TYPE=postgresql DATABASE_URL='postgresql://concilia:ci-db-password@127.0.0.1:5432/concilia' PYTHONPATH=. python tests/smoke_database.py
+          database_test_status=0
+          DB_TYPE=sqlite PYTHONPATH=. python tests/smoke_database.py || database_test_status=1
+          DB_TYPE=mysql DATABASE_URL='mysql://concilia:ci-db-password@127.0.0.1:3306/concilia' PYTHONPATH=. python tests/smoke_database.py || database_test_status=1
+          DB_TYPE=postgresql DATABASE_URL='postgresql://concilia:ci-db-password@127.0.0.1:5432/concilia' PYTHONPATH=. python tests/smoke_database.py || database_test_status=1
+          exit "$database_test_status"
 
   container:
     runs-on: ubuntu-latest

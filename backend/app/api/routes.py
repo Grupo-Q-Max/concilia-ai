@@ -2121,7 +2121,7 @@ def manual_match(job_id: str, payload: ManualMatchRequest, authorization: Option
 def export_excel(job_id: str, authorization: Optional[str] = Header(None)):
 
     # CONCILIA_V5_FULL_EXCEL_ROUTE_25G
-    from app.auth import get_current_user, assert_job_owner
+    from app.auth import get_current_user
     current_user = get_current_user(authorization)
 
     import logging
@@ -2146,12 +2146,11 @@ def export_excel(job_id: str, authorization: Optional[str] = Header(None)):
     try:
 
         conn = get_connection()
-        assert_job_owner(conn, job_id, current_user)
 
         try:
 
             sheets = collect_full_snapshot_v5(
-                conn, job_id
+                conn, job_id, current_user
             )
 
         except LookupError as exc:
@@ -2263,7 +2262,7 @@ def export_excel(job_id: str, authorization: Optional[str] = Header(None)):
 def export_pdf(job_id: str, authorization: Optional[str] = Header(None)):
 
     # CONCILIA_V5_FULL_PDF_ROUTE_26_TURBO
-    from app.auth import get_current_user, assert_job_owner
+    from app.auth import get_current_user
     current_user = get_current_user(authorization)
 
     import logging
@@ -2288,12 +2287,11 @@ def export_pdf(job_id: str, authorization: Optional[str] = Header(None)):
     try:
 
         conn = get_connection()
-        assert_job_owner(conn, job_id, current_user)
 
         try:
 
             sheets = collect_full_snapshot_v5(
-                conn, job_id
+                conn, job_id, current_user
             )
 
         except LookupError as exc:

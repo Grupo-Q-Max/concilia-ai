@@ -51,6 +51,11 @@ if __name__ == "__main__":
         assert len(summary["reconciled"]) == 1, summary["reconciled"]
         assert Decimal(summary["summary"]["composition_v3"]["total"]) == Decimal("-90.00")
 
+        full_report = client.get(f"/api/reconciliation/{previous_job}/export/excel", headers=headers)
+        assert full_report.status_code == 200 and full_report.content.startswith(b"PK"), full_report.status_code
+        pdf_report = client.get(f"/api/reconciliation/{previous_job}/export/pdf", headers=headers)
+        assert pdf_report.status_code == 200 and pdf_report.content.startswith(b"%PDF"), pdf_report.status_code
+
         report = client.get(f"/api/reconciliation/{previous_job}/export/tab/composition", headers=headers)
         assert report.status_code == 200, report.status_code
         job = upload_ledger(client, headers, "razao-novembro.csv")
@@ -86,4 +91,4 @@ if __name__ == "__main__":
         })
         assert undone.status_code == 200, undone.text
         assert Decimal(undone.json()["composition_total"]) == Decimal("-90.00"), undone.json()
-    print(f"{database_engine()}: importação, conciliação, exportação e saldo anterior validados.")
+    print(f"{database_engine()}: importação, conciliação, exportação, saldo anterior e desfazimento validados.")
