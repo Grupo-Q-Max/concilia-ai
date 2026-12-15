@@ -279,7 +279,7 @@ export default function Home() {
 
     try {
 
-      const snapshot = await fetchJobSnapshotV5(id);
+      const snapshot = await fetchJobSnapshotV5(id, ticket.signal);
 
       if (!isCurrent()) return;
 
@@ -300,7 +300,7 @@ export default function Home() {
       if (!isCurrent()) return;
 
       if (err instanceof JobReadError && err.status === 404) {
-        const available = await api.getJobs().catch(() => null);
+        const available = await api.getJobs(ticket.signal).catch(() => null);
         if (!isCurrent()) return;
         if (Array.isArray(available)) {
           setJobs(available);
