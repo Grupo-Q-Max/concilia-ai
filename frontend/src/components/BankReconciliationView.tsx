@@ -927,16 +927,33 @@ export default function BankReconciliationView({
   const handleAddAssocExtratos = async (incoming: File[]) => {
     if (!incoming.length) return;
     const snapshots = await Promise.all(incoming.map(cloneFileToMemory));
-    const prevExtratos = assocExtratoFiles;
-    const seen = new Set(prevExtratos.map((f) => `${f.name}:${f.size}`));
-    const merged = [...prevExtratos];
+    const seen = new Set(assocExtratoFiles.map((f) => `${f.name}:${f.size}`));
+    const fresh: File[] = [];
     snapshots.forEach((f) => {
       const key = `${f.name}:${f.size}`;
       if (!seen.has(key)) {
         seen.add(key);
-        merged.push(f);
+        fresh.push(f);
       }
     });
+    if (!fresh.length) return;
+
+    // When multiple PDFs are added at once, process them progressively one by one so each
+    // request stays well below Azure's 230s HTTP timeout (previous PDFs hit the SHA-256 OCR cache).
+    const hasMultiplePdfs = fresh.filter((f) => f.name.toLowerCase().endsWith(".pdf")).length > 1;
+    if (hasMultiplePdfs) {
+      let current = [...assocExtratoFiles];
+      for (const nextFile of fresh) {
+        const candidate = [...current, nextFile];
+        const ok = await runAssocProcess(candidate);
+        if (!ok) break;
+        current = candidate;
+        setAssocExtratoFiles(current);
+      }
+      return;
+    }
+
+    const merged = [...assocExtratoFiles, ...fresh];
     const ok = await runAssocProcess(merged);
     if (ok) {
       setAssocExtratoFiles(merged);

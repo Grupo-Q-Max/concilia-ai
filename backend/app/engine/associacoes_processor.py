@@ -23,6 +23,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from app.engine.elyon_processor import (
     _clean_text,
     _extract_extrato_from_pdf,
+    _extract_extrato_from_workbook,
     _extract_extrato_rows,
     _find_sheet_by_keywords,
     _norm_key,
@@ -193,15 +194,7 @@ def process_associacoes_files(
         if Path(ep).suffix.lower() == ".pdf":
             parsed_ep = _extract_extrato_from_pdf(ep)
         else:
-            s_ext = _read_all_sheets(ep)
-            preferred = _find_sheet_by_keywords(s_ext, ("extrato", "lancament", "moviment"))
-            if preferred is not None:
-                parsed_ep = _extract_extrato_rows(preferred)
-            if not parsed_ep:
-                for sheet_rows in s_ext.values():
-                    parsed_ep = _extract_extrato_rows(sheet_rows)
-                    if parsed_ep:
-                        break
+            parsed_ep = _extract_extrato_from_workbook(ep)
         extrato_entries.extend(parsed_ep)
 
     conferencia: List[Dict[str, Any]] = []

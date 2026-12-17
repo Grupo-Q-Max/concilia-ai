@@ -171,7 +171,7 @@ def _recognize(image, scale: float = 1) -> list[dict]:
         if _engine is None:
             _engine = RapidOCR(params={
                 "Global.log_level": "warning",
-                "Global.max_side_len": 2000,
+                "Global.max_side_len": 1600,
                 "Global.text_score": 0.35,
                 "Global.use_cls": False,
                 "EngineConfig.onnxruntime.intra_op_num_threads": 1,
@@ -213,14 +213,17 @@ def _recognize(image, scale: float = 1) -> list[dict]:
     return [_cell_line([item[2] for item in row]) for row in groups]
 
 
-def _scan_pdf_page(path, index: int) -> list[dict]:
+def _scan_pdf_page(path, index: int, *, bank: bool = False) -> list[dict]:
     import pypdfium2
 
     with _OCR_LOCK, pypdfium2.PdfDocument(path) as document:
         page = document[index]
         try:
             width, height = page.get_size()
-            scale = min(175 / 72, (3_500_000 / (width * height)) ** 0.5)
+            if bank:
+                scale = min(145 / 72, (2_200_000 / (width * height)) ** 0.5)
+            else:
+                scale = min(175 / 72, (3_500_000 / (width * height)) ** 0.5)
             bitmap = page.render(scale=scale)
             try:
                 return _recognize(bitmap.to_pil(), scale)
@@ -276,7 +279,7 @@ def read_pdf_pages(path, *, bank: bool = False) -> list[DocumentPage]:
         for index in range(len(pypdf_has_text)):
             label = f"Página {index + 1}"
             try:
-                lines = _scan_pdf_page(path, index)
+                lines = _scan_pdf_page(path, index, bank=bank)
             except DocumentOcrError:
                 raise
             except Exception as exc:
@@ -318,7 +321,7 @@ def read_pdf_pages(path, *, bank: bool = False) -> list[DocumentPage]:
                     if scans > MAX_SCAN_PAGES:
                         raise DocumentOcrError(f"Divida o documento em arquivos de até {MAX_SCAN_PAGES} páginas escaneadas.")
                     try:
-                        lines = _scan_pdf_page(path, index)
+                        lines = _scan_pdf_page(path, index, bank=bank)
                     except DocumentOcrError:
                         raise
                     except Exception as exc:

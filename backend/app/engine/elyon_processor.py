@@ -1003,15 +1003,70 @@ def _extract_itau_mensal_pdf(pdf_path: str, include_aplic_aut: bool = False) -> 
     return out
 
 
+def _pdf_cache_path(pdf_path: str, include_aplic_aut: bool) -> Optional[Path]:
+    try:
+        import hashlib
+        from app.config import DATA_DIR
+
+        h = hashlib.sha256()
+        with open(pdf_path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        cache_dir = Path(DATA_DIR) / "ocr_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        suffix = "aplic1" if include_aplic_aut else "aplic0"
+        return cache_dir / f"extrato_v1_{h.hexdigest()}_{suffix}.json"
+    except Exception:
+        return None
+
+
 def _extract_extrato_from_pdf(pdf_path: str, include_aplic_aut: bool = False) -> List[Dict[str, Any]]:
-    """Parses a bank statement PDF (Santander Consolidado, Itaú Mensal, or generic bank_extractor)."""
+    """Parses a bank statement PDF (Santander Consolidado, Itaú Mensal, or generic bank_extractor) with SHA-256 disk cache."""
+    import json
+
+    cache_file = _pdf_cache_path(pdf_path, include_aplic_aut)
+    if cache_file and cache_file.exists():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(cached, list) and cached:
+                out_cached: List[Dict[str, Any]] = []
+                for item in cached:
+                    amt_q = Decimal(str(item["amount"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    out_cached.append({
+                        "date": item["date"],
+                        "date_br": item["date_br"],
+                        "history": item["history"],
+                        "amount": float(amt_q),
+                        "amount_dec": amt_q,
+                    })
+                return out_cached
+        except Exception:
+            pass
+
+    def _save_cache(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if cache_file and entries:
+            try:
+                serializable = [
+                    {
+                        "date": e["date"],
+                        "date_br": e["date_br"],
+                        "history": e["history"],
+                        "amount": float(e["amount"]),
+                    }
+                    for e in entries
+                ]
+                cache_file.write_text(json.dumps(serializable, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+        return entries
+
     santander_entries = _extract_santander_consolidado_pdf(pdf_path)
     if santander_entries is not None:
-        return santander_entries
+        return _save_cache(santander_entries)
 
     itau_entries = _extract_itau_mensal_pdf(pdf_path, include_aplic_aut=include_aplic_aut)
     if itau_entries is not None:
-        return itau_entries
+        return _save_cache(itau_entries)
 
     from app.engine.bank_extractor import parse_bank_statement_file
 
@@ -1034,7 +1089,38 @@ def _extract_extrato_from_pdf(pdf_path: str, include_aplic_aut: bool = False) ->
             "amount": float(amt_q),
             "amount_dec": amt_q,
         })
-    return out
+    return _save_cache(out)
+
+
+def _extract_extrato_from_workbook(ep: str, include_aplic_aut: bool = False) -> List[Dict[str, Any]]:
+    """
+    Extracts bank statement rows from an Excel/CSV workbook.
+    Supports both single-sheet exports ('Extrato') AND multi-sheet PDF-to-Excel conversions
+    ('Table 1', 'Table 2', 'Table 3' / 'Page 1', 'Page 2' where sheet 2+ may omit the header row).
+    """
+    s_ext = _read_all_sheets(ep)
+    if not s_ext:
+        return []
+    preferred = _find_sheet_by_keywords(s_ext, ("extrato", "lancament", "moviment"))
+    if preferred is not None:
+        parsed_pref = _extract_extrato_rows(preferred, include_aplic_aut=include_aplic_aut)
+        if parsed_pref:
+            return parsed_pref
+
+    # Combine all sheets (handles PDF->Excel converters that split each page into its own sheet)
+    combined_rows: List[List[Any]] = []
+    for sheet_rows in s_ext.values():
+        if sheet_rows:
+            combined_rows.extend(sheet_rows)
+    parsed_combined = _extract_extrato_rows(combined_rows, include_aplic_aut=include_aplic_aut)
+    if parsed_combined:
+        return parsed_combined
+
+    # Fallback: collect across all sheets individually
+    out_all: List[Dict[str, Any]] = []
+    for sheet_rows in s_ext.values():
+        out_all.extend(_extract_extrato_rows(sheet_rows, include_aplic_aut=include_aplic_aut))
+    return out_all
 
 
 def build_elyon_result(
@@ -1263,15 +1349,7 @@ def process_elyon_separate_files(
         if Path(ep).suffix.lower() == ".pdf":
             parsed_ep = _extract_extrato_from_pdf(ep)
         else:
-            s_ext = _read_all_sheets(ep)
-            preferred = _find_sheet_by_keywords(s_ext, ("extrato", "lancament", "moviment"))
-            if preferred is not None:
-                parsed_ep = _extract_extrato_rows(preferred)
-            if not parsed_ep:
-                for sheet_rows in s_ext.values():
-                    parsed_ep = _extract_extrato_rows(sheet_rows)
-                    if parsed_ep:
-                        break
+            parsed_ep = _extract_extrato_from_workbook(ep)
         extrato_entries.extend(parsed_ep)
 
     if not pagos_entries and not recebidos_entries and not extrato_entries:
