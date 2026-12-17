@@ -138,8 +138,9 @@ def _recognize(image, scale: float = 1) -> list[dict]:
         if _engine is None:
             _engine = RapidOCR(params={
                 "Global.log_level": "warning",
-                "Global.max_side_len": 3000,
+                "Global.max_side_len": 2000,
                 "Global.text_score": 0.35,
+                "Global.use_cls": False,
                 "EngineConfig.onnxruntime.intra_op_num_threads": 2,
                 "EngineConfig.onnxruntime.inter_op_num_threads": 1,
             })
@@ -184,7 +185,7 @@ def _scan_pdf_page(path, index: int) -> list[dict]:
         page = document[index]
         try:
             width, height = page.get_size()
-            scale = min(250 / 72, (MAX_PIXELS / (width * height)) ** 0.5)
+            scale = min(175 / 72, (3_500_000 / (width * height)) ** 0.5)
             bitmap = page.render(scale=scale)
             try:
                 return _recognize(bitmap.to_pil(), scale)
@@ -221,6 +222,35 @@ def _needs_ocr(page, lines: list[dict], bank: bool) -> bool:
 def read_pdf_pages(path, *, bank: bool = False) -> list[DocumentPage]:
     import pdfplumber
 
+    # Fast pre-check via pypdf: vector-outlined/scanned PDFs with 0 text chars and thousands of
+    # glyph curves take 10-30s per page in pdfplumber. Skip pdfplumber completely on those pages
+    # and go straight to OCR.
+    pypdf_has_text: list[bool] | None = None
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(path)
+        pypdf_has_text = [bool((pg.extract_text() or "").strip()) for pg in reader.pages]
+    except Exception:
+        pypdf_has_text = None
+
+    if pypdf_has_text is not None and len(pypdf_has_text) > 0 and not any(pypdf_has_text):
+        pages = []
+        if len(pypdf_has_text) > MAX_SCAN_PAGES:
+            raise DocumentOcrError(f"Divida o documento em arquivos de até {MAX_SCAN_PAGES} páginas escaneadas.")
+        for index in range(len(pypdf_has_text)):
+            label = f"Página {index + 1}"
+            try:
+                lines = _scan_pdf_page(path, index)
+            except DocumentOcrError:
+                raise
+            except Exception as exc:
+                raise DocumentOcrError(f"Não foi possível processar a imagem da {label.lower()}.") from exc
+            if not lines:
+                raise DocumentOcrError(f"{label} ilegível no OCR. Envie uma digitalização mais nítida ou o arquivo original.")
+            pages.append(DocumentPage(label, lines, True))
+        return pages
+
     pages = []
     scans = 0
     digital_text_pages = 0
@@ -228,22 +258,26 @@ def read_pdf_pages(path, *, bank: bool = False) -> list[DocumentPage]:
         for index, page in enumerate(pdf.pages):
             label = f"Página {index + 1}"
             try:
-                if bank:
-                    text = page.extract_text(layout=True) or page.extract_text() or ""
-                    lines = [{"text": line} for line in text.splitlines() if line.strip()]
+                if pypdf_has_text is not None and index < len(pypdf_has_text) and not pypdf_has_text[index]:
+                    lines = []
+                    scanned = True
                 else:
-                    lines = page.extract_text_lines()
-                page_has_digital_data = any(
-                    _AMOUNT.search(line["text"]) and (not bank or _DATE.match(line["text"]))
-                    for line in lines
-                )
-                if page_has_digital_data:
-                    digital_text_pages += 1
-                # Avoid triggering heavy OCR on trailing logo/chart/blank pages of an already-digital bank PDF
-                if bank and digital_text_pages > 0 and not page.images:
-                    scanned = False
-                else:
-                    scanned = _needs_ocr(page, lines, bank)
+                    if bank:
+                        text = page.extract_text(layout=True) or page.extract_text() or ""
+                        lines = [{"text": line} for line in text.splitlines() if line.strip()]
+                    else:
+                        lines = page.extract_text_lines()
+                    page_has_digital_data = any(
+                        _AMOUNT.search(line["text"]) and (not bank or _DATE.match(line["text"]))
+                        for line in lines
+                    )
+                    if page_has_digital_data:
+                        digital_text_pages += 1
+                    # Avoid triggering heavy OCR on trailing logo/chart/blank pages of an already-digital bank PDF
+                    if bank and digital_text_pages > 0 and not page.images:
+                        scanned = False
+                    else:
+                        scanned = _needs_ocr(page, lines, bank)
                 if scanned:
                     scans += 1
                     if scans > MAX_SCAN_PAGES:

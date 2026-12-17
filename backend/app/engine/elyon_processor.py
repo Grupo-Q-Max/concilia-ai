@@ -701,6 +701,20 @@ _PT_MONTHS = {
 }
 
 
+def _pdf_quick_head_text(pdf_path: str, max_pages: int = 2) -> str:
+    """Fast text sniff via pypdf (avoids slow pdfplumber vector-curve parsing on scanned/outlined PDFs)."""
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(pdf_path)
+        parts = []
+        for page in reader.pages[:max_pages]:
+            parts.append(page.extract_text() or "")
+        return "\n".join(parts)
+    except Exception:
+        return ""
+
+
 def _extract_santander_consolidado_pdf(pdf_path: str) -> Optional[List[Dict[str, Any]]]:
     """
     Dedicated parser for Santander PJ 'EXTRATO CONSOLIDADO INTELIGENTE' PDFs:
@@ -709,6 +723,13 @@ def _extract_santander_consolidado_pdf(pdf_path: str) -> Optional[List[Dict[str,
     - Handles trailing '-' for debits, strips daily ending balance column, and skips internal ContaMax sweeps.
     Returns None if the PDF is not in this Santander layout.
     """
+    quick_norm = _norm_key(_pdf_quick_head_text(pdf_path, 2))
+    if not quick_norm or (
+        "extrato consolidado inteligente" not in quick_norm
+        and not ("data" in quick_norm and "movimentos" in quick_norm and "saldo" in quick_norm)
+    ):
+        return None
+
     import pdfplumber
 
     full_lines: List[str] = []
@@ -847,6 +868,10 @@ def _extract_itau_mensal_pdf(pdf_path: str, include_aplic_aut: bool = False) -> 
       sweeps (Apl/Res/SALDO APLIC AUT MAIS), and keeps real income like 'Rend Pago Aplic Aut Mais'.
     Returns None if the PDF is not in this Itaú monthly layout.
     """
+    quick_norm = _norm_key(_pdf_quick_head_text(pdf_path, 2))
+    if not quick_norm or "extrato mensal" not in quick_norm:
+        return None
+
     import pdfplumber
 
     full_lines: List[str] = []
