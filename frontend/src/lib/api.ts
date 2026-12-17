@@ -25,18 +25,31 @@ async function checkScanReview(response: Response) {
 }
 
 export class JobReadError extends Error {
-  constructor(public readonly status: number, section: string, detail?: string) {
+  constructor(public readonly status: number, section: string, detail?: string, reference?: string) {
     const message = `Falha ao carregar ${section} (HTTP ${status}).`;
-    super(detail ? `${message} ${detail}` : message);
+    super([message, detail, reference && `Referência ${reference}.`].filter(Boolean).join(" "));
   }
 }
 
-async function readJobSection(jobId: string, path: string, section: string) {
-  const res = await authFetch(`${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/${path}`, { cache: "no-store" });
+const JOB_SECTION_RETRY_DELAYS_MS = [250, 750, 1500];
+
+async function readJobSection(jobId: string, path: string, section: string, signal?: AbortSignal) {
+  const url = `${API_BASE}/reconciliation/${encodeURIComponent(jobId)}/${path}`;
+  const request: RequestInit = { cache: "no-store", signal };
+  let res = await authFetch(url, request);
+
+  for (const delay of JOB_SECTION_RETRY_DELAYS_MS) {
+    if (res.status !== 404 || res.headers.get("X-Concilia-Job-Status") === "expired") break;
+    await res.body?.cancel().catch(() => {});
+    await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    signal?.throwIfAborted();
+    res = await authFetch(url, request);
+  }
+
   if (!res.ok) {
     const body = res.status === 404 ? await res.json().catch(() => null) : null;
     const detail = typeof body?.detail === "string" ? body.detail.trim() : undefined;
-    throw new JobReadError(res.status, section, detail);
+    throw new JobReadError(res.status, section, detail, res.headers.get("X-Concilia-Request-ID") ?? undefined);
   }
   return res.json();
 }
@@ -175,8 +188,8 @@ export const api = {
     return res.json();
   },
 
-  async getJobs() {
-    const res = await authFetch(`${API_BASE}/jobs`, { cache: "no-store" });
+  async getJobs(signal?: AbortSignal) {
+    const res = await authFetch(`${API_BASE}/jobs`, { cache: "no-store", signal });
     if (!res.ok) {
       throw new Error(`Erro ao carregar documentos (HTTP ${res.status})`);
     }
@@ -211,8 +224,9 @@ export const api = {
   async previewImportV5(
     file: File,
     headerRow?: number,
-    signal?: AbortSignal
-  ): Promise<ImportPreviewV5> {
+    signal?: AbortSignal,
+    offerAccounts = false
+  ): Promise<ImportPreviewV5 | ImportAccountPreview> {
 
     if (!file || file.size === 0) {
       throw new Error(
@@ -229,6 +243,7 @@ export const api = {
     const form = new FormData();
 
     form.append("file", file);
+    if (offerAccounts) form.append("offer_accounts", "true");
 
     if (headerRow !== undefined) {
       form.append(
@@ -250,9 +265,14 @@ export const api = {
     const result = await readSafeResponseV5(
       res,
       "Pre-visualizacao da planilha"
-    ) as ImportPreviewV5;
+    ) as ImportPreviewV5 | ImportAccountPreview;
+
+    if ("accounts" in result && Array.isArray(result.accounts) && result.file_hash) {
+      return result;
+    }
 
     if (
+      "accounts" in result ||
       !Array.isArray(result.columns) ||
       !Array.isArray(result.sample) ||
       !result.file_hash ||
@@ -264,6 +284,17 @@ export const api = {
     }
 
     return result;
+  },
+
+  async importLedgerAccounts(file: File, fileHash: string, accountCodes: string[]) {
+    const form = new FormData();
+    form.append("file", file);
+    form.append("file_hash", fileHash);
+    accountCodes.forEach((code) => form.append("account_codes", code));
+    const response = await authFetch(`${API_BASE}/import/accounts`, { method: "POST", body: form });
+    return readSafeResponseV5(response, "Importação das contas") as Promise<{
+      jobs: { id: string; account_code: string }[];
+    }>;
   },
 
   async validateImportV5(
@@ -476,8 +507,12 @@ export const api = {
     );
   },
 
-  getSummary(jobId: string) {
-    return readJobSection(jobId, "summary?include_reconciled=true", "o resumo e as baixas");
+  getSummary(jobId: string, signal?: AbortSignal) {
+    return readJobSection(jobId, "summary?include_reconciled=true", "o resumo e as baixas", signal);
+  },
+
+  getClosingReview(jobId: string, signal?: AbortSignal) {
+    return readJobSection(jobId, "closing-review", "o fechamento da competência", signal);
   },
 
   async getTransactions(jobId: string, params?: { trans_type?: string; status?: string; search?: string }) {
@@ -489,16 +524,16 @@ export const api = {
     return res.json();
   },
 
-  getOpen(jobId: string) {
-    return readJobSection(jobId, "open", "as notas em aberto");
+  getOpen(jobId: string, signal?: AbortSignal) {
+    return readJobSection(jobId, "open", "as notas em aberto", signal);
   },
 
-  getDivergences(jobId: string) {
-    return readJobSection(jobId, "divergences", "as divergências");
+  getDivergences(jobId: string, signal?: AbortSignal) {
+    return readJobSection(jobId, "divergences", "as divergências", signal);
   },
 
-  getSupplierSummary(jobId: string) {
-    return readJobSection(jobId, "supplier-summary", "o resumo por fornecedor ou cliente");
+  getSupplierSummary(jobId: string, signal?: AbortSignal) {
+    return readJobSection(jobId, "supplier-summary", "o resumo por fornecedor ou cliente", signal);
   },
 
   // CONCILIA_V5_APPROVAL_UI_30A3C2
@@ -580,6 +615,7 @@ export async function deleteHistory(jobId?: string) {
 
 export interface OpeningPreviewV5 {
   filename: string;
+  sheet_name?: string | null;
   row_count: number;
   column_count: number;
   header_row: number;
@@ -934,6 +970,14 @@ export interface ImportPreviewV5 {
   repairs?: string[];
 }
 
+export interface ImportAccountPreview {
+  file_hash: string;
+  accounts: (
+    | { code: string; error: string }
+    | { code: string; error: null; transaction_count: number; initial_balance: string; final_balance: string }
+  )[];
+}
+
 export interface ImportValidationV5 {
   valid: boolean;
   transaction_count: number;
@@ -1247,6 +1291,7 @@ export async function processElyonBankFiles(params: {
   pagosFile?: File | null;
   recebidosFile?: File | null;
   extratoFile?: File | null;
+  extratoFiles?: File[] | null;
   bankFilter?: string | null;
 }): Promise<ElyonProcessResult> {
   const form = new FormData();
@@ -1254,6 +1299,9 @@ export async function processElyonBankFiles(params: {
   if (params.pagosFile) form.append("pagos_file", params.pagosFile);
   if (params.recebidosFile) form.append("recebidos_file", params.recebidosFile);
   if (params.extratoFile) form.append("extrato_file", params.extratoFile);
+  if (params.extratoFiles && params.extratoFiles.length > 0) {
+    params.extratoFiles.forEach((ef) => form.append("extrato_files", ef));
+  }
   if (params.bankFilter) form.append("bank_filter", params.bankFilter);
 
   const res = await authFetch(`${API_BASE}/bank/companies/elyon/process`, {
@@ -1272,11 +1320,14 @@ export async function processElyonBankFiles(params: {
   return res.json();
 }
 
-export async function exportElyonExcel(result: ElyonProcessResult): Promise<Blob> {
+export async function exportElyonExcel(
+  result: ElyonProcessResult,
+  onlyDivergences = false
+): Promise<Blob> {
   const res = await authFetch(`${API_BASE}/bank/companies/elyon/export-excel`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(result),
+    body: JSON.stringify(onlyDivergences ? { ...result, only_divergences: true } : result),
   });
   if (!res.ok) {
     const errText = await res.text();
@@ -1372,11 +1423,14 @@ export async function processAssociacoesBankFiles(
   return res.json();
 }
 
-export async function exportAssociacoesExcel(result: AssociacoesProcessResult): Promise<Blob> {
+export async function exportAssociacoesExcel(
+  result: AssociacoesProcessResult,
+  onlyDivergences = false
+): Promise<Blob> {
   const res = await authFetch(`${API_BASE}/bank/companies/associacoes/export-excel`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(result),
+    body: JSON.stringify(onlyDivergences ? { ...result, only_divergences: true } : result),
   });
   if (!res.ok) {
     const errText = await res.text();
@@ -2347,3 +2401,99 @@ export async function getActivityLogs(params?: {
 
 
 
+
+
+export interface DocCompareCompetenceSummary {
+  competence: string;
+  payment_month: string;
+  folha_count: number;
+  razao_count: number;
+  folha_total: number;
+  razao_total: number;
+  diferenca: number;
+  conciliados: number;
+  divergentes_valor: number;
+  so_folha: number;
+  so_razao: number;
+  status: "OK" | "DIVERGENTE";
+}
+
+export interface DocCompareRow {
+  competence: string;
+  status: "CONCILIADO" | "DIVERGENCIA_VALOR" | "SO_DOC_A" | "SO_DOC_B";
+  employee_folha: string;
+  employee_razao: string;
+  date_razao: string;
+  history_razao: string;
+  valor_folha: number;
+  valor_razao: number;
+  diferenca: number;
+  observacao: string;
+}
+
+export interface DocCompareResult {
+  preset: string;
+  preset_label: string;
+  doc_a_name: string;
+  doc_b_name: string;
+  doc_a_label: string;
+  doc_b_label: string;
+  summary: {
+    competences_count: number;
+    folha_count: number;
+    razao_count: number;
+    folha_total: number;
+    razao_total: number;
+    diferenca_total: number;
+    conciliados: number;
+    divergentes_valor: number;
+    so_doc_a: number;
+    so_doc_b: number;
+    total_divergencias: number;
+  };
+  competences: DocCompareCompetenceSummary[];
+  rows: DocCompareRow[];
+}
+
+export async function compareDocuments(
+  fileA: File,
+  fileB: File,
+  preset = "folha_x_razao_salarios"
+): Promise<DocCompareResult> {
+  const form = new FormData();
+  form.append("file_a", fileA);
+  form.append("file_b", fileB);
+  form.append("preset", preset);
+  const res = await authFetch(`${API_BASE}/reconciliation/compare-documents`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch { }
+    throw new Error(detail || `Erro ao comparar documentos (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function exportCompareDocumentsExcel(result: DocCompareResult): Promise<Blob> {
+  const res = await authFetch(`${API_BASE}/reconciliation/compare-documents/export-excel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(result),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch { }
+    throw new Error(detail || `Erro ao exportar comparativo (HTTP ${res.status}).`);
+  }
+  return res.blob();
+}

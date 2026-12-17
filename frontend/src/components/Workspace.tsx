@@ -13,7 +13,9 @@ import React, { useState, useEffect } from "react";
 import { Header } from "@/components/Header";
 import { isIndependentModule, Sidebar, NavTab } from "@/components/Sidebar";
 import { Dashboard } from "@/components/Dashboard";
+import ClosingReview from "@/components/ClosingReview";
 import { ExportDownloadButton } from "@/components/ExportDownloadButton";
+import type { PayrollScope } from "@/lib/payroll";
 import { api, approveOpeningV5, type Transaction, deleteHistory, extendJobRetention, sendActivityHeartbeat, AuthUser, OnlineUser, JobReadError } from "@/lib/api";
 import { Loader2, AlertCircle, FileSpreadsheet, History as HistoryIcon, Clock, CalendarPlus } from "lucide-react";
 
@@ -46,6 +48,7 @@ const BankReconciliationView = dynamic(() => import("@/components/BankReconcilia
 const BalanceSheetReconciliationView = dynamic(() => import("@/components/BalanceSheetReconciliationView"), { loading: ModuleLoading });
 const AuditDocumentsView = dynamic(() => import("@/components/AuditDocumentsView"), { loading: ModuleLoading });
 const PayrollPostingsView = dynamic(() => import("@/components/PayrollPostingsView"), { loading: ModuleLoading });
+const DocumentCompareView = dynamic(() => import("@/components/DocumentCompareView"), { loading: ModuleLoading });
 const SmartSuggestions = dynamic(() => import("@/components/SmartSuggestions"), { loading: ModuleLoading });
 
 function formatExpiryFull(iso?: string): string {
@@ -78,6 +81,8 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
   const [centralSubTab, setCentralSubTab] = useState<"composition" | "current" | "opening">("composition");
   const [jobs, setJobs] = useState<any[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [closingBankId, setClosingBankId] = useState<string>();
+  const [closingPayrollScope, setClosingPayrollScope] = useState<PayrollScope>();
 
   // Data state
   const [jobSummary, setJobSummary] = useState<any>(null);
@@ -222,17 +227,17 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
 
     try {
 
-      const snapshot = await fetchJobSnapshotV5(id).catch(async (err: unknown) => {
+      const snapshot = await fetchJobSnapshotV5(id, ticket.signal).catch(async (err: unknown) => {
         if (!isCurrent()) return null;
         if (!(err instanceof JobReadError) || err.status !== 404) throw err;
 
-        const available = await api.getJobs().catch(() => null);
+        const available = await api.getJobs(ticket.signal).catch(() => null);
         if (!isCurrent()) return null;
         if (!Array.isArray(available)) throw err;
 
         setJobs(available);
         if (available.some((job) => job.id === id)) {
-          return fetchJobSnapshotV5(id);
+          throw err;
         }
 
         const nextId = available[0]?.id ?? null;
@@ -393,7 +398,7 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
     suppliers: supplierSummary.length,
   };
 
-  const isIndependentTab = isIndependentModule(currentTab);
+  const isIndependentTab = isIndependentModule(currentTab) || currentTab === "compare";
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
@@ -566,7 +571,13 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
         {/* Left Sidebar */}
         <Sidebar
           currentTab={currentTab}
-          onSelectTab={setCurrentTab}
+          onSelectTab={(tab) => {
+            if (tab !== currentTab) {
+              setClosingBankId(undefined);
+              setClosingPayrollScope(undefined);
+            }
+            setCurrentTab(tab);
+          }}
           accountType={jobSummary?.job?.account_type || "PAYABLE"}
           mobileOpen={mobileMenuOpen}
           onCloseMobile={() => setMobileMenuOpen(false)}
@@ -578,6 +589,7 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
           {/* Módulos independentes: não dependem do Razão Geral */}
           {currentTab === "bank" && (
             <BankReconciliationView
+              initialReconciliationId={closingBankId}
               activeJobId={activeJobId || undefined}
               activeJobFilename={jobSummary?.job?.filename}
               activeJobCompanyName={jobSummary?.job?.company_name}
@@ -585,7 +597,10 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
           )}
           {currentTab === "balancete" && <BalanceSheetReconciliationView />}
           {currentTab === "auditoria" && <AuditDocumentsView />}
-          {currentTab === "payroll" && <PayrollPostingsView />}
+          {currentTab === "payroll" && <PayrollPostingsView initialScope={closingPayrollScope} />}
+          {currentTab === "compare" && (
+            <DocumentCompareView onBack={() => setCurrentTab("composition")} />
+          )}
 
           {!isIndependentTab && documentNotice && (
             <p role="status" className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
@@ -624,26 +639,65 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
               </button>
             </div>
           ) : !activeJobId ? (
-            /* Empty State */
-            <div className="h-96 flex flex-col items-center justify-center space-y-4 text-center p-8 bg-white rounded-2xl border border-slate-200 shadow-sm">
-              <FileSpreadsheet className="w-12 h-12 text-blue-500" />
-              <div>
-                <h3 className="text-base font-bold text-slate-900">Nenhum Razão Contábil Importado</h3>
-                <p className="text-xs text-slate-500 mt-1 max-w-sm">
-                  Envie o arquivo Razão.xls ou qualquer planilha de razão contábil para iniciar a conciliação automática.
-                </p>
+            /* Empty State: 2 opções lado a lado (Importar Razão Contábil | Comparativo entre Documentos) */
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 py-4">
+              <div className="min-h-[320px] flex flex-col items-center justify-center space-y-4 text-center p-8 bg-white rounded-2xl border border-slate-200 shadow-sm hover:border-blue-300 transition">
+                <div className="w-14 h-14 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center">
+                  <FileSpreadsheet className="w-8 h-8" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Importar Razão Contábil</h3>
+                  <p className="text-xs text-slate-500 mt-1 max-w-sm">
+                    Envie o arquivo Razão.xls ou qualquer planilha de razão contábil para iniciar a conciliação automática.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsUploadOpen(true)}
+                  className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-semibold shadow transition cursor-pointer"
+                >
+                  Importar Razão Contábil Agora
+                </button>
               </div>
-              <button
-                onClick={() => setIsUploadOpen(true)}
-                className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-semibold shadow transition"
-              >
-                Importar Razão Contábil Agora
-              </button>
+
+              <div className="min-h-[320px] flex flex-col items-center justify-center space-y-4 text-center p-8 bg-white rounded-2xl border border-slate-200 shadow-sm hover:border-indigo-300 transition">
+                <div className="w-14 h-14 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                  <FileSpreadsheet className="w-8 h-8" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Comparativo entre Documentos</h3>
+                  <p className="text-xs text-slate-500 mt-1 max-w-sm">
+                    Anexe dois documentos distintos para conciliação cruzada automática (ex.: Relatório de Líquidos da Folha × Razão da Conta Salários).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCurrentTab("compare")}
+                  className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold shadow transition cursor-pointer"
+                >
+                  Abrir Comparativo entre Documentos
+                </button>
+              </div>
             </div>
           ) : (
             /* Views by Tab */
             <>
-              {currentTab === "dashboard" && (
+              {currentTab === "dashboard" && (<>
+                {activeJobId && <ClosingReview key={activeJobId} jobId={activeJobId} revision={refreshRevisionV5}
+                  onLedger={(id, view) => {
+                    setActiveJobId(id);
+                    setCentralSubTab(view);
+                    setCurrentTab("composition");
+                  }}
+                  onBank={(id, ledgerId) => {
+                    setActiveJobId(ledgerId);
+                    setClosingBankId(id);
+                    setCurrentTab("bank");
+                  }}
+                  onPayroll={(scope) => {
+                    setClosingPayrollScope(scope);
+                    setCurrentTab("payroll");
+                  }} />}
                 <Dashboard
                   summary={jobSummary?.summary}
                   job={jobSummary?.job}
@@ -659,7 +713,7 @@ export default function Workspace({ currentUser, onLogout }: { currentUser: Auth
                     }
                   }}
                 />
-              )}
+              </>)}
 
               {(currentTab === "composition" || currentTab === "manual") && activeJobId && (
                 <SmartSuggestions

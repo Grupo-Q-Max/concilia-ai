@@ -459,6 +459,7 @@ def bank_company_elyon_process_endpoint(
     pagos_file: Optional[UploadFile] = File(None),
     recebidos_file: Optional[UploadFile] = File(None),
     extrato_file: Optional[UploadFile] = File(None),
+    extrato_files: Optional[List[UploadFile]] = File(None),
     bank_filter: Optional[str] = Form(None),
 ):
     """
@@ -492,9 +493,19 @@ def bank_company_elyon_process_endpoint(
 
         p_path = save_temp(pagos_file)
         r_path = save_temp(recebidos_file)
-        e_path = save_temp(extrato_file)
+        e_paths: List[str] = []
+        if extrato_file is not None and extrato_file.filename:
+            ep = save_temp(extrato_file)
+            if ep:
+                e_paths.append(ep)
+        if extrato_files:
+            for ef in extrato_files:
+                if ef is not None and ef.filename:
+                    ep = save_temp(ef)
+                    if ep:
+                        e_paths.append(ep)
 
-        if not any((p_path, r_path, e_path)):
+        if not any((p_path, r_path, e_paths)):
             raise HTTPException(
                 400,
                 "Envie a planilha unificada (.xlsm/.xlsx) ou os arquivos separados (Pagos, Recebidos e Extrato)."
@@ -502,7 +513,7 @@ def bank_company_elyon_process_endpoint(
         return process_elyon_separate_files(
             pagos_path=p_path,
             recebidos_path=r_path,
-            extrato_path=e_path,
+            extrato_paths=e_paths or None,
             bank_filter=bank_filter,
         )
     except HTTPException:
@@ -522,18 +533,26 @@ def bank_company_elyon_export_excel_endpoint(
     payload: Dict[str, Any]
 ):
     """Exporta o resultado processado da ELYON (abas Conferencia e Relatório) em Excel (.xlsx)."""
-    from app.engine.elyon_processor import export_elyon_to_excel
+    from app.engine.elyon_processor import export_elyon_to_excel, export_divergences_only_excel
 
     EXPORT_DIR.mkdir(parents=True, exist_ok=True)
     sel_bank = str(payload.get("selected_bank") or "").strip()
     bank_slug = ""
     if sel_bank and sel_bank.upper() != "ALL":
         bank_slug = "_" + re.sub(r"[^A-Za-z0-9_-]+", "_", sel_bank).strip("_")[:35]
-    out_filename = f"ELYON{bank_slug}_Relatorio_Conferencia_{uuid.uuid4().hex[:6]}.xlsx"
+    only_div = bool(payload.get("only_divergences"))
+    out_filename = (
+        f"ELYON{bank_slug}_Divergencias_{uuid.uuid4().hex[:6]}.xlsx"
+        if only_div
+        else f"ELYON{bank_slug}_Relatorio_Conferencia_{uuid.uuid4().hex[:6]}.xlsx"
+    )
     out_path = EXPORT_DIR / f"{uuid.uuid4().hex}_{out_filename}"
 
     try:
-        export_elyon_to_excel(payload, str(out_path))
+        if only_div:
+            export_divergences_only_excel(payload, str(out_path), right_label="Relatório")
+        else:
+            export_elyon_to_excel(payload, str(out_path))
         return FileResponse(
             path=str(out_path),
             background=BackgroundTask(out_path.unlink, missing_ok=True),
@@ -628,13 +647,22 @@ def bank_company_associacoes_export_excel_endpoint(
 ):
     """Exporta o resultado consolidado e transformado de Associações e Condomínio (.xlsx)."""
     from app.engine.associacoes_processor import export_associacoes_to_excel
+    from app.engine.elyon_processor import export_divergences_only_excel
 
     EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    out_filename = f"Associacoes_Condominio_Transformado_{uuid.uuid4().hex[:6]}.xlsx"
+    only_div = bool(payload.get("only_divergences"))
+    out_filename = (
+        f"Associacoes_Divergencias_{uuid.uuid4().hex[:6]}.xlsx"
+        if only_div
+        else f"Associacoes_Condominio_Transformado_{uuid.uuid4().hex[:6]}.xlsx"
+    )
     out_path = EXPORT_DIR / f"{uuid.uuid4().hex}_{out_filename}"
 
     try:
-        export_associacoes_to_excel(payload, str(out_path))
+        if only_div:
+            export_divergences_only_excel(payload, str(out_path), right_label="Transformado")
+        else:
+            export_associacoes_to_excel(payload, str(out_path))
         return FileResponse(
             path=str(out_path),
             background=BackgroundTask(out_path.unlink, missing_ok=True),
@@ -838,6 +866,73 @@ def bank_company_maria_do_bolo_export_excel_endpoint(
         )
     except Exception as exc:
         raise HTTPException(500, f"Erro ao exportar planilha da Maria do Bolo: {str(exc)}")
+
+
+# ==============================================================================
+# COMPARATIVO ENTRE DOCUMENTOS (CONCILIADOR CONTÁBIL)
+# ==============================================================================
+
+@router.post("/reconciliation/compare-documents", dependencies=[Depends(require_authenticated_user)])
+def reconciliation_compare_documents_endpoint(
+    file_a: UploadFile = File(...),
+    file_b: UploadFile = File(...),
+    preset: str = Form("folha_x_razao_salarios"),
+):
+    """Compara e concilia dois documentos contábeis distintos (ex.: Folha Líquidos × Razão Salários)."""
+    import tempfile
+    from app.engine.doc_compare_processor import compare_folha_vs_razao_salarios
+
+    allowed = (".xls", ".xlsx", ".xlsm", ".csv")
+    validate_upload_batch([file_a, file_b], allowed)
+    tmp_a = None
+    tmp_b = None
+    try:
+        suf_a = validate_uploaded_file_v5(file_a, allowed)["suffix"]
+        suf_b = validate_uploaded_file_v5(file_b, allowed)["suffix"]
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suf_a) as tfa:
+            shutil.copyfileobj(file_a.file, tfa)
+            tmp_a = tfa.name
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suf_b) as tfb:
+            shutil.copyfileobj(file_b.file, tfb)
+            tmp_b = tfb.name
+
+        return compare_folha_vs_razao_salarios(
+            tmp_a,
+            file_a.filename or "documento_a",
+            tmp_b,
+            file_b.filename or "documento_b",
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(400, f"Erro ao comparar documentos: {str(exc)}")
+    finally:
+        for tp in (tmp_a, tmp_b):
+            if tp:
+                try:
+                    os.remove(tp)
+                except OSError:
+                    pass
+
+
+@router.post("/reconciliation/compare-documents/export-excel", dependencies=[Depends(require_authenticated_user)])
+def reconciliation_compare_documents_export_excel_endpoint(payload: Dict[str, Any]):
+    """Exporta o comparativo entre documentos para Excel (.xlsx)."""
+    from app.engine.doc_compare_processor import export_doc_compare_to_excel
+
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    out_filename = f"Comparativo_Documentos_{uuid.uuid4().hex[:6]}.xlsx"
+    out_path = EXPORT_DIR / f"{uuid.uuid4().hex}_{out_filename}"
+    try:
+        export_doc_compare_to_excel(payload, str(out_path))
+        return FileResponse(
+            path=str(out_path),
+            background=BackgroundTask(out_path.unlink, missing_ok=True),
+            filename=out_filename,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"Erro ao exportar comparativo: {str(exc)}")
 
 
 # ==============================================================================

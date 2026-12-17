@@ -79,7 +79,7 @@ class BankExtractorPdfFixesTests(unittest.TestCase):
                 extract_transactions_from_pdf("scanned.pdf")
         self.assertIn("página 1 ilegível", str(ctx.exception).lower())
 
-    def test_batch_excel_export_and_divergent_items_sheet(self):
+    def test_batch_excel_export_and_separate_elyon_fee_and_divergence_sheets(self):
         import os, tempfile, openpyxl
         from app.engine.bank_extractor import convert_multiple_bank_statements_to_excel
         from app.engine.elyon_processor import export_elyon_to_excel
@@ -103,24 +103,29 @@ class BankExtractorPdfFixesTests(unittest.TestCase):
         self.assertEqual(wb_b.sheetnames, ["Resumo", "Extrato_Outubro", "Extrato_Novembro"])
         wb_b.close()
 
-        # Testa aba Itens Divergentes no Excel do ELYON
         elyon_out = os.path.join(tmp, "elyon_div.xlsx")
         export_elyon_to_excel(
             {
-                "conferencia": [{"date": "2026-10-05", "date_br": "05/10/2026", "valor_extrato": -500.0, "valor_relatorio": -300.0, "diferenca": -200.0, "status": "DIVERGENTE"}],
+                "conferencia": [{"date": "2026-10-05", "date_br": "05/10/2026", "valor_extrato": -550.0, "valor_relatorio": -300.0, "diferenca": -250.0, "status": "DIVERGENTE"}],
                 "relatorio": [{"date": "2026-10-05", "date_br": "05/10/2026", "history": "PGTO FORN A", "amount": -300.0}],
                 "extrato_items": [
                     {"date": "2026-10-05", "date_br": "05/10/2026", "history": "BOLETO FORN A", "amount": -300.0},
                     {"date": "2026-10-05", "date_br": "05/10/2026", "history": "TARIFA NAO LANCADA", "amount": -200.0},
+                    {"date": "2026-10-05", "date_br": "05/10/2026", "history": "PIX FORN B", "amount": -50.0},
                 ],
             },
             elyon_out,
         )
         wb_e = openpyxl.load_workbook(elyon_out)
-        self.assertEqual(wb_e.sheetnames, ["Conferencia", "Relatório", "Itens Divergentes"])
-        ws_div = wb_e["Itens Divergentes"]
-        self.assertEqual(ws_div["C2"].value, "TARIFA NAO LANCADA")
-        self.assertEqual(ws_div["D2"].value, -200.0)
+        self.assertEqual(wb_e.sheetnames, ["Conferencia", "Relatório", "Itens Divergentes", "Tarifas e Rendimentos"])
+        self.assertEqual(
+            list(wb_e["Itens Divergentes"].iter_rows(min_row=2, min_col=3, max_col=4, values_only=True)),
+            [("PIX FORN B", -50.0), ("Lançamentos sem par no mesmo dia", "=SUM(D2:D2)")],
+        )
+        self.assertEqual(
+            list(wb_e["Tarifas e Rendimentos"].iter_rows(min_row=2, min_col=3, max_col=4, values_only=True)),
+            [("TARIFA NAO LANCADA", -200.0), ("Lançamentos bancários prontos para contabilização", "=SUM(D2:D2)")],
+        )
         wb_e.close()
 
     def test_stone_reverse_chronological_statement_balances_and_wrapped_rows(self):

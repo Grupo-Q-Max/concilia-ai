@@ -31,6 +31,7 @@ export type NavTab =
   | "balancete"
   | "auditoria"
   | "payroll"
+  | "compare"
   | "history";
 
 export function isIndependentModule(tab?: NavTab) {
@@ -132,6 +133,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       badge: counts.suppliers,
       badgeColor: "bg-slate-100 text-slate-700",
     },
+    { id: "compare", label: "Comparativo Docs", icon: GitMerge },
     { id: "history", label: "Histórico de Arquivos", icon: History },
   ];
 

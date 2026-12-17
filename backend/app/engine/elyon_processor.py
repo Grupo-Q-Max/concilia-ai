@@ -1199,9 +1199,10 @@ def process_elyon_separate_files(
     pagos_path: Optional[str] = None,
     recebidos_path: Optional[str] = None,
     extrato_path: Optional[str] = None,
+    extrato_paths: Optional[List[str]] = None,
     bank_filter: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Processes up to 3 separate files (Pagos, Recebidos, Extrato) for ELYON."""
+    """Processes separate files (Pagos, Recebidos, and one or more Extratos) for ELYON."""
     pagos_entries: List[Dict[str, Any]] = []
     recebidos_entries: List[Dict[str, Any]] = []
     extrato_entries: List[Dict[str, Any]] = []
@@ -1216,19 +1217,29 @@ def process_elyon_separate_files(
         rows = _find_sheet_by_keywords(s_rec, ("recebid",)) or next(iter(s_rec.values()), [])
         recebidos_entries = _extract_pagos_or_recebidos(rows, "RECEBIMENTO", negate_value=False)
 
+    all_extrato_paths: List[str] = []
     if extrato_path:
-        if Path(extrato_path).suffix.lower() == ".pdf":
-            extrato_entries = _extract_extrato_from_pdf(extrato_path)
+        all_extrato_paths.append(extrato_path)
+    if extrato_paths:
+        for ep in extrato_paths:
+            if ep and ep not in all_extrato_paths:
+                all_extrato_paths.append(ep)
+
+    for ep in all_extrato_paths:
+        parsed_ep: List[Dict[str, Any]] = []
+        if Path(ep).suffix.lower() == ".pdf":
+            parsed_ep = _extract_extrato_from_pdf(ep)
         else:
-            s_ext = _read_all_sheets(extrato_path)
+            s_ext = _read_all_sheets(ep)
             preferred = _find_sheet_by_keywords(s_ext, ("extrato", "lancament", "moviment"))
             if preferred is not None:
-                extrato_entries = _extract_extrato_rows(preferred)
-            if not extrato_entries:
+                parsed_ep = _extract_extrato_rows(preferred)
+            if not parsed_ep:
                 for sheet_rows in s_ext.values():
-                    extrato_entries = _extract_extrato_rows(sheet_rows)
-                    if extrato_entries:
+                    parsed_ep = _extract_extrato_rows(sheet_rows)
+                    if parsed_ep:
                         break
+        extrato_entries.extend(parsed_ep)
 
     if not pagos_entries and not recebidos_entries and not extrato_entries:
         raise ValueError(
@@ -1408,41 +1419,258 @@ def compute_divergent_items(
     return unmatched
 
 
+_BANK_FEE_YIELD_RE = re.compile(
+    r"\b(?:TAR(?:IFA)?|TAR\/CUSTAS|CUSTAS|IOF|RENDIMENTO|REND\s+PAGO|APLIC\s+AUT|"
+    r"RES\s+APLIC|APL\s+APLIC|MANUTENCAO\s+CONTA|PACOTE\s+SERV|CESTA\s+DE\s+SERV|"
+    r"JUROS\s+S\/|ENCARGOS|ANUIDADE)\b",
+    re.IGNORECASE,
+)
+
+
+def is_bank_fee_or_yield(history: str) -> bool:
+    """Returns True when a bank statement description is a typical bank fee, tax (IOF), or yield."""
+    h = _norm_key(history or "").upper()
+    return bool(_BANK_FEE_YIELD_RE.search(h))
+
+
+def annotate_d_plus_1_matches(divergent: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Annotates remaining divergent items with `d_plus_1_note` when an exact cent match exists
+    on the opposite side within 1..3 calendar days (covering Fri->Mon business-day clearing).
+    """
+    items = [dict(it) for it in (divergent or [])]
+    used = set()
+    parsed_dates = []
+    for it in items:
+        try:
+            parsed_dates.append(dt.date.fromisoformat(str(it.get("date") or "")))
+        except Exception:
+            parsed_dates.append(None)
+
+    for i, a in enumerate(items):
+        if i in used or parsed_dates[i] is None:
+            continue
+        c_a = int(round(float(a.get("amount", 0)) * 100))
+        if c_a == 0:
+            continue
+        best_j = None
+        best_delta = 99
+        for j, b in enumerate(items):
+            if j == i or j in used or parsed_dates[j] is None:
+                continue
+            if a.get("side") == b.get("side"):
+                continue
+            c_b = int(round(float(b.get("amount", 0)) * 100))
+            if c_a != c_b:
+                continue
+            delta = abs((parsed_dates[i] - parsed_dates[j]).days)
+            if 1 <= delta <= 3 and delta < best_delta:
+                best_delta = delta
+                best_j = j
+        if best_j is not None:
+            used.add(i)
+            used.add(best_j)
+            b = items[best_j]
+            items[i]["d_plus_1_note"] = f"Possível D+1 (par em {b.get('date_br') or b.get('date')})"
+            items[best_j]["d_plus_1_note"] = f"Possível D+1 (par em {a.get('date_br') or a.get('date')})"
+    return items
+
+
 def append_divergent_items_sheet(
     wb: openpyxl.Workbook,
     extrato_items: List[Dict[str, Any]],
     relatorio_items: List[Dict[str, Any]],
     right_label: str = "Relatório",
 ) -> None:
-    """Appends an 'Itens Divergentes' worksheet listing all unmatched items side-by-side when any exist."""
-    divergent = compute_divergent_items(extrato_items, relatorio_items)
-    if not divergent:
+    """
+    Appends:
+      - 'Itens Divergentes' listing operational unmatched items (with D+1 clearing notes)
+      - 'Tarifas e Rendimentos' listing bank-only fees/IOF/yields ready for ERP posting
+    """
+    raw_divergent = compute_divergent_items(extrato_items, relatorio_items)
+    if not raw_divergent:
         return
 
-    ws = wb.create_sheet(title="Itens Divergentes")
+    bank_charges = [
+        it for it in raw_divergent
+        if it.get("side") == "SO NO EXTRATO" and is_bank_fee_or_yield(it.get("history") or "")
+    ]
+    real_divergent = annotate_d_plus_1_matches([
+        it for it in raw_divergent
+        if not (it.get("side") == "SO NO EXTRATO" and is_bank_fee_or_yield(it.get("history") or ""))
+    ])
+
     font_header = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
     font_regular = Font(name="Calibri", size=10, color="1E293B")
     font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
     font_ext = Font(name="Calibri", size=10, bold=True, color="991B1B")
     font_rel = Font(name="Calibri", size=10, bold=True, color="92400E")
+    font_d1 = Font(name="Calibri", size=10, bold=True, color="1D4ED8")
 
     fill_navy = PatternFill(start_color="991B1B", end_color="991B1B", fill_type="solid")
+    fill_teal = PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid")
     fill_ext = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
     fill_rel = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+    fill_d1 = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
     fill_total = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
     thin = Side(style="thin", color="CBD5E1")
     border_thin = Border(left=thin, right=thin, top=thin, bottom=thin)
 
-    headers = ["Data", "Origem da Divergência", "Histórico / Lançamento", "Valor (R$)"]
+    if real_divergent:
+        ws = wb.create_sheet(title="Itens Divergentes")
+        headers = ["Data", "Origem da Divergência", "Histórico / Lançamento", "Valor (R$)", "Observação"]
+        for col_i, h in enumerate(headers, start=1):
+            c = ws.cell(row=1, column=col_i, value=h)
+            c.font = font_header
+            c.fill = fill_navy
+            c.border = border_thin
+            c.alignment = Alignment(horizontal="center" if col_i in (1, 2) else ("right" if col_i == 4 else "left"), vertical="center")
+        ws.row_dimensions[1].height = 24
+
+        for idx, item in enumerate(real_divergent, start=2):
+            d_obj = dt.date.fromisoformat(item["date"])
+            c_d = ws.cell(row=idx, column=1, value=d_obj)
+            c_d.number_format = "dd/mm/yyyy"
+            c_d.alignment = Alignment(horizontal="center")
+            c_d.font = font_regular
+            c_d.border = border_thin
+
+            is_ext = item["side"] == "SO NO EXTRATO"
+            lbl = "Só no Extrato Bancário" if is_ext else f"Só no {right_label}"
+            c_s = ws.cell(row=idx, column=2, value=lbl)
+            c_s.alignment = Alignment(horizontal="center")
+            c_s.font = font_ext if is_ext else font_rel
+            c_s.fill = fill_ext if is_ext else fill_rel
+            c_s.border = border_thin
+
+            c_h = ws.cell(row=idx, column=3, value=item["history"])
+            c_h.font = font_regular
+            c_h.border = border_thin
+
+            c_v = ws.cell(row=idx, column=4, value=float(item["amount"]))
+            c_v.number_format = "#,##0.00"
+            c_v.alignment = Alignment(horizontal="right")
+            c_v.font = font_ext if is_ext else font_rel
+            c_v.border = border_thin
+
+            note = item.get("d_plus_1_note") or ""
+            c_n = ws.cell(row=idx, column=5, value=note)
+            c_n.font = font_d1 if note else font_regular
+            if note:
+                c_n.fill = fill_d1
+            c_n.border = border_thin
+
+        last_r = len(real_divergent) + 1
+        tot_r = last_r + 1
+        ws.cell(row=tot_r, column=1, value="TOTAL").alignment = Alignment(horizontal="center")
+        ws.cell(row=tot_r, column=2, value=f"{len(real_divergent)} item(ns)").alignment = Alignment(horizontal="center")
+        ws.cell(row=tot_r, column=3, value="Lançamentos sem par no mesmo dia")
+        c_sum = ws.cell(row=tot_r, column=4, value=f"=SUM(D2:D{last_r})")
+        c_sum.number_format = "#,##0.00"
+        c_sum.alignment = Alignment(horizontal="right")
+        ws.cell(row=tot_r, column=5, value="")
+        for col_i in range(1, 6):
+            cell = ws.cell(row=tot_r, column=col_i)
+            cell.font = font_bold
+            cell.fill = fill_total
+            cell.border = border_thin
+
+        ws.freeze_panes = "A2"
+        ws.column_dimensions["A"].width = 14
+        ws.column_dimensions["B"].width = 24
+        ws.column_dimensions["C"].width = 56
+        ws.column_dimensions["D"].width = 18
+        ws.column_dimensions["E"].width = 30
+
+    if bank_charges:
+        ws_bc = wb.create_sheet(title="Tarifas e Rendimentos")
+        headers_bc = ["Data", "Tipo", "Histórico (Extrato)", "Valor (R$)"]
+        for col_i, h in enumerate(headers_bc, start=1):
+            c = ws_bc.cell(row=1, column=col_i, value=h)
+            c.font = font_header
+            c.fill = fill_teal
+            c.border = border_thin
+            c.alignment = Alignment(horizontal="center" if col_i in (1, 2) else ("right" if col_i == 4 else "left"), vertical="center")
+        ws_bc.row_dimensions[1].height = 24
+
+        for idx, item in enumerate(bank_charges, start=2):
+            d_obj = dt.date.fromisoformat(item["date"])
+            c_d = ws_bc.cell(row=idx, column=1, value=d_obj)
+            c_d.number_format = "dd/mm/yyyy"
+            c_d.alignment = Alignment(horizontal="center")
+            c_d.font = font_regular
+            c_d.border = border_thin
+
+            amt = float(item["amount"])
+            tipo_lbl = "Rendimento / Aplicação" if amt > 0 else "Tarifa / Custas / IOF"
+            c_t = ws_bc.cell(row=idx, column=2, value=tipo_lbl)
+            c_t.alignment = Alignment(horizontal="center")
+            c_t.font = font_regular
+            c_t.border = border_thin
+
+            c_h = ws_bc.cell(row=idx, column=3, value=item["history"])
+            c_h.font = font_regular
+            c_h.border = border_thin
+
+            c_v = ws_bc.cell(row=idx, column=4, value=amt)
+            c_v.number_format = "#,##0.00"
+            c_v.alignment = Alignment(horizontal="right")
+            c_v.font = font_ext if amt < 0 else Font(name="Calibri", size=10, bold=True, color="166534")
+            c_v.border = border_thin
+
+        last_bc = len(bank_charges) + 1
+        tot_bc = last_bc + 1
+        ws_bc.cell(row=tot_bc, column=1, value="TOTAL").alignment = Alignment(horizontal="center")
+        ws_bc.cell(row=tot_bc, column=2, value=f"{len(bank_charges)} lançamento(s)").alignment = Alignment(horizontal="center")
+        ws_bc.cell(row=tot_bc, column=3, value="Lançamentos bancários prontos para contabilização")
+        c_sum_bc = ws_bc.cell(row=tot_bc, column=4, value=f"=SUM(D2:D{last_bc})")
+        c_sum_bc.number_format = "#,##0.00"
+        c_sum_bc.alignment = Alignment(horizontal="right")
+        for col_i in range(1, 5):
+            cell = ws_bc.cell(row=tot_bc, column=col_i)
+            cell.font = font_bold
+            cell.fill = fill_total
+            cell.border = border_thin
+
+        ws_bc.freeze_panes = "A2"
+        ws_bc.column_dimensions["A"].width = 14
+        ws_bc.column_dimensions["B"].width = 24
+        ws_bc.column_dimensions["C"].width = 56
+        ws_bc.column_dimensions["D"].width = 18
+
+
+def export_divergences_only_excel(
+    result: Dict[str, Any],
+    out_path: str,
+    right_label: str = "Transformado",
+) -> str:
+    """Exports a compact workbook containing only divergent days, Itens Divergentes (with D+1), and Tarifas e Rendimentos."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Dias Divergentes"
+
+    font_header = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    font_regular = Font(name="Calibri", size=10, color="1E293B")
+    font_bold = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    font_err = Font(name="Calibri", size=10, bold=True, color="991B1B")
+    fill_navy = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+    fill_err = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+    fill_total = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    thin = Side(style="thin", color="CBD5E1")
+    border_thin = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    headers = ["Data", "Valor Extrato", f"Valor {right_label}", "Diferença", "Status"]
     for col_i, h in enumerate(headers, start=1):
         c = ws.cell(row=1, column=col_i, value=h)
         c.font = font_header
         c.fill = fill_navy
         c.border = border_thin
-        c.alignment = Alignment(horizontal="center" if col_i in (1, 2) else ("right" if col_i == 4 else "left"), vertical="center")
+        c.alignment = Alignment(horizontal="center" if col_i in (1, 5) else "right", vertical="center")
     ws.row_dimensions[1].height = 24
 
-    for idx, item in enumerate(divergent, start=2):
+    conf_rows = [r for r in (result.get("conferencia") or []) if r.get("status") != "OK"]
+    right_key = "valor_transformado" if "valor_transformado" in (conf_rows[0] if conf_rows else {}) else "valor_relatorio"
+    for idx, item in enumerate(conf_rows, start=2):
         d_obj = dt.date.fromisoformat(item["date"])
         c_d = ws.cell(row=idx, column=1, value=d_obj)
         c_d.number_format = "dd/mm/yyyy"
@@ -1450,43 +1678,55 @@ def append_divergent_items_sheet(
         c_d.font = font_regular
         c_d.border = border_thin
 
-        is_ext = item["side"] == "SO NO EXTRATO"
-        lbl = "Só no Extrato Bancário" if is_ext else f"Só no {right_label}"
-        c_s = ws.cell(row=idx, column=2, value=lbl)
-        c_s.alignment = Alignment(horizontal="center")
-        c_s.font = font_ext if is_ext else font_rel
-        c_s.fill = fill_ext if is_ext else fill_rel
-        c_s.border = border_thin
+        c_e = ws.cell(row=idx, column=2, value=float(item.get("valor_extrato", 0)))
+        c_e.number_format = "#,##0.00"
+        c_e.font = font_regular
+        c_e.border = border_thin
 
-        c_h = ws.cell(row=idx, column=3, value=item["history"])
-        c_h.font = font_regular
-        c_h.border = border_thin
+        c_r = ws.cell(row=idx, column=3, value=float(item.get(right_key, 0)))
+        c_r.number_format = "#,##0.00"
+        c_r.font = font_regular
+        c_r.border = border_thin
 
-        c_v = ws.cell(row=idx, column=4, value=float(item["amount"]))
-        c_v.number_format = "#,##0.00"
-        c_v.alignment = Alignment(horizontal="right")
-        c_v.font = font_ext if is_ext else font_rel
-        c_v.border = border_thin
+        c_diff = ws.cell(row=idx, column=4, value=f"=B{idx}-C{idx}")
+        c_diff.number_format = "#,##0.00"
+        c_diff.font = font_err
+        c_diff.fill = fill_err
+        c_diff.border = border_thin
 
-    last_r = len(divergent) + 1
-    tot_r = last_r + 1
-    ws.cell(row=tot_r, column=1, value="TOTAL").alignment = Alignment(horizontal="center")
-    ws.cell(row=tot_r, column=2, value=f"{len(divergent)} item(ns)").alignment = Alignment(horizontal="center")
-    ws.cell(row=tot_r, column=3, value="Lançamentos sem par no mesmo dia")
-    c_sum = ws.cell(row=tot_r, column=4, value=f"=SUM(D2:D{last_r})")
-    c_sum.number_format = "#,##0.00"
-    c_sum.alignment = Alignment(horizontal="right")
-    for col_i in range(1, 5):
-        cell = ws.cell(row=tot_r, column=col_i)
-        cell.font = font_bold
-        cell.fill = fill_total
-        cell.border = border_thin
+        c_st = ws.cell(row=idx, column=5, value=item.get("status") or "DIVERGENTE")
+        c_st.alignment = Alignment(horizontal="center")
+        c_st.font = font_err
+        c_st.fill = fill_err
+        c_st.border = border_thin
+
+    if conf_rows:
+        last_r = len(conf_rows) + 1
+        tot_r = last_r + 1
+        ws.cell(row=tot_r, column=1, value="TOTAL").alignment = Alignment(horizontal="center")
+        ws.cell(row=tot_r, column=2, value=f"=SUM(B2:B{last_r})").number_format = "#,##0.00"
+        ws.cell(row=tot_r, column=3, value=f"=SUM(C2:C{last_r})").number_format = "#,##0.00"
+        ws.cell(row=tot_r, column=4, value=f"=SUM(D2:D{last_r})").number_format = "#,##0.00"
+        ws.cell(row=tot_r, column=5, value=f"{len(conf_rows)} dia(s)").alignment = Alignment(horizontal="center")
+        for col_i in range(1, 6):
+            cell = ws.cell(row=tot_r, column=col_i)
+            cell.font = font_bold
+            cell.fill = fill_total
+            cell.border = border_thin
+    else:
+        ws.cell(row=2, column=1, value="Nenhuma divergência encontrada — todos os dias estão OK!").font = Font(name="Calibri", size=10, bold=True, color="166534")
 
     ws.freeze_panes = "A2"
     ws.column_dimensions["A"].width = 14
-    ws.column_dimensions["B"].width = 24
-    ws.column_dimensions["C"].width = 56
+    ws.column_dimensions["B"].width = 20
+    ws.column_dimensions["C"].width = 22
     ws.column_dimensions["D"].width = 18
+    ws.column_dimensions["E"].width = 18
+
+    right_items = result.get("transformado") if "transformado" in result else (result.get("relatorio") or [])
+    append_divergent_items_sheet(wb, result.get("extrato_items") or [], right_items, right_label=right_label)
+    wb.save(out_path)
+    return out_path
 
 
 def export_elyon_to_excel(result: Dict[str, Any], out_path: str) -> str:
