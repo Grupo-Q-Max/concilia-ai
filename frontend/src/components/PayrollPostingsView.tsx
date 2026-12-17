@@ -3,8 +3,8 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { FileSpreadsheet, Loader2 } from "lucide-react";
 import {
-  payrollRequest, type PayrollAccounts, type PayrollAssignment, type PayrollDepartmentReport,
-  type PayrollReport, type PayrollReportType,
+  downloadPayrollSheet, payrollPost, payrollRequest, type PayrollAccounts, type PayrollAssignment,
+  type PayrollDepartmentReport, type PayrollReport, type PayrollReportType, type PayrollScope,
 } from "@/lib/payroll";
 
 const money = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
@@ -61,13 +61,21 @@ function PayrollFileInput({ label, disabled, onSelect }: {
   );
 }
 
-export default function PayrollPostingsView() {
+export default function PayrollPostingsView({ initialScope }: { initialScope?: PayrollScope } = {}) {
   const [roster, setRoster] = useState<File | null>(null);
   const [files, setFiles] = useState<Partial<Record<PayrollReportType, File | null>>>({});
   const [checks, setChecks] = useState<ReportChecks>({});
   const [assignments, setAssignments] = useState<PayrollAssignment>({});
-  const [busy, setBusy] = useState<"check" | "summarize" | null>(null);
+  const [busy, setBusy] = useState<"check" | "summarize" | "departments" | null>(null);
+  const [scope, setScope] = useState<PayrollScope>(initialScope ?? { cnpj: "", competence: "" });
+  const [reuseDepartments, setReuseDepartments] = useState(true);
+  const [notice, setNotice] = useState("");
+  const [actionError, setActionError] = useState("");
   const activeRequest = useRef<AbortController | null>(null);
+  const cnpjDigits = scope.cnpj.replace(/[.\/\s-]/g, "");
+  const scopeValid = /^\d{14}$/.test(cnpjDigits) && !/^(\d)\1+$/.test(cnpjDigits)
+    && /^\d{4}-(0[1-9]|1[0-2])$/.test(scope.competence);
+  const scopeIncomplete = !!(scope.cnpj || scope.competence) && !scopeValid;
 
   const selected = reportSlots.flatMap((slot) => {
     const file = files[slot.type];
@@ -100,6 +108,7 @@ export default function PayrollPostingsView() {
     }
   }
   const pending = Array.from(rows.values()).sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+  const filled = pending.filter((row) => row.registration && assignments[row.key]?.trim());
 
   useEffect(() => () => activeRequest.current?.abort(), []);
 
@@ -107,6 +116,14 @@ export default function PayrollPostingsView() {
     setRoster(file);
     setChecks({});
     setAssignments({});
+  }
+
+  function changeScope(field: keyof PayrollScope, value: string) {
+    setScope((current) => ({ ...current, [field]: value }));
+    setChecks({});
+    setAssignments({});
+    setNotice("");
+    setActionError("");
   }
 
   function selectReport(type: PayrollReportType, file: File | null) {
@@ -122,16 +139,17 @@ export default function PayrollPostingsView() {
   }
 
   async function process(task: "check" | "summarize") {
-    if (!roster || activeRequest.current) return;
+    if (scopeIncomplete || activeRequest.current) return;
     const request = new AbortController();
     activeRequest.current = request;
     setBusy(task);
+    const options = { scope: scopeValid ? scope : undefined, reuseDepartments, signal: request.signal };
     try {
       for (const { type, file } of task === "check" ? unread : ready) {
         let review = checks[type]?.review;
         try {
           if (!review) {
-            const response = await payrollRequest(type, "preview", file, roster, {}, { signal: request.signal });
+            const response = await payrollRequest(type, "preview", file, roster, {}, options);
             review = await response.json() as PayrollReport;
           }
           const byEmployee = reportAssignments(review, assignments);
@@ -139,7 +157,7 @@ export default function PayrollPostingsView() {
           if (!review.pending.length) {
             summary = { report: review, assignments: byEmployee };
           } else if (Object.keys(byEmployee).length === review.pending.length) {
-            const response = await payrollRequest(type, "preview", file, roster, byEmployee, { signal: request.signal });
+            const response = await payrollRequest(type, "preview", file, roster, byEmployee, options);
             const report = await response.json() as PayrollReport;
             if (report.pending.length > 0) throw new Error("Confira os departamentos antes de gerar o resumo.");
             summary = { report, assignments: byEmployee };
@@ -158,13 +176,77 @@ export default function PayrollPostingsView() {
     }
   }
 
+  async function departmentAction(action: "download" | "upload" | "confirm", file?: File) {
+    if (activeRequest.current) return;
+    const request = new AbortController();
+    activeRequest.current = request;
+    setBusy("departments");
+    setNotice("");
+    setActionError("");
+    try {
+      if (action === "download") {
+        const response = await payrollPost("departments/sheet", pending.map(({ key, name, registration }) => ({
+          key, name, registration, department: assignments[key] ?? "",
+        })), request.signal);
+        const workbook = await response.blob();
+        if (!request.signal.aborted) downloadPayrollSheet(workbook, "departamentos_pendentes.xlsx");
+      } else if (action === "upload" && file) {
+        const form = new FormData();
+        form.append("sheet", file);
+        const response = await payrollPost("departments/sheet/import", form, request.signal);
+        const { assignments: imported } = await response.json() as { assignments: PayrollAssignment };
+        const entries = Object.entries(imported);
+        if (!entries.length) throw new Error("Preencha ao menos um departamento na planilha.");
+        if (entries.some(([key]) => !rows.has(key))) throw new Error("A planilha tem vínculos de outra conferência. Baixe a planilha desta lista.");
+        if (!request.signal.aborted) {
+          setAssignments((current) => ({ ...current, ...imported }));
+          setNotice(`${entries.length} departamento(s) preenchido(s) pela planilha.`);
+        }
+      } else if (action === "confirm" && scopeValid && filled.length) {
+        const response = await payrollPost("departments/confirm", {
+          ...scope, rows: filled.map(({ key, name, registration }) => ({ name, registration, department: assignments[key] })),
+        }, request.signal);
+        const { saved } = await response.json();
+        if (!request.signal.aborted) setNotice(`${saved} vínculo(s) confirmado(s) para esta competência e as seguintes.`);
+      }
+    } catch (failure) {
+      if (!request.signal.aborted) setActionError(failure instanceof Error ? failure.message : "Não foi possível atualizar os departamentos.");
+    } finally {
+      activeRequest.current = null;
+      if (!request.signal.aborted) setBusy(null);
+    }
+  }
+
   return (
     <section className="mx-auto max-w-7xl space-y-5">
       <header>
         <h1 className="text-2xl font-bold text-slate-900">Lançamentos Folha</h1>
-        <p className="mt-1 text-sm text-slate-600">Anexe o relatório de departamentos uma vez e complete os vínculos em uma lista para todos os arquivos.</p>
+        <p className="mt-1 text-sm text-slate-600">Preencha o CNPJ e a competência para usar vínculos confirmados e registrar a conferência no fechamento.</p>
       </header>
       <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+        <div className="grid max-w-2xl gap-4 sm:grid-cols-2">
+          <label className="grid gap-1 text-sm font-semibold text-slate-800">
+            CNPJ da folha
+            <input className={inputClass} inputMode="numeric" maxLength={18} value={scope.cnpj} disabled={!!busy}
+              onChange={(event) => changeScope("cnpj", event.target.value)} />
+          </label>
+          <label className="grid gap-1 text-sm font-semibold text-slate-800">
+            Competência da folha
+            <input type="month" className={inputClass} value={scope.competence} disabled={!!busy}
+              onChange={(event) => changeScope("competence", event.target.value)} />
+          </label>
+        </div>
+        {scopeIncomplete && <p className="text-sm text-amber-800">Informe os 14 dígitos do CNPJ e a competência.</p>}
+        {scopeValid && <label className="flex items-center gap-2 text-sm text-slate-800">
+          <input type="checkbox" checked={reuseDepartments} disabled={!!busy} onChange={(event) => {
+            setReuseDepartments(event.target.checked);
+            setChecks({});
+            setAssignments({});
+            setNotice("");
+            setActionError("");
+          }} />
+          Usar os departamentos já confirmados para este CNPJ
+        </label>}
         <div className="grid gap-4 sm:grid-cols-2">
           {reportSlots.map(({ label, type }) => (
             <div key={type} className={type !== "movements" ? "sm:col-start-1" : undefined}>
@@ -173,10 +255,10 @@ export default function PayrollPostingsView() {
             </div>
           ))}
           <div className="sm:col-start-2 sm:row-start-1">
-            <PayrollFileInput label="Relatório de departamentos" disabled={!!busy} onSelect={selectRoster} />
+            <PayrollFileInput label="Relatório de departamentos (opcional)" disabled={!!busy} onSelect={selectRoster} />
           </div>
         </div>
-        <button type="button" onClick={() => void process("check")} disabled={!roster || !unread.length || !!busy}
+        <button type="button" onClick={() => void process("check")} disabled={scopeIncomplete || !unread.length || !!busy}
           className={`${buttonClass} bg-blue-700 text-white hover:bg-blue-800`}>
           {busy === "check" && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
           {busy === "check" ? "Conferindo…" : "Conferir departamentos"}
@@ -185,16 +267,34 @@ export default function PayrollPostingsView() {
       {pending.length > 0 && (
         <PayrollDepartmentEditor rows={pending} departments={Array.from(departments)} assignments={assignments}
           busy={!!busy} onAssign={assignDepartment}>
-          <button type="button" onClick={() => void process("summarize")} disabled={!ready.length || !!busy}
-            className={`${buttonClass} bg-blue-700 text-white hover:bg-blue-800`}>
-            {busy === "summarize" ? "Gerando resumos…" : "Gerar resumos"}
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={() => void departmentAction("download")} disabled={!!busy} className={`${buttonClass} border border-slate-300`}>
+              Baixar planilha de revisão
+            </button>
+            <label className={`${buttonClass} cursor-pointer border border-slate-300 focus-within:ring-2 focus-within:ring-blue-600`}>
+              Importar planilha preenchida
+              <input type="file" className="sr-only" accept=".xlsx" disabled={!!busy} onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) void departmentAction("upload", file);
+                event.target.value = "";
+              }} />
+            </label>
+            {scopeValid && <button type="button" onClick={() => void departmentAction("confirm")} disabled={!filled.length || !!busy}
+              className={`${buttonClass} border border-slate-300`}>Confirmar {filled.length} vínculo(s) para reutilizar</button>}
+            <button type="button" onClick={() => void process("summarize")} disabled={!ready.length || !!busy}
+              className={`${buttonClass} bg-blue-700 text-white hover:bg-blue-800`}>
+              {busy === "summarize" ? "Gerando resumos…" : "Gerar resumos"}
+            </button>
+          </div>
+          {scopeValid && pending.some((row) => !row.registration) && <p className="text-sm text-slate-600">Os vínculos reutilizáveis precisam de matrícula.</p>}
+          {notice && <p role="status" className="text-sm text-emerald-800">{notice}</p>}
+          {actionError && <p role="alert" className="text-sm text-rose-800">{actionError}</p>}
         </PayrollDepartmentEditor>
       )}
-      {roster && selected.map(({ type, label, file }) => {
+      {selected.map(({ type, label, file }) => {
         const summary = currentSummary(checks[type], assignments);
         return summary && <PayrollReportOutput key={type} label={label} file={file} roster={roster}
-          reportType={type} summary={summary} />;
+          reportType={type} summary={summary} scope={scopeValid ? scope : undefined} reuseDepartments={reuseDepartments} />;
       })}
     </section>
   );
@@ -274,12 +374,14 @@ function PayrollDepartmentEditor({ rows, departments, assignments, busy, onAssig
   );
 }
 
-function PayrollReportOutput({ label, file, roster, reportType, summary }: {
+function PayrollReportOutput({ label, file, roster, reportType, summary, scope, reuseDepartments }: {
   label: string;
   file: File;
-  roster: File;
+  roster: File | null;
   reportType: PayrollReportType;
   summary: ReportSummary;
+  scope?: PayrollScope;
+  reuseDepartments: boolean;
 }) {
   const { report, assignments } = summary;
   const [accounts, setAccounts] = useState<PayrollAccounts>({});
@@ -298,18 +400,14 @@ function PayrollReportOutput({ label, file, roster, reportType, summary }: {
     try {
       const response = await payrollRequest(reportType, "export", file, roster, assignments, {
         accounts: reportType === "movements" ? accounts : undefined,
+        scope,
+        reuseDepartments,
         signal: request.signal,
       });
       const workbook = await response.blob();
       if (request.signal.aborted) return;
-      const url = URL.createObjectURL(workbook);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1] ?? "lancamentos_folha.xlsx";
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const filename = response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1] ?? "lancamentos_folha.xlsx";
+      downloadPayrollSheet(workbook, filename);
     } catch (failure) {
       if (!request.signal.aborted) {
         setError(failure instanceof Error ? failure.message : "Não foi possível exportar o relatório.");

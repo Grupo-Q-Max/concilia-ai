@@ -823,6 +823,8 @@ def _reconcile_ledger(job_id, raw_transactions, account_type, settings):
             "job_id": job_id,
             "row_index": t.get("row_index", i),
             "source_entity": t.get("source_entity"),
+            "source_filename": t.get("source_filename"),
+            "source_row": t.get("source_row"),
             "trans_date": t["trans_date"],
             "history": t["history"],
             "trans_type": t["trans_type"], # CREDIT (Invoice if Payable, Payment if Receivable)

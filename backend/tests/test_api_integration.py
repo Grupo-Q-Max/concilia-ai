@@ -46,6 +46,19 @@ class TestApiIntegration(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertIsInstance(res.json(), list)
 
+    def test_missing_ledger_section_has_private_diagnostic_reference(self):
+        job_id = "missing-fixture-ledger"
+        with self.assertLogs("uvicorn.error", level="WARNING") as logs:
+            response = self.client.get(
+                f"/api/reconciliation/{job_id}/divergences", headers=auth_headers(self.admin)
+            )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.headers["X-Concilia-Job-Status"], "missing")
+        reference = response.headers["X-Concilia-Request-ID"]
+        self.assertRegex(reference, r"^[a-f0-9]{32}$")
+        self.assertIn(f"section=divergences reason=missing reference={reference}", logs.output[0])
+        self.assertNotIn(job_id, logs.output[0])
+
     def test_strict_per_user_job_isolation(self):
         from app.database import get_connection
         import uuid

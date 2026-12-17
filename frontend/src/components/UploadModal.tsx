@@ -23,6 +23,7 @@ import {
 
 import {
   api,
+  type ImportAccountPreview,
   type ImportFieldV5,
   type ImportMappingV5,
   type ImportPreviewV5,
@@ -85,6 +86,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
   const [preview, setPreview] =
     useState<ImportPreviewV5 | null>(null);
+  const [accountPreview, setAccountPreview] = useState<ImportAccountPreview | null>(null);
+  const [selectedAccounts, setSelectedAccounts] = useState<string[]>([]);
 
   const [mapping, setMapping] =
     useState<ImportMappingV5>({});
@@ -144,6 +147,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       setFiles([]);
       setStep(0);
       setPreview(null);
+      setAccountPreview(null);
+      setSelectedAccounts([]);
       setMapping({});
       setHeaderRow(1);
       setValidation(null);
@@ -197,6 +202,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
     setFiles([]);
     setPreview(null);
+    setAccountPreview(null);
+    setSelectedAccounts([]);
     setValidation(null);
     setMapping({});
     setStep(0);
@@ -255,7 +262,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       const result = await api.previewImportV5(
         file,
         customHeader,
-        controller.signal
+        controller.signal,
+        files.length === 1 && !continuation
       );
 
       if (controller.signal.aborted) return;
@@ -263,6 +271,12 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       finishProgress();
       await new Promise(r => setTimeout(r, 200));
 
+      if ("accounts" in result) {
+        setAccountPreview(result);
+        setSelectedAccounts(result.accounts.filter((account) => account.error === null).map((account) => account.code));
+        setStep(1);
+        return;
+      }
       setPreview(result);
       setHeaderRow(result.header_row + 1);
 
@@ -457,6 +471,31 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     }
   };
 
+  const confirmAccounts = async () => {
+    if (!file || !accountPreview || !selectedAccounts.length || locked.current) return;
+    locked.current = true;
+    setError("");
+    startProgress([
+      { at: 10, label: "Conferindo os saldos das contas selecionadas..." },
+      { at: 55, label: "Conciliando as contas separadamente..." },
+    ]);
+    let firstJobId: string | undefined;
+    try {
+      const { jobs } = await api.importLedgerAccounts(file, accountPreview.file_hash, selectedAccounts);
+      firstJobId = jobs[0]?.id;
+      if (!firstJobId) throw new Error("Nenhuma conta foi retornada pela importação.");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Não foi possível importar as contas.");
+    } finally {
+      locked.current = false;
+      resetProgress();
+    }
+    if (firstJobId) {
+      onClose();
+      onUploadSuccess(firstJobId);
+    }
+  };
+
   if (!isOpen) return null;
 
   const approved =
@@ -510,9 +549,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
           {[
             "Selecionar arquivo",
-            "Mapear colunas",
+            accountPreview ? "Selecionar contas" : "Mapear colunas",
             "Validar e importar"
-          ].map((label, index) => (
+          ].slice(0, accountPreview ? 2 : 3).map((label, index) => (
 
             <div key={label}>
 
@@ -642,7 +681,46 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
           )}
 
-          {step === 1 && preview && (
+          {step === 1 && accountPreview && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-bold text-slate-900">Contas da planilha</h3>
+                <div className="flex gap-3 text-sm font-semibold text-blue-800">
+                  <button type="button" disabled={!!busy} onClick={() => setSelectedAccounts(accountPreview.accounts.filter((account) => !account.error).map((account) => account.code))}>Selecionar válidas</button>
+                  <button type="button" disabled={!!busy} onClick={() => setSelectedAccounts([])}>Limpar seleção</button>
+                </div>
+              </div>
+              <p className="text-sm text-slate-600">{selectedAccounts.length} de {accountPreview.accounts.length} selecionadas. Cada conta terá seu próprio Razão.</p>
+              <div className="max-h-[45vh] overflow-auto rounded-xl border border-slate-200">
+                <table className="w-full text-left text-sm [&_th]:p-2 [&_td]:p-2">
+                  <thead className="sticky top-0 bg-slate-100"><tr><th>Conta</th><th>Lançamentos</th><th>Saldo inicial</th><th>Saldo final</th><th>Validação</th></tr></thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {accountPreview.accounts.map((account) => {
+                      const valid = "transaction_count" in account;
+                      return (
+                        <tr key={account.code}>
+                          <td>
+                            <label className="flex items-center gap-2 whitespace-nowrap">
+                              <input type="checkbox" checked={selectedAccounts.includes(account.code)} disabled={!valid || !!busy}
+                                onChange={(event) => setSelectedAccounts((current) => event.target.checked
+                                  ? [...current, account.code] : current.filter((code) => code !== account.code))} />
+                              {account.code}
+                            </label>
+                          </td>
+                          <td>{valid ? account.transaction_count : "—"}</td>
+                          <td className="whitespace-nowrap">{valid ? balance(account.initial_balance) : "—"}</td>
+                          <td className="whitespace-nowrap">{valid ? balance(account.final_balance) : "—"}</td>
+                          <td className={valid ? "text-emerald-700" : "text-rose-800"}>{valid ? (account.transaction_count ? "Saldo validado" : "Sem movimento") : account.error}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {step === 1 && preview && !accountPreview && (
 
             <>
 
@@ -997,6 +1075,10 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 close();
               } else {
                 setValidation(null);
+                if (accountPreview) {
+                  setAccountPreview(null);
+                  setSelectedAccounts([]);
+                }
                 setError("");
                 setStep(step - 1);
               }
@@ -1033,6 +1115,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               <ArrowRight className="w-4 h-4" />
             </button>
 
+          ) : accountPreview ? (
+            <button className={primary} disabled={!selectedAccounts.length} onClick={confirmAccounts}>
+              <ShieldCheck className="w-4 h-4" />
+              Importar {selectedAccounts.length} {selectedAccounts.length === 1 ? "conta" : "contas"}
+            </button>
           ) : step === 1 ? (
 
             <button

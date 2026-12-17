@@ -5,29 +5,36 @@ import { api } from "@/lib/api";
 export interface RefreshTicketV5 {
     jobId: string;
     revision: number;
+    signal: AbortSignal;
 }
 
 export function createRefreshCenterV5() {
 
     let activeJob: string | null = null;
     let revision = 0;
+    let controller: AbortController | null = null;
 
     return {
 
         begin(jobId: string): RefreshTicketV5 {
 
+            controller?.abort();
+            controller = new AbortController();
             activeJob = jobId;
             revision += 1;
 
             return {
                 jobId,
-                revision
+                revision,
+                signal: controller.signal
             };
 
         },
 
         invalidate() {
 
+            controller?.abort();
+            controller = null;
             activeJob = null;
             revision += 1;
 
@@ -47,7 +54,8 @@ export function createRefreshCenterV5() {
 }
 
 export async function fetchJobSnapshotV5(
-    jobId: string
+    jobId: string,
+    signal?: AbortSignal
 ) {
 
     const [
@@ -57,10 +65,10 @@ export async function fetchJobSnapshotV5(
         suppliers
     ] = await Promise.all([
 
-        api.getSummary(jobId),
-        api.getOpen(jobId),
-        api.getDivergences(jobId),
-        api.getSupplierSummary(jobId)
+        api.getSummary(jobId, signal),
+        api.getOpen(jobId, signal),
+        api.getDivergences(jobId, signal),
+        api.getSupplierSummary(jobId, signal)
 
     ]);
 

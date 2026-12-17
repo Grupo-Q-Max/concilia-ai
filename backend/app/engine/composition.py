@@ -8,7 +8,51 @@ def money(v):
     )
 
 
-def composition(job, transactions, opening=None):
+def composition_sources(result, transactions, default_filename=None):
+    visible_ids = {row["transaction_id"] for row in result["rows"] if row.get("transaction_id")}
+    source_ids = visible_ids.copy()
+    for detail in result["payment_details"]:
+        invoice_id = detail["invoice_trans_id"]
+        payment_id = detail["payment_trans_id"]
+        if invoice_id in visible_ids or payment_id in visible_ids:
+            source_ids.update((invoice_id, payment_id))
+
+    sources = {}
+    for row in transactions:
+        if row["id"] not in source_ids:
+            continue
+        sources[row["id"]] = {
+            "origin": "RAZAO",
+            "filename": row.get("source_filename") or default_filename,
+            "row_numbers": [row["source_row"]] if row.get("source_row") else [],
+            "date": row["trans_date"],
+            "history": row["history"],
+            "nf": row.get("extracted_nf"),
+            "supplier": row.get("extracted_supplier"),
+            "direction": row["trans_type"],
+            "amount": row["amount"],
+            "reported_balance": row.get("reported_balance"),
+        }
+    for row in result["opening_rows"]:
+        entry_id = f'OPENING:{row["opening_index"]}'
+        if entry_id not in source_ids:
+            continue
+        source = row.get("opening_source") or {}
+        sources[entry_id] = {
+            "origin": "SALDO_ANTERIOR",
+            "filename": source.get("filename"),
+            "sheet": source.get("sheet"),
+            "row_numbers": source.get("row_numbers", []),
+            "date": row.get("trans_date"),
+            "history": row.get("history"),
+            "nf": row.get("extracted_nf"),
+            "supplier": row.get("extracted_supplier"),
+            "amount": row["original"],
+        }
+    return sources
+
+
+def composition(job, transactions, opening=None, *, verified_no_movements=False):
 
     rows = []
 
@@ -203,7 +247,7 @@ def composition(job, transactions, opening=None):
         "total": str(total),
         "reported": str(reported),
         "difference": str(total - reported),
-        "valid": total == reported and bool(transactions),
+        "valid": total == reported and (bool(transactions) or verified_no_movements),
         "opening_attached": opening is not None,
         "opening_difference": str(opening_difference),
         "opening_complete": (

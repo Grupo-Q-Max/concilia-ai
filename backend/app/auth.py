@@ -139,11 +139,13 @@ def require_admin(authorization: Optional[str] = Header(None)) -> Dict[str, Any]
 def assert_job_owner(conn, job_id: str, user: Dict[str, Any]):
     row = conn.execute("SELECT id, user_id, expires_at FROM jobs WHERE id = ?", (job_id,)).fetchone()
     if not row:
-        raise HTTPException(404, "Documento não encontrado.")
+        raise HTTPException(404, "Documento não encontrado.", headers={"X-Concilia-Job-Status": "missing"})
     if row["user_id"] != user["id"]:
         raise HTTPException(403, "Acesso negado: este documento pertence a outro usuário.")
     from app.retention import is_expired
 
     if is_expired(row["expires_at"]):
-        raise HTTPException(404, "O prazo de retenção deste documento expirou.")
+        raise HTTPException(
+            404, "O prazo de retenção deste documento expirou.", headers={"X-Concilia-Job-Status": "expired"}
+        )
     return row

@@ -346,25 +346,92 @@ def find_header_row(df: pd.DataFrame) -> Tuple[int, Dict[str, int]]:
     )
 
 
+_ACCOUNT_LABEL = re.compile(r"^Conta\s*:\s*(.*)$", re.IGNORECASE)
+_ACCOUNT_CODE = re.compile(r"^\d+(?:\.\d+)+\b")
+_SHORT_ACCOUNT_CODE = re.compile(r"^\d+\b")
+
+
+def ledger_account_markers(df: pd.DataFrame) -> list[tuple[int, str]]:
+    markers = []
+    for index, row in enumerate(df.itertuples(index=False, name=None)):
+        cells = [str(cell).strip() for cell in row if pd.notna(cell) and str(cell).strip()]
+        label = _ACCOUNT_LABEL.match(cells[0]) if cells else None
+        if not label:
+            continue
+        fields = [label[1], *cells[1:]]
+        codes = [match[0] for field in fields if (match := _ACCOUNT_CODE.match(field))]
+        code = max(codes, key=lambda value: value.count("."), default="")
+        if not code:
+            code = next((match[0] for field in fields if (match := _SHORT_ACCOUNT_CODE.match(field))), "")
+        if code:
+            markers.append((index, code))
+    return markers
+
+
+def single_ledger_account_code(df: pd.DataFrame) -> str:
+    codes = {code for _, code in ledger_account_markers(df)}
+    if len(codes) > 1:
+        raise ValueError(
+            "A planilha contém mais de uma conta contábil. "
+            "Selecione as contas na prévia de importação para conciliá-las separadamente."
+        )
+    return next(iter(codes), "")
+
+
+def ledger_account_frames(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    from collections import defaultdict
+
+    markers = ledger_account_markers(df)
+    if not markers:
+        return {}
+    preamble = df.iloc[:markers[0][0]]
+    if len({code for _, code in markers}) == 1:
+        return {markers[0][1]: df}
+
+    company_ids = set()
+    for row in df.itertuples(index=False, name=None):
+        cells = " ".join(str(cell).strip() for cell in row if pd.notna(cell))
+        if re.match(r"(?i)^(?:Empresa|C\.?N\.?P\.?J\.?)\s*:", cells):
+            company_ids.update(re.sub(r"\D", "", item) for item in re.findall(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b|\b\d{14}\b", cells))
+    if len(company_ids) > 1:
+        raise ValueError("O arquivo reúne Razões de mais de um CNPJ. Envie uma empresa por vez.")
+
+    sections = defaultdict(list)
+    for (start, code), (end, _) in zip(markers, [*markers[1:], (len(df), "")]):
+        sections[code].append(df.iloc[start:end])
+    return {code: pd.concat([preamble, *parts]) for code, parts in sections.items()}
+
+
 def parse_accounting_ledger(
     file_path: str,
     *,
     header_row=None,
-    column_mapping=None
+    column_mapping=None,
+    source_account: str | None = None,
 ) -> Dict[str, Any]:
     """
     Comprehensive parser for Razão Contábil.
     Uses universal multi-engine reader to support any Excel, HTML, XML, CSV layout.
     """
     df = universal_read_spreadsheet(file_path)
+    if source_account is not None:
+        df = ledger_account_frames(df).get(source_account)
+        if df is None:
+            raise ValueError("A conta selecionada não foi encontrada no arquivo de origem.")
+    return parse_ledger_dataframe(df, header_row=header_row, column_mapping=column_mapping,
+                                  allow_zero_movements=source_account is not None)
+
+
+def parse_ledger_dataframe(df, *, header_row=None, column_mapping=None, allow_zero_movements=False):
+    source_rows = list(df.index)
     from app.engine.auto_repair import auto_repair_ledger_dataframe
-    df, repairs_applied = auto_repair_ledger_dataframe(df)
+    df, repairs_applied = auto_repair_ledger_dataframe(df, keep_source_index=True)
 
     # 1. Extract Metadata from Top Rows
     company_name = ""
     cnpj = ""
     period = ""
-    account_code = ""
+    account_code = single_ledger_account_code(df)
     initial_balance = Decimal('0.00')
     raw_initial_balance_str = ""
     has_explicit_initial_balance = False
@@ -413,11 +480,6 @@ def parse_accounting_ledger(
         if m_per and not period:
             period = m_per.group(1).strip()
             
-        # Account
-        m_acc = re.search(r'(?i)(?:Conta)[:\s]+([\d\.]+)', row_text)
-        if m_acc and not account_code:
-            account_code = m_acc.group(1).strip()
-            
         # Initial Balance
         if 'SALDO ANTERIOR' in row_text.upper():
             has_explicit_initial_balance = True
@@ -435,22 +497,6 @@ def parse_accounting_ledger(
         maxsplit=1,
         flags=re.IGNORECASE
     )[0].strip()
-
-    for i in range(min(header_idx + 5, len(df))):
-        cells = [
-            str(x).strip()
-            for x in df.iloc[i].values
-            if pd.notna(x)
-        ]
-
-        text = " ".join(cells)
-
-        if re.search(r"\bConta\s*:", text, re.I):
-            match = re.search(
-                r"\b\d+(?:\.\d+){2,}\b", text
-            )
-            if match:
-                account_code = match.group(0)
 
     # 2. Extract Transactions
     transactions = []
@@ -530,6 +576,7 @@ def parse_accounting_ledger(
         
         transactions.append({
             "row_index": row_idx,
+            "source_row": int(source_rows[int(df.index[row_idx])]) + 1,
             "trans_date": clean_date,
             "history": hist_str,
             "trans_type": trans_type,
@@ -549,7 +596,14 @@ def parse_accounting_ledger(
         final_reported_balance = initial_balance + total_creds - total_debs
 
     # CONCILIA_EMPTY_GUARD_V2
-    if not transactions:
+    verified_no_movements = False
+    if not transactions and allow_zero_movements:
+        totals = [row for row in df_values if any(str(cell).strip().upper() == "TOTAL DA CONTA:" for cell in row)]
+        verified_no_movements = bool(
+            totals and has_explicit_initial_balance and re.search(r"[0-9]", raw_initial_balance_str)
+            and all(re.fullmatch(r"[+-]?0+(?:[.,]0+)?", str(row[col]).strip()) for row in totals for col in (deb_col, cred_col))
+        )
+    if not transactions and not verified_no_movements:
         raise ValueError(
             "Nenhum lancamento contabil reconhecido. "
             "A importacao nao pode ser validada."
@@ -579,6 +633,7 @@ def parse_accounting_ledger(
             "account_code": account_code or ("1.1.20.100.000 (Clientes)" if context["account_type"] == "RECEIVABLE" else "2.1.30.100.000 (Fornecedores)"),
             "initial_balance": initial_balance,
             "has_explicit_initial_balance": has_explicit_initial_balance,
+            "verified_no_movements": verified_no_movements,
             "final_reported_balance": final_reported_balance,
             "account_type": context["account_type"],
             "account_nature": context["account_nature"],

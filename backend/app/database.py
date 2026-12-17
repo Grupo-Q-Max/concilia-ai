@@ -60,6 +60,31 @@ def _ensure_schema_unlocked(conn):
 
     # 2. Jobs table
     conn.execute("""
+        CREATE TABLE IF NOT EXISTS payroll_department_assignments (
+            user_id VARCHAR(255) NOT NULL,
+            cnpj CHAR(14) NOT NULL,
+            employee_key CHAR(64) NOT NULL,
+            competence CHAR(7) NOT NULL,
+            department VARCHAR(160) NOT NULL,
+            PRIMARY KEY (user_id, cnpj, employee_key, competence),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS payroll_closing_reviews (
+            user_id VARCHAR(255) NOT NULL,
+            cnpj CHAR(14) NOT NULL,
+            competence CHAR(7) NOT NULL,
+            report_type VARCHAR(32) NOT NULL,
+            employee_count INT NOT NULL,
+            pending_count INT NOT NULL,
+            reviewed_at VARCHAR(100) NOT NULL,
+            PRIMARY KEY (user_id, cnpj, competence, report_type),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+    """)
+
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS jobs (
             id VARCHAR(255) PRIMARY KEY,
             filename VARCHAR(255) NOT NULL,
@@ -268,6 +293,8 @@ def _ensure_schema_unlocked(conn):
         ("bank_reconciliations", "expires_at", "VARCHAR(100)"),
         ("bank_reconciliations", "extensions_count", "INT NOT NULL DEFAULT 0"),
         ("transactions", "source_entity", "VARCHAR(14)"),
+        ("transactions", "source_filename", "VARCHAR(255)"),
+        ("transactions", "source_row", "INT"),
     )
     indexes = (
         ("idx_jobs_user_created", "jobs(user_id, created_at)"),

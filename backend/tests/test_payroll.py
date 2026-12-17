@@ -42,6 +42,58 @@ def employer_charges_workbook():
 
 
 class TestPayroll(TestCase):
+    def test_pending_sheet_and_registry_reuse_by_company_user_and_month(self):
+        movements = workbook([
+            ["Matrícula", "Nome", "Valor calculado", "Tipo"],
+            ["12 - Evento padrão"],
+            [2, "Funcionário B", "40,00", "P"],
+        ])
+        files = {"movements": ("movimentos.xlsx", movements)}
+        client = self.enterContext(TestClient(app))
+        headers = auth_headers(create_test_user())
+        scope = {"cnpj": "10.001.000/0001-00", "competence": "2026-10"}
+
+        def preview(fields, *, auth=headers, extra_files=None):
+            result = client.post("/api/payroll/preview", files={**files, **(extra_files or {})}, headers=auth, data=fields)
+            self.assertEqual(result.status_code, 200, result.text)
+            return result.json()
+
+        pending, = preview(scope)["pending"]
+        row = {"key": "fixture-key", "name": pending["name"], "registration": pending["registration"]}
+        response = client.post("/api/payroll/departments/sheet", headers=headers, json=[row])
+        self.assertEqual(response.status_code, 200, response.text)
+        book = load_workbook(BytesIO(response.content))
+        sheet = book["Departamentos pendentes"]
+        self.assertEqual(sheet["C2"].value, "2")
+        sheet["D2"] = "Atendimento"
+        with BytesIO() as output:
+            book.save(output)
+            imported = client.post("/api/payroll/departments/sheet/import", headers=headers, files={"sheet": ("revisao.xlsx", output.getvalue())})
+        self.assertEqual(imported.status_code, 200, imported.text)
+        self.assertEqual(imported.json(), {"assignments": {"fixture-key": "Atendimento"}})
+        sheet["D2"] = "=1+1"
+        with BytesIO() as output:
+            book.save(output)
+            rejected = client.post("/api/payroll/departments/sheet/import", headers=headers, files={"sheet": ("revisao.xlsx", output.getvalue())})
+        book.close()
+        self.assertEqual(rejected.status_code, 422)
+
+        confirmation = client.post("/api/payroll/departments/confirm", headers=headers, json={
+            **scope, "rows": [{**row, "department": "Atendimento"}],
+        })
+        self.assertEqual(confirmation.status_code, 200, confirmation.text)
+        self.assertEqual(confirmation.json(), {"saved": 1})
+        november = {**scope, "competence": "2026-11"}
+        self.assertEqual(preview(november)["summary"][0]["department"], "Atendimento")
+        self.assertTrue(preview({**november, "reuse_departments": "false"})["pending"])
+        self.assertTrue(preview({**scope, "competence": "2026-09"})["pending"])
+        self.assertTrue(preview({**november, "cnpj": "10.001.000/0002-00"})["pending"])
+        self.assertTrue(preview(november, auth=auth_headers(create_test_user()))["pending"])
+        roster = ("setores.xlsx", workbook([["Matrícula", "DPTO"], [2, "Operações"]]))
+        self.assertEqual(preview(november, extra_files={"roster": roster})["summary"][0]["department"], "Operações")
+        other_name = workbook([["Matrícula", "Nome", "Valor calculado", "Tipo"], ["12 - Evento padrão"], [2, "Novo funcionário", "40,00", "P"]])
+        self.assertTrue(preview(november, extra_files={"movements": ("movimentos.xlsx", other_name)})["pending"])
+
     def test_preview_dpto_review_and_excel(self):
         movements = workbook([
             ["Código", None, "Nome", None, "Valor calculado", None, "Tipo", None, "Unidade"],

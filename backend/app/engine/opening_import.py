@@ -9,6 +9,10 @@ from app.engine.parser import universal_read_spreadsheet, parse_currency
 from app.engine.extractor import clean_supplier_name, extract_transaction_info, extract_fallback_number
 
 
+SIGNED_BALANCE_HEADERS = {"saldo assinado", "saldo contabil d+/c-", "residual d+/c-"}
+EXPORTED_COMPOSITION_SHEETS = ("composicao", "composicao do saldo", "composicao anterior")
+
+
 def norm(v):
     return ''.join(c for c in unicodedata.normalize('NFKD', str(v or '').strip().lower()) if not unicodedata.combining(c))
 
@@ -65,7 +69,7 @@ def detect_column_mapping(norm_cells):
     has_amount = any(c in ('valor', 'debito', 'credito', 'saldo', 'total', 'debito/valor', 'saldo anterior',
                            'valor nominal', 'formula', 'saldo em aberto', 'valor em aberto', 'creditos a pagar',
                            'debitos a receber', 'pagamento', 'pagamentos', 'recebimento', 'recebimentos',
-                           'pagamentos ou recebimentos') for c in norm_cells)
+                           'pagamentos ou recebimentos') or c in SIGNED_BALANCE_HEADERS for c in norm_cells)
 
     if (has_date and has_hist) or (has_date and has_doc_or_nf) or (has_date and has_amount) or (has_hist and has_amount) or (has_doc_or_nf and has_amount):
         m = {'type': 'table'}
@@ -88,12 +92,16 @@ def detect_column_mapping(norm_cells):
                 m['settlement'] = idx
             elif c in ('saldo em aberto', 'valor em aberto') and 'open_amount' not in m:
                 m['open_amount'] = idx
+            elif c in SIGNED_BALANCE_HEADERS and 'signed_amount' not in m:
+                m['signed_amount'] = idx
             elif c in ('valor', 'debito/valor', 'saldo', 'saldo anterior', 'valor nominal', 'formula') and 'value' not in m:
                 m['value'] = idx
-            elif c in ('fornecedor', 'razao social', 'nome') and 'supplier' not in m:
+            elif c in ('fornecedor', 'cliente', 'razao social', 'nome') and 'supplier' not in m:
                 m['supplier'] = idx
             elif c in ('natureza', 'd/c', 'dc') and 'nature' not in m:
                 m['nature'] = idx
+            elif c == 'origem' and 'origin' not in m:
+                m['origin'] = idx
         return m
 
     return None
@@ -199,33 +207,59 @@ def _net_opening_movements(rows):
         if not opened or not settled:
             continue
         title = next(item for item in items if Decimal(item["open_amount"]))
+        source = {
+            **title["opening_source"],
+            "row_numbers": [number for item in items for number in item["opening_source"]["row_numbers"]],
+        }
         replacements[indices[0]] = {**title, "open_amount": str(opened), "settlement_amount": str(settled),
-                                    "value": str(sum(Decimal(item["value"]) for item in items))}
+                                    "value": str(sum(Decimal(item["value"]) for item in items)), "opening_source": source}
         consumed.update(indices[1:])
     return [replacements.get(i, row) for i, row in enumerate(rows) if i not in consumed]
 
 
-def read_opening(path, initial=None, column_mapping=None, header_row=None, account_type="PAYABLE"):
-    dfs = []
+def _read_opening_sheets(path, *, preview=False):
+    dfs = {}
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             with pd.ExcelFile(path) as excel_file:
-                for sname in excel_file.sheet_names:
+                workbook_order = excel_file.sheet_names
+                sheets_by_name = {norm(name): name for name in workbook_order}
+                composition_sheets = [
+                    sheets_by_name[name] for name in EXPORTED_COMPOSITION_SHEETS if name in sheets_by_name
+                ]
+                sheet_names = composition_sheets if preview else dict.fromkeys(
+                    composition_sheets + workbook_order
+                )
+                for sheet_name in sheet_names:
                     try:
-                        sheet_df = pd.read_excel(excel_file, sheet_name=sname, header=None).dropna(how='all').dropna(axis=1, how='all')
-                        if not sheet_df.empty and len(sheet_df) >= 1:
-                            dfs.append((sname, sheet_df))
+                        df = pd.read_excel(excel_file, sheet_name=sheet_name, header=None)
                     except Exception:
-                        pass
+                        continue
+                    df = df.dropna(how='all').dropna(axis=1, how='all')
+                    if df.empty:
+                        continue
+                    if sheet_name in composition_sheets:
+                        header = detect_column_mapping([norm(cell) for cell in df.iloc[0]]) or {}
+                        if {"date", "history", "signed_amount"} <= header.keys():
+                            return [(sheet_name, df)]
+                    if not preview:
+                        dfs[sheet_name] = df
     except Exception:
         pass
 
-    if not dfs:
-        base_df = universal_read_spreadsheet(path).dropna(how='all').dropna(axis=1, how='all')
-        if base_df.empty:
-            raise ValueError('Planilha vazia.')
-        dfs.append(('default', base_df))
+    if dfs:
+        # Preserve the workbook order when there is no recognized composition to prefer.
+        return [(name, dfs[name]) for name in workbook_order if name in dfs]
+
+    base_df = universal_read_spreadsheet(path).dropna(how='all').dropna(axis=1, how='all')
+    if base_df.empty:
+        raise ValueError('Planilha vazia.')
+    return [(None, base_df)]
+
+
+def read_opening(path, initial=None, column_mapping=None, header_row=None, account_type="PAYABLE"):
+    dfs = _read_opening_sheets(path)
 
     best_rows = []
     explicit_opening = bool(column_mapping and "open_amount" in column_mapping)
@@ -241,6 +275,14 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
                 if v is not None and str(v).strip() != '' and str(v).isdigit():
                     current_map[k] = int(v)
             start_row = header_row if (header_row is not None and header_row > 0) else 0
+            if 0 < start_row <= len(df):
+                header = detect_column_mapping([norm(cell) for cell in df.iloc[start_row - 1]]) or {}
+                if 'signed_amount' in header and current_map.get('open_amount') == header['signed_amount']:
+                    current_map['signed_amount'] = current_map.pop('open_amount')
+                if 'signed_amount' in current_map and 'origin' in header:
+                    current_map['origin'] = header['origin']
+            if 'signed_amount' in current_map and 'settlement' in current_map:
+                raise ValueError("O saldo assinado já considera as baixas. Deixe o campo de pagamentos ou recebimentos em branco.")
             # Guard: prevent mapping a running balance ("saldo") column as "settlement" (baixas),
             # which would subtract the accumulated balance from every row and invert/zero out titles.
             if explicit_opening and 'settlement' in current_map and start_row > 0 and start_row - 1 < len(df):
@@ -274,6 +316,7 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
                 continue
 
             cmap = current_map
+            source = {"sheet": sheet_name, "row_numbers": [int(row.name) + 1]}
 
             if cmap['type'] == 'template_5':
                 raw_sup = cells[cmap['supplier']] if cmap.get('supplier', -1) < len(cells) else ''
@@ -299,7 +342,8 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
                     'trans_date': date_str,
                     'history': 'Composicao anterior importada',
                     'document_number': str(raw_nf),
-                    'value': str(sign * val)
+                    'value': str(sign * val),
+                    'opening_source': source,
                 })
 
             elif cmap['type'] in ('table', 'simple_4'):
@@ -316,8 +360,9 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
                 raw_cred = cells[cmap['credit']] if cmap.get('credit') is not None and cmap['credit'] < len(cells) else ''
                 raw_open = cells[cmap['open_amount']] if cmap.get('open_amount') is not None and cmap['open_amount'] < len(cells) else ''
                 raw_settlement = cells[cmap['settlement']] if cmap.get('settlement') is not None and cmap['settlement'] < len(cells) else ''
+                raw_signed = cells[cmap['signed_amount']] if cmap.get('signed_amount') is not None and cmap['signed_amount'] < len(cells) else ''
 
-                if not any((raw_hist, raw_val, raw_deb, raw_cred, raw_open, raw_settlement)):
+                if not any((raw_hist, raw_val, raw_deb, raw_cred, raw_open, raw_settlement, raw_signed)):
                     continue
 
                 d_norm = norm(raw_date)
@@ -332,7 +377,16 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
                 sign = 0
                 final_val = Decimal('0.00')
 
-                if explicit_opening:
+                if 'signed_amount' in cmap:
+                    origin = norm(cells[cmap['origin']]) if cmap.get('origin') is not None and cmap['origin'] < len(cells) else ''
+                    if origin in ('saldo anterior', 'saldo anterior nao detalhado'):
+                        continue
+                    signed_amount = parse_currency(raw_signed)
+                    if not signed_amount:
+                        continue
+                    final_val = abs(signed_amount)
+                    sign = -1 if signed_amount < 0 else 1
+                elif explicit_opening:
                     opened = abs(parse_currency(raw_open))
                     settled = abs(parse_currency(raw_settlement))
                     if not opened and not settled:
@@ -409,9 +463,10 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
                     'trans_date': date_str,
                     'history': str(raw_hist),
                     'document_number': str(raw_doc or raw_nf or ''),
-                    'value': str(sign * final_val)
+                    'value': str(sign * final_val),
+                    'opening_source': source,
                 }
-                if explicit_opening:
+                if explicit_opening and 'signed_amount' not in cmap:
                     item.update(open_amount=str(opened), settlement_amount=str(settled))
                 rows.append(item)
 
@@ -421,13 +476,11 @@ def read_opening(path, initial=None, column_mapping=None, header_row=None, accou
     if not best_rows:
         raise ValueError('Nenhum lancamento valido encontrado na planilha complementar.')
 
-    return _net_opening_movements(best_rows) if explicit_opening else best_rows
+    return _net_opening_movements(best_rows) if 'open_amount' in best_rows[0] else best_rows
 
 
 def inspect_opening_spreadsheet(path, custom_header_row=None):
-    base_df = universal_read_spreadsheet(path).dropna(how='all').dropna(axis=1, how='all')
-    if base_df.empty:
-        raise ValueError('Planilha vazia.')
+    (sheet_name, base_df), = _read_opening_sheets(path, preview=True)
 
     num_rows, num_cols = base_df.shape
 
@@ -464,7 +517,7 @@ def inspect_opening_spreadsheet(path, custom_header_row=None):
 
     mapping = {}
     for key in ('date', 'value', 'history', 'doc', 'nf', 'supplier', 'debit', 'credit', 'nature', 'amount',
-                'open_amount', 'settlement', 'nf_supplier'):
+                'open_amount', 'settlement', 'nf_supplier', 'signed_amount'):
         if key in detected and detected[key] is not None:
             mapping[key] = detected[key]
 
@@ -475,6 +528,7 @@ def inspect_opening_spreadsheet(path, custom_header_row=None):
         sample_rows.append(row_vals)
 
     return {
+        'sheet_name': sheet_name,
         'row_count': num_rows,
         'column_count': num_cols,
         'header_row': header_row_idx + 1 if header_row_idx >= 0 else 0,
@@ -490,14 +544,15 @@ def validate_opening_spreadsheet(path, header_row, column_mapping, job_initial_b
         raise ValueError('Nenhum lançamento válido encontrado com o mapeamento informado.')
 
     initial_dec = Decimal(str(job_initial_balance or 0))
-    explicit_opening = bool(column_mapping and "open_amount" in column_mapping)
-    if explicit_opening:
+    if column_mapping and ("open_amount" in column_mapping or "signed_amount" in column_mapping):
         total_amount = sum(Decimal(row['value']) for row in rows)
         difference = abs(initial_dec - total_amount)
-        totals = {
-            "open_amount_total": str(sum(Decimal(row['open_amount']) for row in rows).quantize(Decimal('0.01'))),
-            "settlement_total": str(sum(Decimal(row['settlement_amount']) for row in rows).quantize(Decimal('0.01'))),
-        }
+        totals = {}
+        if 'open_amount' in rows[0]:
+            totals = {
+                "open_amount_total": str(sum(Decimal(row['open_amount']) for row in rows).quantize(Decimal('0.01'))),
+                "settlement_total": str(sum(Decimal(row['settlement_amount']) for row in rows).quantize(Decimal('0.01'))),
+            }
     else:
         total_amount = sum(abs(Decimal(row['value'])) for row in rows)
         initial_dec = abs(initial_dec)

@@ -46,7 +46,7 @@ def clean_cell_value(val: Any) -> Any:
     return s
 
 
-def sanitize_dataframe(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
+def sanitize_dataframe(df: pd.DataFrame, *, keep_source_index: bool = False) -> Tuple[pd.DataFrame, List[str]]:
     """
     Cleans raw DataFrame loaded from Excel or CSV:
     - Replaces formula errors with None
@@ -58,6 +58,8 @@ def sanitize_dataframe(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
 
     # Apply cell cleaner
     cleaned_df = df.map(clean_cell_value)
+    if keep_source_index:
+        cleaned_df.index = range(len(cleaned_df))
 
     # Drop entirely empty rows and columns
     cleaned_df = cleaned_df.dropna(how="all").dropna(axis=1, how="all")
@@ -67,14 +69,17 @@ def sanitize_dataframe(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
             f"Removidas linhas e colunas vazias ({initial_shape[0]}x{initial_shape[1]} -> {cleaned_df.shape[0]}x{cleaned_df.shape[1]})."
         )
 
-    cleaned_df = cleaned_df.reset_index(drop=True)
+    if not keep_source_index:
+        cleaned_df = cleaned_df.reset_index(drop=True)
     cleaned_df.columns = range(cleaned_df.shape[1])
     return cleaned_df, repairs
 
 
 def auto_repair_ledger_dataframe(
     df: pd.DataFrame,
-    initial_balance: Decimal = Decimal("0.00")
+    initial_balance: Decimal = Decimal("0.00"),
+    *,
+    keep_source_index: bool = False,
 ) -> Tuple[pd.DataFrame, List[str]]:
     """
     Analyzes an accounting ledger DataFrame and repairs:
@@ -83,7 +88,7 @@ def auto_repair_ledger_dataframe(
     - Ambiguous or non-standard headers
     - Corrupt or negative debits/credits
     """
-    df, repairs = sanitize_dataframe(df)
+    df, repairs = sanitize_dataframe(df, keep_source_index=keep_source_index)
     if df.empty or df.shape[0] < 2:
         return df, repairs
 

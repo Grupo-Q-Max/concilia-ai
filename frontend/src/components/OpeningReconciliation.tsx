@@ -466,7 +466,7 @@ export default function OpeningReconciliation({
           </div>
           <div>
             <h4 className="font-bold text-slate-800 text-base">
-              Anexar Planilha de Saldo Anterior ({counterpartyLabel}s)
+              Anexar Planilha de Saldo Anterior ({isReceivable ? "Clientes" : "Fornecedores"})
             </h4>
             <p className="text-xs text-slate-500 max-w-lg mx-auto mt-1">
               Envie a planilha de títulos anteriores (.xls, .xlsx, .csv). O sistema fará o cruzamento inteligente com os {paymentLabel.toLowerCase()}s do razão atual e listará as baixas para aprovação.

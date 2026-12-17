@@ -27,6 +27,8 @@
 **/*.pdf
 backend/data
 backend/tests
+frontend/test-results
+frontend/playwright-report
 data
 output
 scratch

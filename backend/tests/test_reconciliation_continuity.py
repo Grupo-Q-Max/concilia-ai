@@ -8,7 +8,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 
 from app.database import get_connection, init_db
 from app.engine.bank_reconciler import run_bank_reconciliation
@@ -66,6 +66,52 @@ class ReconciliationContinuityTests(TestCase):
         response = self.client.get(f"/api/reconciliation/{job}/{suffix}", headers=self.headers)
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
+
+    def test_composition_source_uses_physical_rows_and_links_both_account_types(self):
+        for account, receivable in (("2.1.30.100.000", False), ("1.1.2.01.000001", True)):
+            with self.subTest(account=account):
+                workbook = Workbook()
+                sheet = workbook.active
+                sheet.append(["Empresa: Fixture CNPJ 10.001.000/0001-00"])
+                sheet.append([f"Conta: {account}"])
+                sheet.append(["Período: 01/10/2026 - 28/10/2026"])
+                sheet.append([None, "SALDO ANTERIOR", None, None, 0])
+                sheet.append(["Data", "Histórico", "Débito", "Crédito", "Saldo"])
+                sheet.append(["01/10/2026", "NOTA FISCAL 70001 ALFA", 90 if receivable else None,
+                              None if receivable else 90, 90 if receivable else -90])
+                sheet.append([None] * 5)
+                sheet.append(["03/10/2026", "MOVIMENTO OUTRO NOME", None if receivable else 40,
+                              40 if receivable else None, 50 if receivable else -50])
+                source_file = io.BytesIO()
+                workbook.save(source_file)
+                workbook.close()
+                uploaded = self.client.post("/api/upload", headers=self.headers, files={
+                    "file": ("razão.xlsx", source_file.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+                })
+                self.assertEqual(uploaded.status_code, 200, uploaded.text)
+                job = uploaded.json()["job_id"]
+                invoice, = self.get(job, "open")
+                payment, = self.get(job, "divergences")["unmapped_debits"]
+                matched = self.client.post(f"/api/reconciliation/{job}/manual-match", headers=self.headers, json={
+                    "invoice_trans_id": invoice["id"],
+                    "payment_trans_id": payment["id"],
+                    "expected_invoice_remaining": invoice["remaining_amount"],
+                    "expected_payment_remaining": payment["remaining_amount"],
+                    "notes": "Comprovante da baixa parcial",
+                    "confirm_review": True,
+                })
+                self.assertEqual(matched.status_code, 200, matched.text)
+                summary = self.get(job, "summary?include_reconciled=true")["summary"]
+                visible, = summary["composition_v3"]["rows"]
+                self.assertEqual(visible["transaction_id"], invoice["id"])
+                self.assertEqual(visible["remaining_amount"], "50.00")
+                allocation, = summary["composition_v3"]["payment_details"]
+                self.assertEqual(allocation["payment_trans_id"], payment["id"])
+                self.assertEqual(allocation["reconciled_amount"], "40.00")
+                sources = summary["composition_sources"]
+                self.assertEqual(sources[invoice["id"]]["row_numbers"], [6])
+                self.assertEqual(sources[payment["id"]]["row_numbers"], [8])
+                self.assertEqual(sources[payment["id"]]["filename"], "razão.xlsx")
 
     def test_composition_export_preserves_detailed_opening_and_confirmed_payments(self):
         response = self.upload("outubro.csv", source("10", "-150,00", [
@@ -136,6 +182,42 @@ class ReconciliationContinuityTests(TestCase):
         self.assertEqual(payments[1][payments[0].index("Valor desta baixa")], 90)
         self.assertIn("Comprovante 459 conferido", payments[1])
 
+        next_ledger = self.upload("novembro.csv", source("11", "-150,00", [
+            ["02/11/2026", "NOTA FISCAL 80001 FORNECEDOR BETA", "", "10,00", "-160,00"],
+        ]))
+        self.assertEqual(next_ledger.status_code, 200, next_ledger.text)
+        opening_url = f"/api/reconciliation/{next_ledger.json()['job_id']}/opening"
+        for export_path, sheet_name in (
+            ("export/tab/composition", "Composicao"),
+            ("export/excel", "Composicao do saldo"),
+            ("export/tab/opening-suggestions", "Composicao anterior"),
+        ):
+            with self.subTest(sheet=sheet_name):
+                report = export if sheet_name == "Composicao" else self.client.get(
+                    f"/api/reconciliation/{job}/{export_path}", headers=self.headers
+                )
+                self.assertEqual(report.status_code, 200, report.text[:200])
+                opening_file = {"file": ("composicao.xlsx", report.content, report.headers["content-type"])}
+                preview = self.client.post(f"{opening_url}/preview", headers=self.headers, files=opening_file)
+                self.assertEqual(preview.status_code, 200, preview.text)
+                self.assertEqual(preview.json()["sheet_name"], sheet_name)
+                detected = preview.json()["mapping"]
+                mapping = json.dumps({
+                    **{key: detected[key] for key in ("date", "history", "nf", "supplier")},
+                    "open_amount": detected["signed_amount"],
+                })
+                header = str(preview.json()["header_row"])
+                validated = self.client.post(f"{opening_url}/validate", headers=self.headers, files=opening_file, data={
+                    "header_row": header, "mapping_json": mapping,
+                })
+                self.assertEqual(validated.status_code, 200, validated.text)
+                self.assertEqual(validated.json()["difference"], "0.00")
+                attached = self.client.post(opening_url, headers=self.headers, files=opening_file, data={
+                    "header_row": header, "column_mapping": mapping,
+                })
+                self.assertEqual(attached.status_code, 200, attached.text)
+                self.assertEqual(attached.json()["count"], 150)
+
     def test_receivable_suggestion_with_low_evidence_requires_individual_confirmation(self):
         ledger = source("10", "0,00", [
             ["01/10/2026", "NOTA FISCAL 70001 CLIENTE ALFA", "90,00", "", "90,00"],
@@ -192,6 +274,11 @@ class ReconciliationContinuityTests(TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         job_id = response.json()["job_id"]
         self.assertEqual(self.get(job_id, "summary")["job"]["final_reported_balance"], "-85.00")
+        summary = self.get(job_id, "summary?include_reconciled=true")["summary"]
+        self.assertEqual(
+            {item["filename"]: item["row_numbers"] for item in summary["composition_sources"].values()},
+            {"outubro.csv": [6], "novembro.csv": [6]},
+        )
         response = self.client.post(f"/api/reconciliation/{job_id}/reprocess", headers=self.headers)
         self.assertEqual(response.status_code, 200, response.text)
         tab = self.client.get(f"/api/reconciliation/{job_id}/export/tab/dashboard", headers=self.headers)
@@ -229,18 +316,11 @@ class ReconciliationContinuityTests(TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         job = response.json()["job_id"]
         self.assertEqual(self.get(job, "summary?include_reconciled=true")["reconciled"], [])
-        conn = get_connection()
-        with conn:
-            conn.execute("INSERT INTO opening_compositions (job_id, payload) VALUES (?, ?)", (
-                job, json.dumps([{
-                    "trans_date": "14/09/2026",
-                    "history": "NF 42182 ALFA CONSULTORIA",
-                    "extracted_nf": "42182",
-                    "extracted_supplier": "ALFA CONSULTORIA",
-                    "value": "-50.00",
-                }]),
-            ))
-        conn.close()
+        opening_file = "Data;Histórico;Valor\n14/09/2026;NF 42182 ALFA CONSULTORIA;50,00\n".encode("utf-8-sig")
+        attached = self.client.post(f"/api/reconciliation/{job}/opening", headers=self.headers, files={
+            "file": ("saldo-anterior.csv", opening_file, "text/csv"),
+        })
+        self.assertEqual(attached.status_code, 200, attached.text)
         previous = self.get(job, "divergences")
         invoice = self.get(job, "open")[0]
         payment = next(item for item in previous["unmapped_debits"] if Decimal(item["amount"]) == 30)
@@ -267,6 +347,10 @@ class ReconciliationContinuityTests(TestCase):
         })
         self.assertEqual(smart_match.status_code, 200, smart_match.text)
         self.assertEqual(self.get(job, "divergences")["opening_pending"][0]["remaining_amount"], "40.00")
+        sources = self.get(job, "summary?include_reconciled=true")["summary"]["composition_sources"]
+        self.assertEqual(sources["OPENING:0"]["filename"], "saldo-anterior.csv")
+        self.assertEqual(sources["OPENING:0"]["row_numbers"], [2])
+        self.assertEqual(sources[suggestion["payment_trans_id"]]["row_numbers"], [8])
 
         november = source("11", "-110,00", [
             ["05/11/2026", "PAGAMENTO SEM REFERENCIA PARA REVISAO", "25,00", "", "-85,00"],
@@ -334,9 +418,13 @@ class ReconciliationContinuityTests(TestCase):
         self.assertEqual(continued.status_code, 200, continued.text)
         reprocessed = self.client.post(f"/api/reconciliation/{job}/reprocess", headers=self.headers)
         self.assertEqual(reprocessed.status_code, 200, reprocessed.text)
-        summary = self.get(job, "summary")
+        summary = self.get(job, "summary?include_reconciled=true")
         self.assertEqual(Decimal(summary["job"]["final_reported_balance"]), Decimal("-85"))
         self.assertEqual([m["month"] for m in summary["monthly_evolution"]], ["2026-10", "2026-11"])
+        self.assertEqual(
+            {item["filename"]: item["row_numbers"] for item in summary["summary"]["composition_sources"].values()},
+            {"primeiro.csv": [6], "segundo.csv": [6]},
+        )
 
     def test_pdf_form_can_enable_and_disable_grouping(self):
         from reportlab.pdfgen import canvas

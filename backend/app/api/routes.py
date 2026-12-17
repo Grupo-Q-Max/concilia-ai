@@ -30,7 +30,7 @@ from app.engine.reconciler import run_reconciliation
 from app.engine.exporter import export_reconciliation_excel, export_reconciliation_pdf
 from app.schemas import JobSummaryResponse, ManualMatchRequest
 
-from app.engine.composition import composition, money
+from app.engine.composition import composition, composition_sources, money
 
 
 def lock_reconciliation_job(conn, job_id):
@@ -44,9 +44,10 @@ def lock_reconciliation_job(conn, job_id):
 
 
 # CONCILIA_V5_PAYMENT_DETAILS
-def payment_details(transactions, reconciliations):
+def payment_details(transactions, reconciliations, account_type):
     lookup = {t["id"]: t for t in transactions}
     details = []
+    invoice_type, payment_type = ("DEBIT", "CREDIT") if account_type == "RECEIVABLE" else ("CREDIT", "DEBIT")
 
     for r in reconciliations:
         if r.get("status") != "CONFIRMED":
@@ -58,7 +59,7 @@ def payment_details(transactions, reconciliations):
         if not inv or not pay:
             continue
 
-        if inv["trans_type"] != "CREDIT" or pay["trans_type"] != "DEBIT":
+        if inv["trans_type"] != invoice_type or pay["trans_type"] != payment_type:
             continue
 
         if inv.get("is_reversal") or pay.get("is_reversal"):
@@ -120,10 +121,11 @@ def current_composition(conn, job, transactions=None, reconciliations=None):
             dict(row) for row in conn.execute("SELECT * FROM reconciliations WHERE job_id=?", (job["id"],))
         ]
 
-    result = composition(job, tx, original)
+    verified_no_movements = json.loads(job.get("metadata_json") or "{}").get("verified_no_movements") is True
+    result = composition(job, tx, original, verified_no_movements=verified_no_movements)
 
     result["payment_details"] = payment_details(
-        tx, reconciliations
+        tx, reconciliations, job.get("account_type")
     )
 
     result["opening_rows"] = opening_rows
@@ -251,7 +253,7 @@ def current_composition(conn, job, transactions=None, reconciliations=None):
     result["total"] = str(total)
     result["reported"] = str(reported)
     result["difference"] = str(total - reported)
-    result["valid"] = total == reported and bool(tx)
+    result["valid"] = total == reported and (bool(tx) or verified_no_movements)
 
     return result
 
@@ -566,11 +568,17 @@ def _ledger_file_hash(path):
         return file_digest(source, "sha256").hexdigest()
 
 
-def _read_stored_ledger(path, mapping):
+def _read_stored_ledger(path, mapping, filename):
     mapping = mapping or {}
-    return parse_accounting_ledger(
+    parsed = parse_accounting_ledger(
         str(path), header_row=mapping.get("header_row"), column_mapping=mapping.get("mapping"),
+        source_account=mapping.get("source_account"),
     )
+    source = mapping.get("source_filename") or filename
+    source_filename = _source_basename(source)[:255] if source else None
+    for row in parsed["transactions"]:
+        row["source_filename"] = source_filename
+    return parsed
 
 
 def _read_verified_ledger(source, verified_files):
@@ -580,7 +588,7 @@ def _read_verified_ledger(source, verified_files):
     digest = _ledger_file_hash(path)
     if source.get("file_hash") and digest != source["file_hash"]:
         raise HTTPException(409, "Um dos arquivos de origem foi alterado.")
-    parsed = _read_stored_ledger(path, source.get("mapping"))
+    parsed = _read_stored_ledger(path, source.get("mapping"), source.get("filename"))
     if _ledger_file_hash(path) != digest:
         raise HTTPException(409, "Um dos arquivos de origem foi alterado durante a leitura.")
     verified_files[path] = digest
@@ -654,6 +662,7 @@ def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
                 raise HTTPException(409, "Origens indisponíveis. Importe novamente os arquivos originais.")
             parsed = _read_verified_ledger({
                 "file_path": path.name, "file_hash": source.get("file_hash"), "mapping": source,
+                "filename": job_data["filename"],
             }, verified_files)
             metadata = parsed["metadata"]
             raw_transactions = list(parsed["transactions"])
@@ -682,7 +691,7 @@ def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
 
         from app.engine.manual_safety_v5 import strict_money_v5
 
-        if not raw_transactions:
+        if not raw_transactions and not metadata.get("verified_no_movements"):
             raise HTTPException(
                 422,
                 "Nenhum lancamento reconhecido."
@@ -793,7 +802,7 @@ def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
             before_composition
         )
 
-        if not transactions:
+        if not transactions and not metadata.get("verified_no_movements"):
             raise HTTPException(
                 422,
                 "O motor retornou uma lista vazia."
@@ -843,15 +852,17 @@ def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
             INSERT INTO transactions (
                 id, job_id, row_index, trans_date, history, trans_type, amount,
                 reported_balance, extracted_nf, extracted_supplier, cleaned_supplier,
-                category, status, matched_amount, remaining_amount, is_reversal, is_duplicate, source_entity
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                category, status, matched_amount, remaining_amount, is_reversal, is_duplicate,
+                source_entity, source_filename, source_row
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 t["id"], job_id, t["row_index"], t["trans_date"], t["history"],
                 t["trans_type"], str(t["amount"]),
                 str(t["reported_balance"]) if t["reported_balance"] is not None else None,
                 t["extracted_nf"], t["extracted_supplier"], t["cleaned_supplier"],
                 t["category"], t["status"], str(t["matched_amount"]),
-                str(t["remaining_amount"]), t["is_reversal"], t["is_duplicate"], t.get("source_entity")
+                str(t["remaining_amount"]), t["is_reversal"], t["is_duplicate"],
+                t.get("source_entity"), t.get("source_filename"), t.get("source_row"),
             ))
 
         for r in reconciliations:
@@ -954,6 +965,206 @@ def reprocess_job(job_id: str, authorization: Optional[str] = Header(None)):
 
     finally:
         conn.close()
+
+def _trunc_ledger_field(value, max_length):
+    return None if value is None else str(value)[:max_length]
+
+
+def _store_ledger_job(
+    conn, job_id, filename, saved_path, metadata, math_audit, result, user_id, job_expires_iso,
+    *, import_config=None, consolidation_sources=None, consolidation_mode=None,
+):
+    summary = result["summary"]
+    acc_type = metadata.get("account_type") or "PAYABLE"
+    raw_transactions = result["transactions"]
+    conn.execute("""
+    INSERT INTO jobs (
+        id, filename, file_path, created_at, company_name, cnpj, period, account_code,
+        initial_balance, final_reported_balance, total_credits, total_debits,
+        period_net_movement, status, account_type, math_validation_status, math_explanation, metadata_json, user_id,
+        expires_at, extensions_count
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        job_id,
+        _trunc_ledger_field(filename, 255),
+        str(saved_path),
+        datetime.now().isoformat(),
+        _trunc_ledger_field(metadata["company_name"], 255),
+        _trunc_ledger_field(metadata["cnpj"], 50),
+        _trunc_ledger_field(metadata["period"], 100),
+        _trunc_ledger_field(metadata["account_code"], 100),
+        str(metadata["initial_balance"]),
+        str(metadata["final_reported_balance"]),
+        str(summary["total_credits_value"]),
+        str(summary["total_debits_value"]),
+        str(summary["period_net_movement"]),
+        "PROCESSED",
+        acc_type,
+        math_audit["status"],
+        json.dumps(math_audit, ensure_ascii=False),
+        json.dumps(
+            {
+                "summary": summary,
+                "import_mapping_v5": import_config,
+                "context_info": metadata.get("context_info"),
+                "verified_no_movements": bool(metadata.get("verified_no_movements") and not raw_transactions),
+                "reported_balances_verified": bool(
+                    metadata.get("has_explicit_initial_balance")
+                    and (metadata.get("verified_no_movements") or (
+                        raw_transactions and raw_transactions[-1].get("reported_balance") is not None
+                    ))
+                    and math_audit["is_exact_cumulative_match"]
+                ),
+                "consolidation_sources": consolidation_sources or [],
+                "consolidation_mode": consolidation_mode if consolidation_sources else None,
+            },
+            ensure_ascii=False
+        ),
+        user_id,
+        job_expires_iso,
+        0
+    ))
+
+
+
+def _store_ledger_entries(conn, job_id, result, filename, *, continuation=False):
+    transactions = result["transactions"]
+    reconciliations = result["reconciliations"]
+    for t in transactions:
+        conn.execute("""
+        INSERT INTO transactions (
+            id, job_id, row_index, trans_date, history, trans_type, amount,
+            reported_balance, extracted_nf, extracted_supplier, cleaned_supplier,
+            category, status, matched_amount, remaining_amount, is_reversal, is_duplicate,
+            source_entity, source_filename, source_row
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            t["id"],
+            job_id,
+            t["row_index"],
+            _trunc_ledger_field(t["trans_date"], 50),
+            t["history"],
+            _trunc_ledger_field(t["trans_type"], 50),
+            str(t["amount"]),
+            str(t["reported_balance"]) if t["reported_balance"] is not None else None,
+            _trunc_ledger_field(t["extracted_nf"], 100),
+            _trunc_ledger_field(t["extracted_supplier"], 255),
+            _trunc_ledger_field(t["cleaned_supplier"], 255),
+            _trunc_ledger_field(t["category"], 100),
+            _trunc_ledger_field(t["status"], 50),
+            str(t["matched_amount"]),
+            str(t["remaining_amount"]),
+            t["is_reversal"],
+            t["is_duplicate"],
+            t.get("source_entity"),
+            t.get("source_filename"),
+            t.get("source_row"),
+        ))
+
+    for r in reconciliations:
+        conn.execute("""
+        INSERT INTO reconciliations (
+            id, job_id, match_type, invoice_trans_id, payment_trans_id, nf,
+            supplier, invoice_amount, payment_amount, reconciled_amount, difference,
+            confidence_score, status, match_notes, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            r["id"],
+            job_id,
+            _trunc_ledger_field(r["match_type"], 50),
+            r["invoice_trans_id"],
+            r["payment_trans_id"],
+            _trunc_ledger_field(r["nf"], 100),
+            _trunc_ledger_field(r["supplier"], 255),
+            r["invoice_amount"],
+            r["payment_amount"],
+            r["reconciled_amount"],
+            r["difference"],
+            r["confidence_score"],
+            _trunc_ledger_field(r["status"], 50),
+            r["match_notes"],
+            r["created_at"]
+        ))
+
+    conn.execute("""
+    INSERT INTO audit_logs (id, job_id, action, details, timestamp)
+    VALUES (?, ?, ?, ?, ?)
+    """, (
+        str(uuid.uuid4()),
+        job_id,
+        "CONTINUATION_IMPORT" if continuation else "INITIAL_PROCESSING",
+        (f"Razão anexado ({filename}). " if continuation else "")
+        + f"Processados {len(transactions)} lançamentos e {len(reconciliations)} conciliações.",
+        datetime.now().isoformat()
+    ))
+
+
+@router.post("/import/accounts")
+def import_ledger_accounts(
+    file: UploadFile = File(...), account_codes: List[str] = Form(...),
+    file_hash: str = Form(...), user: dict = Depends(require_authenticated_user),
+):
+    from datetime import timedelta
+    from tempfile import TemporaryDirectory
+    from app.engine.import_mapping_v5 import validate_ledger_account
+    from app.engine.import_preview_v5 import receive_preview_file_v5
+    from app.engine.parser import ledger_account_frames, universal_read_spreadsheet
+
+    validate_uploaded_file_v5(file)
+    if not account_codes or len(set(account_codes)) != len(account_codes):
+        raise HTTPException(400, "Selecione contas diferentes para importar.")
+
+    filename = _source_basename(file.filename or "razao")
+    with TemporaryDirectory() as folder:
+        path, digest = receive_preview_file_v5(file, folder)
+        if digest != file_hash:
+            raise HTTPException(409, "O arquivo mudou depois da prévia. Analise-o novamente.")
+
+        try:
+            frames = ledger_account_frames(universal_read_spreadsheet(str(path)))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if len(frames) < 2 or any(code not in frames for code in account_codes):
+            raise HTTPException(400, "As contas selecionadas não correspondem à planilha analisada.")
+
+        batch = []
+        for code in account_codes:
+            try:
+                parsed, audit = validate_ledger_account(frames[code])
+            except ValueError as exc:
+                raise HTTPException(422, f"Conta {code}. {exc}") from exc
+            job_id = str(uuid.uuid4())
+            meta = parsed["metadata"]
+            for row in parsed["transactions"]:
+                row["source_filename"] = filename[:255]
+            result = run_reconciliation(job_id, parsed["transactions"], account_type=meta["account_type"])
+            batch.append((job_id, code, meta, audit, result))
+
+        saved_path = UPLOAD_DIR / f"{uuid.uuid4()}_contas{path.suffix}"
+        conn = get_connection()
+        committed = False
+        created_file = False
+        try:
+            with path.open("rb") as source, saved_path.open("xb") as target:
+                created_file = True
+                shutil.copyfileobj(source, target)
+            expires = _fmt_utc_iso(_utc_now() + timedelta(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS))
+            with conn:
+                for job_id, code, meta, audit, result in batch:
+                    label = f"{code} · {filename}"
+                    _store_ledger_job(
+                        conn, job_id, label, saved_path, meta, audit, result, user["id"], expires,
+                        import_config={"file_hash": digest, "source_account": code, "source_filename": filename},
+                    )
+                    _store_ledger_entries(conn, job_id, result, label)
+            committed = True
+        finally:
+            conn.close()
+            if created_file and not committed:
+                saved_path.unlink(missing_ok=True)
+
+    return {"jobs": [{"id": job_id, "account_code": code} for job_id, code, *_ in batch]}
+
 
 @router.post("/upload")
 def upload_and_process_ledger(
@@ -1098,13 +1309,7 @@ def upload_and_process_ledger(
             if mapped:
                 if file_hash != import_config["file_hash"]:
                     raise HTTPException(409, "Arquivo alterado.")
-                parse_result = parse_accounting_ledger(
-                    str(saved_path),
-                    header_row=header_row,
-                    column_mapping=mapping,
-                )
-            else:
-                parse_result = parse_accounting_ledger(str(saved_path))
+            parse_result = _read_stored_ledger(saved_path, import_config, filename)
 
             metadata = parse_result["metadata"]
             raw_transactions = parse_result["transactions"]
@@ -1127,7 +1332,7 @@ def upload_and_process_ledger(
                 source_mapping = import_config if index == 0 and mapped else None
                 if source_mapping and digest != source_mapping["file_hash"]:
                     raise HTTPException(409, "O primeiro arquivo foi alterado após a validação.")
-                parsed = _read_stored_ledger(source_path, source_mapping)
+                parsed = _read_stored_ledger(source_path, source_mapping, name)
                 parsed_ledgers.append(parsed)
                 consolidation_sources.append({
                     "filename": name,
@@ -1197,8 +1402,6 @@ def upload_and_process_ledger(
         # 3. Reconciliation Engine
         acc_type = (continuation[0] if continuation else metadata).get("account_type") or "PAYABLE"
         reconcile_result = run_reconciliation(job_id, raw_transactions, account_type=acc_type)
-        transactions = reconcile_result["transactions"]
-        reconciliations = reconcile_result["reconciliations"]
         summary = reconcile_result["summary"]
         
         # 4. Save into Database
@@ -1206,12 +1409,6 @@ def upload_and_process_ledger(
         user_id = auth_user["id"]
         now_utc_dt = _utc_now()
         job_expires_iso = _fmt_utc_iso(now_utc_dt + _td(days=DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS))
-
-        def _trunc(val, max_len: int):
-            if val is None:
-                return None
-            s = str(val)
-            return s[:max_len] if len(s) > max_len else s
 
         if conn is None:
             conn = get_connection()
@@ -1233,115 +1430,12 @@ def upload_and_process_ledger(
                     json.dumps(stored, ensure_ascii=False), max(old_expiration, job_expires_iso), job_id,
                 ))
             else:
-                conn.execute("""
-                INSERT INTO jobs (
-                    id, filename, file_path, created_at, company_name, cnpj, period, account_code,
-                    initial_balance, final_reported_balance, total_credits, total_debits,
-                    period_net_movement, status, account_type, math_validation_status, math_explanation, metadata_json, user_id,
-                    expires_at, extensions_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    job_id,
-                    _trunc(filename, 255),
-                    str(saved_path),
-                    datetime.now().isoformat(),
-                    _trunc(metadata["company_name"], 255),
-                    _trunc(metadata["cnpj"], 50),
-                    _trunc(metadata["period"], 100),
-                    _trunc(metadata["account_code"], 100),
-                    str(metadata["initial_balance"]),
-                    str(metadata["final_reported_balance"]),
-                    str(summary["total_credits_value"]),
-                    str(summary["total_debits_value"]),
-                    str(summary["period_net_movement"]),
-                    "PROCESSED",
-                    acc_type,
-                    math_audit["status"],
-                    json.dumps(math_audit, ensure_ascii=False),
-                    json.dumps(
-                        {
-                            "summary": summary,
-                            "import_mapping_v5": import_config,
-                            "context_info": metadata.get("context_info"),
-                            "reported_balances_verified": bool(
-                                metadata.get("has_explicit_initial_balance")
-                                and raw_transactions[-1].get("reported_balance") is not None
-                                and math_audit["is_exact_cumulative_match"]
-                            ),
-                            "consolidation_sources": consolidation_sources,
-                            "consolidation_mode": consolidation_mode if consolidation_sources else None,
-                        },
-                        ensure_ascii=False
-                    ),
-                    user_id,
-                    job_expires_iso,
-                    0
-                ))
-            
-            for t in transactions:
-                conn.execute("""
-                INSERT INTO transactions (
-                    id, job_id, row_index, trans_date, history, trans_type, amount,
-                    reported_balance, extracted_nf, extracted_supplier, cleaned_supplier,
-                    category, status, matched_amount, remaining_amount, is_reversal, is_duplicate, source_entity
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    t["id"],
-                    job_id,
-                    t["row_index"],
-                    _trunc(t["trans_date"], 50),
-                    t["history"],
-                    _trunc(t["trans_type"], 50),
-                    str(t["amount"]),
-                    str(t["reported_balance"]) if t["reported_balance"] is not None else None,
-                    _trunc(t["extracted_nf"], 100),
-                    _trunc(t["extracted_supplier"], 255),
-                    _trunc(t["cleaned_supplier"], 255),
-                    _trunc(t["category"], 100),
-                    _trunc(t["status"], 50),
-                    str(t["matched_amount"]),
-                    str(t["remaining_amount"]),
-                    t["is_reversal"],
-                    t["is_duplicate"],
-                    t.get("source_entity"),
-                ))
-                
-            for r in reconciliations:
-                conn.execute("""
-                INSERT INTO reconciliations (
-                    id, job_id, match_type, invoice_trans_id, payment_trans_id, nf,
-                    supplier, invoice_amount, payment_amount, reconciled_amount, difference,
-                    confidence_score, status, match_notes, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    r["id"],
-                    job_id,
-                    _trunc(r["match_type"], 50),
-                    r["invoice_trans_id"],
-                    r["payment_trans_id"],
-                    _trunc(r["nf"], 100),
-                    _trunc(r["supplier"], 255),
-                    r["invoice_amount"],
-                    r["payment_amount"],
-                    r["reconciled_amount"],
-                    r["difference"],
-                    r["confidence_score"],
-                    _trunc(r["status"], 50),
-                    r["match_notes"],
-                    r["created_at"]
-                ))
-                
-            conn.execute("""
-            INSERT INTO audit_logs (id, job_id, action, details, timestamp)
-            VALUES (?, ?, ?, ?, ?)
-            """, (
-                str(uuid.uuid4()),
-                job_id,
-                "CONTINUATION_IMPORT" if continuation else "INITIAL_PROCESSING",
-                (f"Razão anexado ({filename}). " if continuation else "")
-                + f"Processados {len(transactions)} lançamentos e {len(reconciliations)} conciliações.",
-                datetime.now().isoformat()
-            ))
+                _store_ledger_job(
+                    conn, job_id, filename, saved_path, metadata, math_audit, reconcile_result,
+                    user_id, job_expires_iso, import_config=import_config,
+                    consolidation_sources=consolidation_sources, consolidation_mode=consolidation_mode,
+                )
+            _store_ledger_entries(conn, job_id, reconcile_result, filename, continuation=bool(continuation))
         committed = True
         conn.close()
         conn = None
@@ -1400,8 +1494,7 @@ def list_jobs(authorization: Optional[str] = Header(None)):
                    user_id, expires_at, extensions_count
             FROM jobs
             WHERE user_id = ? AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)
-            ORDER BY created_at DESC
-            LIMIT 50
+            ORDER BY created_at DESC, id DESC
             """,
             (user["id"], now_iso),
         ).fetchall()
@@ -1504,9 +1597,31 @@ def get_job_summary(
         }
         if include_reconciled:
             result["reconciled"] = list_reconciled_pairs(conn, job_id)
+            default_filename = job_data["filename"] if not (
+                meta.get("consolidation_sources") or meta.get("continuation_sources")
+            ) else None
+            summary["composition_sources"] = composition_sources(
+                summary["composition_v3"], transactions, default_filename
+            )
         return result
     finally:
         conn.close()
+
+@router.get("/reconciliation/{job_id}/closing-review")
+def get_closing_review(job_id: str, user=Depends(require_authenticated_user)):
+    from app.auth import assert_job_owner
+    from app.engine.closing_review import build_closing_review
+
+    conn = get_connection()
+    try:
+        assert_job_owner(conn, job_id, user)
+        job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if not job:
+            raise HTTPException(404, "Documento não encontrado.")
+        return build_closing_review(conn, job, current_composition)
+    finally:
+        conn.close()
+
 
 @router.get("/reconciliation/{job_id}/transactions")
 def get_transactions(
@@ -2121,7 +2236,7 @@ def manual_match(job_id: str, payload: ManualMatchRequest, authorization: Option
 def export_excel(job_id: str, authorization: Optional[str] = Header(None)):
 
     # CONCILIA_V5_FULL_EXCEL_ROUTE_25G
-    from app.auth import get_current_user, assert_job_owner
+    from app.auth import get_current_user
     current_user = get_current_user(authorization)
 
     import logging
@@ -2146,12 +2261,11 @@ def export_excel(job_id: str, authorization: Optional[str] = Header(None)):
     try:
 
         conn = get_connection()
-        assert_job_owner(conn, job_id, current_user)
 
         try:
 
             sheets = collect_full_snapshot_v5(
-                conn, job_id
+                conn, job_id, current_user
             )
 
         except LookupError as exc:
@@ -2263,7 +2377,7 @@ def export_excel(job_id: str, authorization: Optional[str] = Header(None)):
 def export_pdf(job_id: str, authorization: Optional[str] = Header(None)):
 
     # CONCILIA_V5_FULL_PDF_ROUTE_26_TURBO
-    from app.auth import get_current_user, assert_job_owner
+    from app.auth import get_current_user
     current_user = get_current_user(authorization)
 
     import logging
@@ -2288,12 +2402,11 @@ def export_pdf(job_id: str, authorization: Optional[str] = Header(None)):
     try:
 
         conn = get_connection()
-        assert_job_owner(conn, job_id, current_user)
 
         try:
 
             sheets = collect_full_snapshot_v5(
-                conn, job_id
+                conn, job_id, current_user
             )
 
         except LookupError as exc:
@@ -2566,6 +2679,9 @@ def attach_opening(
                     f"A planilha '{file.filename}' foi lida, mas nenhum lançamento com valor/data foi identificado. "
                     "Certifique-se de que o arquivo possui colunas com Data, Histórico e Valor/Crédito."
                 )
+            filename = _source_basename(file.filename)[:255]
+            for row in rows:
+                row["opening_source"]["filename"] = filename
     except HTTPException:
         raise
     except Exception as exc:
@@ -2579,13 +2695,8 @@ def attach_opening(
     conn = get_connection()
     try:
         with conn:
-            conn.execute("BEGIN IMMEDIATE")
-
-            from app.engine.opening_storage_v5 import (
-                ensure_opening_storage
-            )
-
-            ensure_opening_storage(conn)
+            lock_reconciliation_job(conn, job_id)
+            assert_job_owner(conn, job_id, current_user)
 
             if conn.execute(
                 "SELECT 1 FROM opening_matches_v5 WHERE job_id=? LIMIT 1",
@@ -3386,13 +3497,8 @@ def undo_match_v5(job_id: str, payload: UndoMatchV5Request, authorization: Optio
     conn = get_connection()
 
     try:
+        job = lock_reconciliation_job(conn, job_id)
         assert_job_owner(conn, job_id, current_user)
-        conn.execute("BEGIN IMMEDIATE")
-
-        job = conn.execute(
-            "SELECT * FROM jobs WHERE id=?",
-            (job_id,)
-        ).fetchone()
 
         if not job:
             raise HTTPException(
@@ -3568,7 +3674,8 @@ def get_undo_history_v5(job_id: str, authorization: Optional[str] = Header(None)
 @router.post("/import/preview", dependencies=[Depends(require_authenticated_user)])
 def import_preview_v5(
     file: UploadFile = File(...),
-    header_row: Optional[int] = Form(None)
+    header_row: Optional[int] = Form(None),
+    offer_accounts: bool = Form(False),
 ):
     validate_uploaded_file_v5(file)
     from app.engine.import_preview_v5 import (
@@ -3577,7 +3684,7 @@ def import_preview_v5(
 
     try:
         return preview_upload_v5(
-            file, header_row
+            file, header_row, offer_accounts=offer_accounts
         )
 
     except HTTPException:

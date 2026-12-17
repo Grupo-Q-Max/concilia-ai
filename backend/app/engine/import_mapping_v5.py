@@ -1,11 +1,16 @@
 
 """CONCILIA_V5_IMPORT_MAPPING_29D1"""
 
+from decimal import Decimal
+
 import pandas as pd
 
 from app.engine.parser import (
     universal_read_spreadsheet,
-    find_header_row
+    find_header_row,
+    ledger_account_frames,
+    parse_ledger_dataframe,
+    single_ledger_account_code,
 )
 
 REQUIRED_FIELDS = (
@@ -89,15 +94,56 @@ def cell_text_v5(value):
     return str(value)
 
 
-def inspect_ledger_v5(file_path, header_row=None):
+def validate_ledger_account(frame):
+    from app.engine.balance_validator import audit_accounting_balance
+
+    parsed = parse_ledger_dataframe(frame, allow_zero_movements=True)
+    metadata = parsed["metadata"]
+    transactions = parsed["transactions"]
+    audit = audit_accounting_balance(metadata["initial_balance"], metadata["final_reported_balance"], transactions)
+    running_balance = metadata["initial_balance"]
+    for row in transactions:
+        running_balance += row["amount"] if row["trans_type"] == "DEBIT" else -row["amount"]
+        if row["reported_balance"] is not None and row["reported_balance"] != running_balance:
+            raise ValueError(f"O saldo acumulado diverge na linha {row['source_row']} da planilha.")
+    if (
+        not metadata["has_explicit_initial_balance"]
+          or (transactions and transactions[-1]["reported_balance"] is None)
+        or not audit["is_exact_cumulative_match"]
+        or metadata["initial_balance"] + Decimal(audit["period_net_debtor"]) != metadata["final_reported_balance"]
+    ):
+        raise ValueError("Confira o saldo de abertura, os lançamentos e o saldo final da conta.")
+    return parsed, audit
+
+
+def inspect_ledger_v5(file_path, header_row=None, *, offer_accounts=False):
 
     df = universal_read_spreadsheet(str(file_path))
 
     if df.empty:
         raise ValueError("Planilha vazia.")
 
+    if offer_accounts:
+        accounts = ledger_account_frames(df)
+        if len(accounts) > 1:
+            rows = []
+            for code, frame in accounts.items():
+                try:
+                    parsed, _ = validate_ledger_account(frame)
+                    meta = parsed["metadata"]
+                    rows.append({
+                        "code": code, "transaction_count": len(parsed["transactions"]),
+                        "initial_balance": str(meta["initial_balance"]),
+                        "final_balance": str(meta["final_reported_balance"]),
+                        "error": None,
+                    })
+                except ValueError as exc:
+                    rows.append({"code": code, "error": str(exc)})
+            return {"accounts": rows}
+
     from app.engine.auto_repair import auto_repair_ledger_dataframe
     df, repairs = auto_repair_ledger_dataframe(df)
+    single_ledger_account_code(df)
 
     detected = None
     warning = None

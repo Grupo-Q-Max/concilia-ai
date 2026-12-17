@@ -200,6 +200,12 @@ class MySQLConnection:
     def rollback(self):
         self._raw_conn.rollback()
 
+    @property
+    def in_transaction(self) -> bool:
+        from pymysql.constants.SERVER_STATUS import SERVER_STATUS_IN_TRANS
+
+        return bool(self._raw_conn.server_status & SERVER_STATUS_IN_TRANS)
+
     def close(self):
         if self._closed:
             return
@@ -210,9 +216,7 @@ class MySQLConnection:
             self._raw_conn.close()
 
     def __enter__(self):
-        from pymysql.constants.SERVER_STATUS import SERVER_STATUS_IN_TRANS
-
-        if not self._raw_conn.server_status & SERVER_STATUS_IN_TRANS:
+        if not self.in_transaction:
             self._raw_conn.begin()
         return self
 

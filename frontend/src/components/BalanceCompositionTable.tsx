@@ -2,8 +2,13 @@
 import { formatAccountingDate } from "@/lib/accounting-date";
 import React, { useMemo, useState } from "react";
 import UndoReconciliation from "@/components/UndoReconciliation";
+import CompositionSourceDialog, { type CompositionPayment, type CompositionSource } from "@/components/CompositionSourceDialog";
 
 type CompositionFilter = "ALL" | "OPENING" | "PARTIAL" | "OPEN" | "CENT";
+
+function compositionEntryId(id?: string) {
+  return id?.replace(/_PARTIAL_(?:PAY|INV|REC|FAT)$/, "").replace(/^OPENING_MATCH:/, "OPENING:") ?? "";
+}
 
 const classifyRow = (r: any) => {
   const kind = String(r.kind || "").toLowerCase();
@@ -27,14 +32,27 @@ export const BalanceCompositionTable: React.FC<{
 }> = ({ job, summary, onOpenAudit, onRefresh }) => {
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<CompositionFilter>("ALL");
+  const [selectedEntry, setSelectedEntry] = useState<{ id: string; kind: string } | null>(null);
   const c = summary?.composition_v3;
+  const sources: Record<string, CompositionSource> = summary?.composition_sources ?? {};
   const fmt = (v: any) =>
     Number(v || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 
   const allRows: any[] = useMemo(() => (Array.isArray(c?.rows) ? c.rows : []), [c]);
-  const paymentDetails: any[] = useMemo(
-    () => (Array.isArray(c?.payment_details) ? c.payment_details : []),
-    [c]
+  const paymentsByEntry = useMemo(() => {
+    const index = new Map<string, CompositionPayment[]>();
+    const payments: CompositionPayment[] = Array.isArray(c?.payment_details) ? c.payment_details : [];
+    for (const payment of payments) {
+      for (const id of [payment.invoice_trans_id, payment.payment_trans_id]) {
+        const linked = index.get(id);
+        if (linked) linked.push(payment);
+        else index.set(id, [payment]);
+      }
+    }
+    return index;
+  }, [c]);
+  const selectedRow = selectedEntry && allRows.find((row) =>
+    row.transaction_id === selectedEntry.id && row.kind === selectedEntry.kind
   );
 
   const counts = useMemo(() => {
@@ -69,16 +87,6 @@ export const BalanceCompositionTable: React.FC<{
     () => filteredRows.reduce((acc, r) => acc + Number(r.value || 0), 0),
     [filteredRows]
   );
-
-  const getLinkedPayments = (r: any) => {
-    if (!r.transaction_id) return [];
-    const baseId = String(r.transaction_id)
-      .replace(/_PARTIAL_(?:PAY|INV|REC|FAT)$/, "")
-      .replace(/^OPENING_MATCH:/, "OPENING:");
-    return paymentDetails.filter(
-      (d: any) => d.invoice_trans_id === baseId || d.payment_trans_id === baseId
-    );
-  };
 
   if (!c) return <div>Composição indisponível.</div>;
 
@@ -234,9 +242,12 @@ export const BalanceCompositionTable: React.FC<{
               </tr>
             ) : (
               filteredRows.map((r: any, i: number) => {
-                const linked = Number(r.matched_amount || 0) > 0 ? getLinkedPayments(r) : [];
+                const entryId = compositionEntryId(r.transaction_id);
+                const source = sources[entryId];
+                const linkedCount = paymentsByEntry.get(entryId)?.length ?? 0;
+                const openSource = () => setSelectedEntry({ id: r.transaction_id, kind: r.kind });
                 return (
-                  <tr key={r.transaction_id || i} className="hover:bg-slate-50/80 transition-colors">
+                  <tr key={r.transaction_id ? `${r.transaction_id}:${r.kind}` : i} className="hover:bg-slate-50/80 transition-colors">
                     <td className="p-2.5 text-slate-700 font-medium max-w-[200px]">{r.kind}</td>
                     <td className="p-2.5 whitespace-nowrap text-slate-600">
                       {formatAccountingDate(r.date)}
@@ -261,7 +272,15 @@ export const BalanceCompositionTable: React.FC<{
                       {fmt(r.matched_amount || 0)}
                     </td>
                     <td className="p-2.5 whitespace-nowrap font-mono font-bold text-slate-900">
-                      {fmt(r.value)}
+                      {source ? (
+                        <button type="button" onClick={openSource} aria-haspopup="dialog"
+                          aria-label={`Ver origem de ${r.nf && r.nf !== "S/N" ? `NF ${r.nf}` : r.kind}, residual de ${fmt(r.value)}`}
+                          className="block text-left text-blue-700 hover:text-blue-900"
+                        >
+                          <span className="underline underline-offset-2">{fmt(r.value)}</span>
+                          <span className="block font-sans text-[10px] font-semibold">Ver origem</span>
+                        </button>
+                      ) : fmt(r.value)}
                     </td>
                     <td className="p-2.5 align-top min-w-[180px]">
                       <span
@@ -276,71 +295,12 @@ export const BalanceCompositionTable: React.FC<{
                         {Number(r.matched_amount || 0) > 0 ? "Parcial" : r.status || r.kind}
                       </span>
 
-                      {Number(r.matched_amount || 0) > 0 && (
-                        <details className="mt-2">
-                          <summary className="cursor-pointer text-[11px] font-semibold text-blue-600 hover:text-blue-800">
-                            Consultar baixas{linked.length > 0 ? ` (${linked.length})` : ""}
-                          </summary>
-
-                          <div className="mt-2 min-w-[280px] space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
-                            <div className="text-xs grid grid-cols-3 gap-2 border-b border-slate-200 pb-2">
-                              <div>
-                                <span className="text-[10px] text-slate-500 block">Original</span>
-                                <strong className="font-mono">{fmt(r.original)}</strong>
-                              </div>
-                              <div>
-                                <span className="text-[10px] text-slate-500 block">Baixado</span>
-                                <strong className="font-mono text-emerald-700">
-                                  {fmt(r.matched_amount)}
-                                </strong>
-                              </div>
-                              <div>
-                                <span className="text-[10px] text-slate-500 block">Residual</span>
-                                <strong className="font-mono text-amber-800">
-                                  {fmt(r.remaining_amount ?? r.value)}
-                                </strong>
-                              </div>
-                            </div>
-
-                            {linked.map((d: any, index: number) => (
-                              <div
-                                key={d.reconciliation_id || index}
-                                className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs space-y-1"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <p className="font-bold text-blue-700">Baixa {index + 1}</p>
-                                  <span className="text-[10px] font-mono text-slate-500">
-                                    {formatAccountingDate(d.payment_date)}
-                                  </span>
-                                </div>
-                                <p>
-                                  NF: <strong>{d.nf || "S/N"}</strong> · Linha {d.payment_row}
-                                </p>
-                                <p>
-                                  Valor utilizado:{" "}
-                                  <strong className="text-emerald-700 font-mono">
-                                    {fmt(d.reconciled_amount)}
-                                  </strong>{" "}
-                                  <span className="text-slate-400">
-                                    (de {fmt(d.payment_amount)})
-                                  </span>
-                                </p>
-                                {d.match_type && (
-                                  <p className="text-[10px] text-slate-500">
-                                    Tipo: <strong>{d.match_type}</strong>
-                                  </p>
-                                )}
-                                <p className="break-words text-slate-600">{d.payment_history}</p>
-                              </div>
-                            ))}
-
-                            {linked.length === 0 && (
-                              <p className="text-xs text-amber-700">
-                                Baixa sem vínculo individual disponível.
-                              </p>
-                            )}
-                          </div>
-                        </details>
+                      {entryId && (linkedCount > 0 || Number(r.matched_amount || 0) > 0) && (
+                        <button type="button" onClick={openSource} aria-haspopup="dialog"
+                          className="mt-1 block text-left text-[11px] font-semibold text-blue-700 underline underline-offset-2 hover:text-blue-900"
+                        >
+                          Consultar baixas{linkedCount > 0 ? ` (${linkedCount})` : ""}
+                        </button>
                       )}
                     </td>
                   </tr>
@@ -350,6 +310,16 @@ export const BalanceCompositionTable: React.FC<{
           </tbody>
         </table>
       </div>
+      {selectedRow && (
+        <CompositionSourceDialog
+          entryId={compositionEntryId(selectedRow.transaction_id)}
+          linkedPayments={paymentsByEntry.get(compositionEntryId(selectedRow.transaction_id)) ?? []}
+          sources={sources}
+          matchedAmount={Number(selectedRow.matched_amount || 0)}
+          remainingAmount={Number(selectedRow.remaining_amount ?? selectedRow.value ?? 0)}
+          onClose={() => setSelectedEntry(null)}
+        />
+      )}
     </div>
   );
 };

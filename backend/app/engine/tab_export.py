@@ -143,7 +143,10 @@ def make_workbook(sheets, *, money_fields=frozenset()):
         "job_id",
         "file_path",
         "metadata_json",
-        "math_explanation"
+        "math_explanation",
+        "opening_source",
+        "source_filename",
+        "source_row",
     }
 
     status_colors = {

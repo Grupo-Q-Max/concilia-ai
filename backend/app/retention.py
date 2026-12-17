@@ -103,7 +103,10 @@ def remove_pending_uploads(conn, upload_dir: Path = UPLOAD_DIR) -> None:
         job_id = row["job_id"]
         try:
             for name in json.loads(row["files_json"]):
-                if _UPLOAD_NAME.fullmatch(name):
+                if _UPLOAD_NAME.fullmatch(name) and not conn.execute(
+                    "SELECT 1 FROM jobs WHERE file_path = ? OR file_path = ? LIMIT 1",
+                    (str(upload_dir / name), name),
+                ).fetchone():
                     (upload_dir / name).unlink(missing_ok=True)
             if _UPLOAD_NAME.fullmatch(f"{job_id}_file"):
                 for path in upload_dir.glob(f"{job_id}_*"):

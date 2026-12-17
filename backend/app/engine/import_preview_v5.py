@@ -92,7 +92,7 @@ def mapping_fingerprint_v5(
     ).hexdigest()
 
 
-def preview_upload_v5(file, header_row=None):
+def preview_upload_v5(file, header_row=None, *, offer_accounts=False):
 
     with TemporaryDirectory(
         prefix="concilia_preview_"
@@ -104,7 +104,8 @@ def preview_upload_v5(file, header_row=None):
 
         result = inspect_ledger_v5(
             path,
-            header_row=header_row
+            header_row=header_row,
+            offer_accounts=offer_accounts,
         )
 
         result["file_hash"] = digest

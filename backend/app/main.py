@@ -7,6 +7,7 @@ import logging
 import sys
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from uuid import uuid4
 from fastapi import FastAPI, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
@@ -41,6 +42,7 @@ from app.local_security_v5 import (
 )
 
 logger = logging.getLogger(__name__)
+ledger_read_logger = logging.getLogger("uvicorn.error")
 
 
 def initialize_database():
@@ -88,6 +90,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Accept", "Authorization"],
+    expose_headers=["X-Concilia-Request-ID", "X-Concilia-Job-Status"],
 )
 
 app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=5)
@@ -97,8 +100,21 @@ app.add_middleware(LocalSecurityMiddlewareV5)
 @app.middleware("http")
 async def activity_audit_middleware(request, call_next):
     response = await call_next(request)
+    path = request.url.path or ""
+    if response.status_code == 404 and request.method == "GET":
+        parts = path.split("/")
+        if (
+            len(parts) == 5 and parts[1:3] == ["api", "reconciliation"]
+            and parts[4] in {"summary", "open", "divergences", "supplier-summary"}
+        ):
+            reason = response.headers.get("X-Concilia-Job-Status")
+            reference = uuid4().hex
+            response.headers["X-Concilia-Request-ID"] = reference
+            ledger_read_logger.warning(
+                "ledger_read_404 section=%s reason=%s reference=%s",
+                parts[4], reason if reason in {"missing", "expired"} else "unclassified", reference,
+            )
     try:
-        path = request.url.path or ""
         if path.startswith("/api/") and response.status_code < 400:
             auth_hdr = request.headers.get("authorization")
             if auth_hdr and auth_hdr.lower().startswith("bearer "):

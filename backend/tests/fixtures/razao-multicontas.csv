@@ -1,0 +1,14 @@
+Empresa: Empresa Sintetica CNPJ 10.001.000/0001-00;;;;
+Período: 01/11/2026 - 30/11/2026;;;;
+Conta: 2.1.30.100.000;;;;
+;SALDO ANTERIOR;;;-90,00
+Data;Histórico;Débito;Crédito;Saldo
+03/11/2026;NOTA FISCAL 100013 FORNECEDOR GAMA;;25,00;-115,00
+Conta: 1.1.20.100.000;;;;
+;SALDO ANTERIOR;;;0,00
+Data;Histórico;Débito;Crédito;Saldo
+03/11/2026;NOTA FISCAL 200014 CLIENTE DELTA;35,00;;35,00
+Conta: 1.1.20.200.000;;;;
+;SALDO ANTERIOR;;;12,00
+Data;Histórico;Débito;Crédito;Saldo
+;Total da conta:;0,00;0,00;

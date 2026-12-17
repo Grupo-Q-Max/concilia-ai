@@ -32,6 +32,8 @@ Para desenvolvimento do frontend em modo interativo, rode `npm run dev` em `fron
 
 ## Importação e conferência
 
+Importe um Razão por conta contábil. Se a exportação do sistema de origem incluir várias contas na mesma planilha, gere um arquivo separado para cada uma.
+
 Para agregar competências, inclua razões do mesmo CNPJ, mesma conta e períodos consecutivos. O saldo de encerramento de um arquivo precisa coincidir com o saldo de abertura do seguinte. Na consolidação de filiais, use CNPJs distintos com a mesma raiz, conta e período. As baixas e sugestões ficam restritas ao CNPJ de origem.
 
 Na conciliação bancária, confira o extrato e o razão de origem. O sistema indica separadamente divergência de saldo e pendências de lançamentos. Valores e datas ambíguos vão para conferência. Nos arquivos escaneados, confirme a leitura do OCR antes de fechar. Um saldo que o sistema não conseguiu identificar aparece como pendência de conferência.
@@ -52,7 +54,9 @@ cd backend
 python -m unittest discover -s tests -t .
 ```
 
-No frontend, use `npm ci`, `npm run typecheck` e `npm run build`. O GitHub Actions verifica o backend em Linux e Windows, compila a interface e testa a imagem Docker, o MySQL e o PostgreSQL. O deploy em Azure só ocorre no ramo principal após as verificações.
+No frontend, use `npm ci`, `npm run typecheck` e `npm run build`. Com o Python do backend no PATH, use `npx playwright install chromium` e `npm run test:e2e` para testar a aplicação compilada com um banco SQLite descartável. O GitHub Actions roda esses testes, verifica o backend em Linux e Windows e testa a imagem Docker, o SQLite, o MySQL e o PostgreSQL. O deploy em Azure só ocorre no ramo principal após as verificações.
+
+Para investigar um HTTP 404 no carregamento do Razão, procure a referência mostrada na tela nas linhas `ledger_read_404` do App Service Log stream. O log registra a seção consultada e indica se o documento foi encontrado como expirado ou ausente.
 
 Para atualizar o lock Python após alterar `backend/requirements.in`:
 

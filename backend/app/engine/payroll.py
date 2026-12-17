@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from hashlib import sha256
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -161,8 +162,15 @@ def read_departments(path):
     return by_code, by_name, options
 
 
-def resolve_departments(records, roster_path, assignments):
-    by_code, by_name, options = read_departments(roster_path)
+def department_employee_key(registration, name):
+    code = _employee_code(_text(registration))
+    name = _key(name)
+    return sha256(f"{code}\n{name}".encode()).hexdigest() if code and name else None
+
+
+def resolve_departments(records, roster_path, assignments, saved_departments=None):
+    by_code, by_name, options = read_departments(roster_path) if roster_path else ({}, {}, {})
+    saved_departments = saved_departments or {}
     employees = {}
     counts = Counter(row.employee_id for row in records)
     for row in records:
@@ -174,7 +182,12 @@ def resolve_departments(records, roster_path, assignments):
     for employee_id, row in employees.items():
         name = _key(row.name)
         candidates = by_code.get(row.registration) or (by_name.get(name, set()) if same_names[name] == 1 else set())
-        department = assignments.get(employee_id) or (next(iter(candidates)) if len(candidates) == 1 else "")
+        registry_key = department_employee_key(row.registration, row.name)
+        department = assignments.get(employee_id)
+        if not department and len(candidates) == 1:
+            department = next(iter(candidates))
+        if not department and not candidates:
+            department = saved_departments.get(registry_key)
         if department:
             departments[employee_id] = options.setdefault(_key(department), department)
         else:
@@ -191,9 +204,9 @@ def resolve_departments(records, roster_path, assignments):
     return departments, review
 
 
-def build_payroll(movements_path, roster_path, assignments):
+def build_payroll(movements_path, roster_path, assignments, saved_departments=None):
     movements = read_movements(movements_path)
-    departments, review = resolve_departments(movements, roster_path, assignments)
+    departments, review = resolve_departments(movements, roster_path, assignments, saved_departments)
     grouped = {}
     totals = defaultdict(lambda: Decimal(0))
     department_totals = defaultdict(lambda: defaultdict(lambda: Decimal(0)))

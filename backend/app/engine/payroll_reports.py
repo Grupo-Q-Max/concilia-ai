@@ -146,14 +146,14 @@ def _read_provision(rows, report_type):
     return columns, items, lines, printed
 
 
-def build_department_report(path, roster_path, assignments, report_type):
+def build_department_report(path, roster_path, assignments, report_type, saved_departments=None):
     rows = list(universal_read_spreadsheet(str(path)).itertuples(index=False, name=None))
     columns, items, lines, printed = (
         _read_employer_charges(rows) if report_type == "employer_charges" else _read_provision(rows, report_type)
     )
     if not lines:
         raise ValueError("Nenhuma linha por funcionário encontrada no relatório.")
-    departments, review = resolve_departments(lines, roster_path, assignments)
+    departments, review = resolve_departments(lines, roster_path, assignments, saved_departments)
     totals = {item: [Decimal("0.00")] * len(columns) for item in items}
     by_department = defaultdict(lambda: {item: [Decimal("0.00")] * len(columns) for item in items})
     for line in lines:
