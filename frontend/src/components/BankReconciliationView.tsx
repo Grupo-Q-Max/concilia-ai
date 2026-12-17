@@ -855,12 +855,25 @@ export default function BankReconciliationView({
     setSuccessMsg("");
   };
 
-  const handleAddAssocFiles = (incoming: FileList | File[]) => {
+  const cloneFileToMemory = async (file: File): Promise<File> => {
+    try {
+      const buffer = await file.arrayBuffer();
+      return new File([buffer], file.name, {
+        type: file.type,
+        lastModified: file.lastModified,
+      });
+    } catch {
+      return file;
+    }
+  };
+
+  const handleAddAssocFiles = async (incoming: FileList | File[]) => {
     const arr = Array.from(incoming || []);
     if (arr.length === 0) return;
+    const snapshots = await Promise.all(arr.map(cloneFileToMemory));
     setAssocFiles((prev) => {
       const existingKeys = new Set(prev.map((f) => `${f.name}_${f.size}_${f.lastModified}`));
-      const fresh = arr.filter((f) => !existingKeys.has(`${f.name}_${f.size}_${f.lastModified}`));
+      const fresh = snapshots.filter((f) => !existingKeys.has(`${f.name}_${f.size}_${f.lastModified}`));
       return [...prev, ...fresh];
     });
   };
@@ -869,12 +882,12 @@ export default function BankReconciliationView({
     setAssocFiles((prev) => prev.filter((_, i) => i !== index));
   };
 
-  const runAssocProcess = async (extratosOverride?: File[]) => {
+  const runAssocProcess = async (extratosOverride?: File[]): Promise<boolean> => {
     setError("");
     setSuccessMsg("");
     if (assocFiles.length === 0) {
       setError("Selecione ou arraste um ou mais arquivos de extrato (.xlsx, .xls, .xlsm ou .csv).");
-      return;
+      return false;
     }
 
     const activeExtratos = extratosOverride !== undefined ? extratosOverride : assocExtratoFiles;
@@ -896,8 +909,10 @@ export default function BankReconciliationView({
           `Consolidação e transformação concluídas! ${res.summary.files_count} arquivo(s) processado(s) com ${res.summary.count_total} lançamento(s) (${res.summary.count_recebimentos} recebimentos e ${res.summary.count_pagamentos} pagamentos). Agora você pode anexar um ou mais Extratos Bancários abaixo para conferência dia a dia.`
         );
       }
+      return true;
     } catch (err: any) {
       setError(err?.message || "Erro ao consolidar e transformar extratos.");
+      return false;
     } finally {
       setAssocBusy(false);
     }
@@ -911,28 +926,36 @@ export default function BankReconciliationView({
 
   const handleAddAssocExtratos = async (incoming: File[]) => {
     if (!incoming.length) return;
-    const seen = new Set(assocExtratoFiles.map((f) => `${f.name}:${f.size}`));
-    const merged = [...assocExtratoFiles];
-    incoming.forEach((f) => {
+    const snapshots = await Promise.all(incoming.map(cloneFileToMemory));
+    const prevExtratos = assocExtratoFiles;
+    const seen = new Set(prevExtratos.map((f) => `${f.name}:${f.size}`));
+    const merged = [...prevExtratos];
+    snapshots.forEach((f) => {
       const key = `${f.name}:${f.size}`;
       if (!seen.has(key)) {
         seen.add(key);
         merged.push(f);
       }
     });
-    setAssocExtratoFiles(merged);
-    await runAssocProcess(merged);
+    const ok = await runAssocProcess(merged);
+    if (ok) {
+      setAssocExtratoFiles(merged);
+    }
   };
 
   const handleRemoveAssocExtrato = async (index: number) => {
     const next = assocExtratoFiles.filter((_, i) => i !== index);
-    setAssocExtratoFiles(next);
-    await runAssocProcess(next);
+    const ok = await runAssocProcess(next);
+    if (ok) {
+      setAssocExtratoFiles(next);
+    }
   };
 
   const handleClearAssocExtratos = async () => {
-    setAssocExtratoFiles([]);
-    await runAssocProcess([]);
+    const ok = await runAssocProcess([]);
+    if (ok) {
+      setAssocExtratoFiles([]);
+    }
   };
 
   const handleExportAssocExcel = async (onlyDivergences = false) => {
