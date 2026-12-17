@@ -1,7 +1,10 @@
 """Local OCR for accounting files, with coordinates for tabular review."""
 
+import ctypes
+import gc
 import io
 import re
+import time
 import zipfile
 from dataclasses import dataclass
 from hashlib import file_digest
@@ -22,6 +25,36 @@ _DATE = re.compile(r"^\s*\d{1,2}[/.-]\d{1,2}")
 _AMOUNT = re.compile(r"\d+[.,]\d{2}(?!\d)")
 _OCR_LOCK = Lock()
 _engine = None
+_engine_last_used_at: float = 0.0
+
+
+def _trim_process_memory() -> None:
+    """Devuelve páginas livres do heap glibc para o SO em containers Linux (Azure App Service)."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def release_idle_ocr_engine(idle_seconds: float = 600.0) -> bool:
+    """Descarrega o motor ONNX/RapidOCR após inatividade para liberar ~400-600 MB de RAM no Azure."""
+    global _engine, _engine_last_used_at
+    if _engine is None:
+        return False
+    if (time.monotonic() - _engine_last_used_at) < idle_seconds:
+        return False
+    if not _OCR_LOCK.acquire(blocking=False):
+        return False
+    try:
+        if _engine is None or (time.monotonic() - _engine_last_used_at) < idle_seconds:
+            return False
+        _engine = None
+        _engine_last_used_at = 0.0
+    finally:
+        _OCR_LOCK.release()
+    _trim_process_memory()
+    return True
 
 
 class DocumentOcrError(ValueError):
@@ -130,7 +163,7 @@ def make_review(path, pages: list[DocumentPage]) -> DocumentReview:
 
 
 def _recognize(image, scale: float = 1) -> list[dict]:
-    global _engine
+    global _engine, _engine_last_used_at
     try:
         import numpy as np
         from rapidocr import RapidOCR
@@ -141,10 +174,12 @@ def _recognize(image, scale: float = 1) -> list[dict]:
                 "Global.max_side_len": 2000,
                 "Global.text_score": 0.35,
                 "Global.use_cls": False,
-                "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+                "EngineConfig.onnxruntime.intra_op_num_threads": 1,
                 "EngineConfig.onnxruntime.inter_op_num_threads": 1,
             })
+        _engine_last_used_at = time.monotonic()
         result = _engine(np.asarray(image.convert("RGB"))[:, :, ::-1].copy())
+        _engine_last_used_at = time.monotonic()
     except Exception as exc:
         raise DocumentOcrError("O leitor de imagens não está disponível para processar este arquivo.") from exc
     if result.boxes is None:

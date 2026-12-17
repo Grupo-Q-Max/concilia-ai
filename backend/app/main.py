@@ -19,6 +19,7 @@ from app.auth import session_secret
 from app.database import get_connection, init_db
 from app.operations_security_v5 import MAX_REQUEST_BYTES
 from app.retention import MAINTENANCE_INTERVAL_SECONDS, initialize_legacy_expirations, run_maintenance, utc_now
+from app.engine.document_ocr import release_idle_ocr_engine
 from app.api.routes import router
 from app.api.auth_routes import router as auth_router
 from app.api.audit_routes import router as audit_router
@@ -58,6 +59,8 @@ async def maintain_retention():
     while True:
         try:
             await run_in_threadpool(run_maintenance)
+            if await run_in_threadpool(release_idle_ocr_engine):
+                logger.info("Idle OCR engine unloaded and memory trimmed.")
         except Exception:
             logger.exception("Retention maintenance failed.")
         await asyncio.sleep(MAINTENANCE_INTERVAL_SECONDS)
