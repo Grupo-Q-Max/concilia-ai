@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import DocumentScanReview from "./DocumentScanReview";
 import AuditHistoryPanel from "./AuditHistoryPanel";
+import BalanceConsolidationView from "./BalanceConsolidationView";
 
 type Attachment = {
   id: number;
@@ -697,6 +698,7 @@ export default function AuditDocumentsView() {
   const [scanPrompt, setScanPrompt] = useState<{ attachment: Attachment; review: ReviewedDocument; remaining: Attachment[] } | null>(null);
   const [historyRevision, setHistoryRevision] = useState(0);
   const [restored, setRestored] = useState<SavedAudit | null>(null);
+  const [auditSubTab, setAuditSubTab] = useState<"audit" | "consolidation">("audit");
   const busy = processingId !== null;
   const pending = attachments.filter((entry) => !entry.reports);
 
@@ -753,13 +755,47 @@ export default function AuditDocumentsView() {
           }}
         />
       )}
-      <div className="flex items-center gap-3">
-        <div className="rounded-xl bg-blue-100 p-2.5 text-blue-700"><ClipboardCheck className="h-6 w-6" /></div>
-        <div>
-          <h1 className="text-xl font-bold text-slate-900">Auditoria</h1>
-          <p className="mt-0.5 text-sm text-slate-600">Balancete, balanço patrimonial, DRE e Livro Razão</p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="rounded-xl bg-blue-100 p-2.5 text-blue-700"><ClipboardCheck className="h-6 w-6" /></div>
+          <div>
+            <h1 className="text-xl font-bold text-slate-900">Auditoria</h1>
+            <p className="mt-0.5 text-sm text-slate-600">Balancete, balanço patrimonial, DRE, Livro Razão e Consolidação de Balanço</p>
+          </div>
+        </div>
+
+        <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1">
+          <button
+            type="button"
+            onClick={() => setAuditSubTab("audit")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition cursor-pointer ${
+              auditSubTab === "audit"
+                ? "bg-white text-blue-700 shadow-xs"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <ShieldCheck className="h-4 w-4" />
+            Auditoria de Documentos
+          </button>
+          <button
+            type="button"
+            onClick={() => setAuditSubTab("consolidation")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition cursor-pointer ${
+              auditSubTab === "consolidation"
+                ? "bg-white text-indigo-700 shadow-xs"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <Layers className="h-4 w-4" />
+            Consolidação de Balanço
+          </button>
         </div>
       </div>
+
+      {auditSubTab === "consolidation" ? (
+        <BalanceConsolidationView />
+      ) : (
+        <>
 
       <AuditHistoryPanel revision={historyRevision} disabled={busy} onOpen={setRestored} onDelete={onDeleteSaved} />
       {restored && (
@@ -906,6 +942,8 @@ export default function AuditDocumentsView() {
             .filter((a): a is Attachment & { reports: AccountingAuditReport[] } => Boolean(a.reports && (!a.saved || a.saved.id !== restored?.id)))
             .map((a) => ({ id: String(a.id), filename: a.file.name, reports: a.reports }))}
         />
+      )}
+        </>
       )}
     </div>
   );

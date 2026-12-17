@@ -2497,3 +2497,81 @@ export async function exportCompareDocumentsExcel(result: DocCompareResult): Pro
   }
   return res.blob();
 }
+
+export interface ConsolidatedBalanceCompany {
+  label: string;
+  filename: string;
+  rows_count: number;
+  totals: Record<string, number>;
+}
+
+export interface ConsolidatedBalanceRow {
+  code: string;
+  classification: string;
+  description: string;
+  group: string;
+  is_synthetic: boolean;
+  status: "UNIFICADA" | "EXCLUSIVA";
+  companies_count: number;
+  companies: string[];
+  initial: number;
+  debit: number;
+  credit: number;
+  balance: number;
+  nature: "D" | "C" | "-";
+  by_company: Record<string, number>;
+}
+
+export interface BalanceConsolidationResult {
+  companies: ConsolidatedBalanceCompany[];
+  company_labels: string[];
+  summary: {
+    companies_count: number;
+    total_accounts: number;
+    unified_accounts: number;
+    exclusive_accounts: number;
+    total_initial: number;
+    total_debit: number;
+    total_credit: number;
+  };
+  group_totals: Array<{ label: string; value: number }>;
+  groups: string[];
+  rows: ConsolidatedBalanceRow[];
+}
+
+export async function consolidateBalanceFiles(files: File[]): Promise<BalanceConsolidationResult> {
+  const form = new FormData();
+  files.forEach((f) => form.append("files", f));
+  const res = await authFetch(`${API_BASE}/audit/consolidate-balance`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch { }
+    throw new Error(detail || `Erro ao consolidar balanços (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function exportBalanceConsolidationExcel(result: BalanceConsolidationResult): Promise<Blob> {
+  const res = await authFetch(`${API_BASE}/audit/consolidate-balance/export-excel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(result),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch { }
+    throw new Error(detail || `Erro ao exportar consolidação de balanço (HTTP ${res.status}).`);
+  }
+  return res.blob();
+}
