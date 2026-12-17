@@ -46,6 +46,7 @@ const UploadModal = dynamic(() => import("@/components/UploadModal").then((m) =>
 const SettingsModal = dynamic(() => import("@/components/SettingsModal").then((m) => m.SettingsModal));
 const UserManagementModal = dynamic(() => import("@/components/UserManagementModal").then((m) => m.UserManagementModal));
 const ActivityMonitorModal = dynamic(() => import("@/components/ActivityMonitorModal"));
+const DocumentCompareView = dynamic(() => import("@/components/DocumentCompareView"), { loading: ModuleLoading });
 
 function formatExpiryFull(iso?: string): string {
   if (!iso) return "";
@@ -450,7 +451,7 @@ export default function Home() {
     suppliers: supplierSummary.length,
   };
 
-  const isIndependentTab = isIndependentModule(currentTab);
+  const isIndependentTab = isIndependentModule(currentTab) || currentTab === "compare";
 
   if (!authChecked) {
     return (
@@ -664,6 +665,9 @@ export default function Home() {
           {currentTab === "balancete" && <BalanceSheetReconciliationView />}
           {currentTab === "auditoria" && <AuditDocumentsView />}
           {currentTab === "payroll" && <PayrollPostingsView />}
+          {currentTab === "compare" && (
+            <DocumentCompareView onBack={() => setCurrentTab("composition")} />
+          )}
 
           {!isIndependentTab && documentNotice && (
             <p role="status" className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
@@ -702,21 +706,45 @@ export default function Home() {
               </button>
             </div>
           ) : !activeJobId ? (
-            /* Empty State */
-            <div className="h-96 flex flex-col items-center justify-center space-y-4 text-center p-8 bg-white rounded-2xl border border-slate-200 shadow-sm">
-              <FileSpreadsheet className="w-12 h-12 text-blue-500" />
-              <div>
-                <h3 className="text-base font-bold text-slate-900">Nenhum Razão Contábil Importado</h3>
-                <p className="text-xs text-slate-500 mt-1 max-w-sm">
-                  Envie o arquivo Razão.xls ou qualquer planilha de razão contábil para iniciar a conciliação automática.
-                </p>
+            /* Empty State: 2 opções lado a lado (Importar Razão Contábil | Comparativo entre Documentos) */
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 py-4">
+              <div className="min-h-[320px] flex flex-col items-center justify-center space-y-4 text-center p-8 bg-white rounded-2xl border border-slate-200 shadow-sm hover:border-blue-300 transition">
+                <div className="w-14 h-14 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center">
+                  <FileSpreadsheet className="w-8 h-8" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Importar Razão Contábil</h3>
+                  <p className="text-xs text-slate-500 mt-1 max-w-sm">
+                    Envie o arquivo Razão.xls ou qualquer planilha de razão contábil para iniciar a conciliação automática.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsUploadOpen(true)}
+                  className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-semibold shadow transition cursor-pointer"
+                >
+                  Importar Razão Contábil Agora
+                </button>
               </div>
-              <button
-                onClick={() => setIsUploadOpen(true)}
-                className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-semibold shadow transition"
-              >
-                Importar Razão Contábil Agora
-              </button>
+
+              <div className="min-h-[320px] flex flex-col items-center justify-center space-y-4 text-center p-8 bg-white rounded-2xl border border-slate-200 shadow-sm hover:border-indigo-300 transition">
+                <div className="w-14 h-14 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                  <FileSpreadsheet className="w-8 h-8" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Comparativo entre Documentos</h3>
+                  <p className="text-xs text-slate-500 mt-1 max-w-sm">
+                    Anexe dois documentos distintos para conciliação cruzada automática (ex.: Relatório de Líquidos da Folha × Razão da Conta Salários).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCurrentTab("compare")}
+                  className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold shadow transition cursor-pointer"
+                >
+                  Abrir Comparativo entre Documentos
+                </button>
+              </div>
             </div>
           ) : (
             /* Views by Tab */

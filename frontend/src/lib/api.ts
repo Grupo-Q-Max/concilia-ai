@@ -1239,6 +1239,7 @@ export async function processElyonBankFiles(params: {
   pagosFile?: File | null;
   recebidosFile?: File | null;
   extratoFile?: File | null;
+  extratoFiles?: File[] | null;
   bankFilter?: string | null;
 }): Promise<ElyonProcessResult> {
   const form = new FormData();
@@ -1246,6 +1247,9 @@ export async function processElyonBankFiles(params: {
   if (params.pagosFile) form.append("pagos_file", params.pagosFile);
   if (params.recebidosFile) form.append("recebidos_file", params.recebidosFile);
   if (params.extratoFile) form.append("extrato_file", params.extratoFile);
+  if (params.extratoFiles && params.extratoFiles.length > 0) {
+    params.extratoFiles.forEach((ef) => form.append("extrato_files", ef));
+  }
   if (params.bankFilter) form.append("bank_filter", params.bankFilter);
 
   const res = await authFetch(`${API_BASE}/bank/companies/elyon/process`, {
@@ -1264,11 +1268,14 @@ export async function processElyonBankFiles(params: {
   return res.json();
 }
 
-export async function exportElyonExcel(result: ElyonProcessResult): Promise<Blob> {
+export async function exportElyonExcel(
+  result: ElyonProcessResult,
+  onlyDivergences = false
+): Promise<Blob> {
   const res = await authFetch(`${API_BASE}/bank/companies/elyon/export-excel`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(result),
+    body: JSON.stringify(onlyDivergences ? { ...result, only_divergences: true } : result),
   });
   if (!res.ok) {
     const errText = await res.text();
@@ -1364,11 +1371,14 @@ export async function processAssociacoesBankFiles(
   return res.json();
 }
 
-export async function exportAssociacoesExcel(result: AssociacoesProcessResult): Promise<Blob> {
+export async function exportAssociacoesExcel(
+  result: AssociacoesProcessResult,
+  onlyDivergences = false
+): Promise<Blob> {
   const res = await authFetch(`${API_BASE}/bank/companies/associacoes/export-excel`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(result),
+    body: JSON.stringify(onlyDivergences ? { ...result, only_divergences: true } : result),
   });
   if (!res.ok) {
     const errText = await res.text();
@@ -2336,3 +2346,99 @@ export async function getActivityLogs(params?: {
 
 
 
+
+
+export interface DocCompareCompetenceSummary {
+  competence: string;
+  payment_month: string;
+  folha_count: number;
+  razao_count: number;
+  folha_total: number;
+  razao_total: number;
+  diferenca: number;
+  conciliados: number;
+  divergentes_valor: number;
+  so_folha: number;
+  so_razao: number;
+  status: "OK" | "DIVERGENTE";
+}
+
+export interface DocCompareRow {
+  competence: string;
+  status: "CONCILIADO" | "DIVERGENCIA_VALOR" | "SO_DOC_A" | "SO_DOC_B";
+  employee_folha: string;
+  employee_razao: string;
+  date_razao: string;
+  history_razao: string;
+  valor_folha: number;
+  valor_razao: number;
+  diferenca: number;
+  observacao: string;
+}
+
+export interface DocCompareResult {
+  preset: string;
+  preset_label: string;
+  doc_a_name: string;
+  doc_b_name: string;
+  doc_a_label: string;
+  doc_b_label: string;
+  summary: {
+    competences_count: number;
+    folha_count: number;
+    razao_count: number;
+    folha_total: number;
+    razao_total: number;
+    diferenca_total: number;
+    conciliados: number;
+    divergentes_valor: number;
+    so_doc_a: number;
+    so_doc_b: number;
+    total_divergencias: number;
+  };
+  competences: DocCompareCompetenceSummary[];
+  rows: DocCompareRow[];
+}
+
+export async function compareDocuments(
+  fileA: File,
+  fileB: File,
+  preset = "folha_x_razao_salarios"
+): Promise<DocCompareResult> {
+  const form = new FormData();
+  form.append("file_a", fileA);
+  form.append("file_b", fileB);
+  form.append("preset", preset);
+  const res = await authFetch(`${API_BASE}/reconciliation/compare-documents`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch { }
+    throw new Error(detail || `Erro ao comparar documentos (HTTP ${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function exportCompareDocumentsExcel(result: DocCompareResult): Promise<Blob> {
+  const res = await authFetch(`${API_BASE}/reconciliation/compare-documents/export-excel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(result),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    let detail = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) detail = parsed.detail;
+    } catch { }
+    throw new Error(detail || `Erro ao exportar comparativo (HTTP ${res.status}).`);
+  }
+  return res.blob();
+}

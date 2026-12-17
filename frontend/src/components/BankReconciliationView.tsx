@@ -103,6 +103,13 @@ const fmtMoney = (val: string | number) => {
   return n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 };
 
+const BANK_FEE_YIELD_RE = /\b(?:TAR(?:IFA)?|TAR\/CUSTAS|CUSTAS|IOF|RENDIMENTO|REND\s+PAGO|APLIC\s+AUT|RES\s+APLIC|APL\s+APLIC|MANUTENCAO\s+CONTA|PACOTE\s+SERV|CESTA\s+DE\s+SERV|JUROS\s+S\/|ENCARGOS|ANUIDADE)\b/i;
+
+const isBankFeeOrYieldHistory = (history: string) => {
+  const norm = (history || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  return BANK_FEE_YIELD_RE.test(norm);
+};
+
 // Encontra subconjunto (2..8 itens do mesmo sinal) cuja soma em centavos bate exatamente com targetCents
 const findSameSignSubsetSum = (
   targetCents: number,
@@ -304,10 +311,18 @@ const renderDayDrilldown = (
                   >
                     <div className="min-w-0 flex items-center gap-1.5">
                       <span
-                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${it.matched ? "bg-emerald-100 text-emerald-800" : "bg-rose-600 text-white"
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-bold ${it.matched
+                          ? "bg-emerald-100 text-emerald-800"
+                          : isBankFeeOrYieldHistory(it.history)
+                            ? "bg-teal-600 text-white"
+                            : "bg-rose-600 text-white"
                           }`}
                       >
-                        {it.matched ? (it.bySum ? "OK (Soma)" : "OK") : "SEM PAR"}
+                        {it.matched
+                          ? (it.bySum ? "OK (Soma)" : "OK")
+                          : isBankFeeOrYieldHistory(it.history)
+                            ? "TARIFA / REND."
+                            : "SEM PAR"}
                       </span>
                       <span className="truncate" title={it.history}>{it.history}</span>
                     </div>
@@ -409,7 +424,7 @@ export default function BankReconciliationView({
   const [elyonWorkbookFile, setElyonWorkbookFile] = useState<File | null>(null);
   const [elyonPagosFile, setElyonPagosFile] = useState<File | null>(null);
   const [elyonRecebidosFile, setElyonRecebidosFile] = useState<File | null>(null);
-  const [elyonExtratoFile, setElyonExtratoFile] = useState<File | null>(null);
+  const [elyonExtratoFiles, setElyonExtratoFiles] = useState<File[]>([]);
   const [elyonBusy, setElyonBusy] = useState(false);
   const [elyonExportBusy, setElyonExportBusy] = useState(false);
   const [elyonResult, setElyonResult] = useState<ElyonProcessResult | null>(null);
@@ -672,12 +687,12 @@ export default function BankReconciliationView({
 
   const runElyonWithBank = async (
     bankFilter?: string | null,
-    extratoOverride?: File | null
+    extratosOverride?: File[]
   ) => {
     setError("");
     setSuccessMsg("");
 
-    const activeExtrato = extratoOverride !== undefined ? extratoOverride : elyonExtratoFile;
+    const activeExtratos = extratosOverride !== undefined ? extratosOverride : elyonExtratoFiles;
 
     if (elyonInputMode === "workbook" && !elyonWorkbookFile) {
       setError("Selecione a planilha ELYON (.xlsm, .xlsx ou .xls) com as abas Pagos, Recebidos e Extrato.");
@@ -696,12 +711,12 @@ export default function BankReconciliationView({
           : {
             pagosFile: elyonPagosFile,
             recebidosFile: elyonRecebidosFile,
-            extratoFile: activeExtrato,
+            extratoFiles: activeExtratos,
             bankFilter: bankFilter || undefined,
           }
       );
       setElyonResult(res);
-      setElyonSubTab(activeExtrato || elyonInputMode === "workbook" ? "conferencia" : "relatorio");
+      setElyonSubTab(activeExtratos.length > 0 || elyonInputMode === "workbook" ? "conferencia" : "relatorio");
 
       if (res.needs_bank_selection && (res.available_banks?.length || 0) > 1) {
         setSuccessMsg(
@@ -714,17 +729,17 @@ export default function BankReconciliationView({
             : res.selected_bank === "ALL"
               ? " (Todos os bancos)"
               : "";
-        if (activeExtrato && res.summary.count_extrato === 0) {
+        if (activeExtratos.length > 0 && res.summary.count_extrato === 0) {
           setError(
-            `O arquivo de extrato "${activeExtrato.name}" foi lido, mas nenhum lançamento com data e valor foi reconhecido. Verifique se o arquivo possui colunas de Data e Valor (ou Crédito/Débito).`
+            `Os extratos enviados (${activeExtratos.map((f) => f.name).join(", ")}) foram lidos, mas nenhum lançamento com data e valor foi reconhecido. Verifique se os arquivos possuem colunas de Data e Valor (ou Crédito/Débito).`
           );
-        } else if (activeExtrato) {
+        } else if (activeExtratos.length > 0) {
           setSuccessMsg(
-            `Conferência ELYON${bankLabel} atualizada com o extrato "${activeExtrato.name}"! ${res.summary.count_extrato} lançamento(s) lido(s) do extrato e ${res.summary.count_relatorio} no relatório.`
+            `Conferência ELYON${bankLabel} atualizada com ${activeExtratos.length} extrato(s) (${activeExtratos.map((f) => f.name).join(", ")})! ${res.summary.count_extrato} lançamento(s) lido(s) do extrato e ${res.summary.count_relatorio} no relatório.`
           );
         } else {
           setSuccessMsg(
-            `Relatório ELYON${bankLabel} carregado (${res.summary.count_recebidos} recebidos e ${res.summary.count_pagos} pagos). Agora anexe o Extrato deste banco abaixo para fazer a conferência dia a dia.`
+            `Relatório ELYON${bankLabel} carregado (${res.summary.count_recebidos} recebidos e ${res.summary.count_pagos} pagos). Agora anexe um ou mais Extratos deste banco abaixo para fazer a conferência dia a dia.`
           );
         }
       }
@@ -737,28 +752,51 @@ export default function BankReconciliationView({
 
   const handleProcessElyon = async (e: React.FormEvent) => {
     e.preventDefault();
-    setElyonExtratoFile(null);
-    await runElyonWithBank(null, null);
+    setElyonExtratoFiles([]);
+    await runElyonWithBank(null, []);
   };
 
   const handleSelectElyonBank = async (bankName: string) => {
-    // Ao escolher ou trocar de banco, limpa o extrato anterior para evitar cruzar extratos de bancos diferentes
-    setElyonExtratoFile(null);
-    await runElyonWithBank(bankName, null);
+    // Ao escolher ou trocar de banco, limpa os extratos anteriores para evitar cruzar extratos de bancos diferentes
+    setElyonExtratoFiles([]);
+    await runElyonWithBank(bankName, []);
   };
 
-  const handleAttachElyonExtrato = async (file: File | null) => {
-    setElyonExtratoFile(file);
+  const handleAddElyonExtratos = async (incoming: File[]) => {
+    if (!incoming.length) return;
+    const seen = new Set(elyonExtratoFiles.map((f) => `${f.name}:${f.size}`));
+    const merged = [...elyonExtratoFiles];
+    incoming.forEach((f) => {
+      const key = `${f.name}:${f.size}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(f);
+      }
+    });
+    setElyonExtratoFiles(merged);
     if (!elyonResult || elyonResult.needs_bank_selection) return;
-    await runElyonWithBank(elyonResult.selected_bank || "ALL", file);
+    await runElyonWithBank(elyonResult.selected_bank || "ALL", merged);
   };
 
-  const handleExportElyonExcel = async () => {
+  const handleRemoveElyonExtrato = async (index: number) => {
+    const next = elyonExtratoFiles.filter((_, i) => i !== index);
+    setElyonExtratoFiles(next);
+    if (!elyonResult || elyonResult.needs_bank_selection) return;
+    await runElyonWithBank(elyonResult.selected_bank || "ALL", next);
+  };
+
+  const handleClearElyonExtratos = async () => {
+    setElyonExtratoFiles([]);
+    if (!elyonResult || elyonResult.needs_bank_selection) return;
+    await runElyonWithBank(elyonResult.selected_bank || "ALL", []);
+  };
+
+  const handleExportElyonExcel = async (onlyDivergences = false) => {
     if (!elyonResult) return;
     setElyonExportBusy(true);
     setError("");
     try {
-      const blob = await exportElyonExcel(elyonResult);
+      const blob = await exportElyonExcel(elyonResult, onlyDivergences);
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -766,12 +804,18 @@ export default function BankReconciliationView({
         elyonResult.selected_bank && elyonResult.selected_bank !== "ALL"
           ? "_" + elyonResult.selected_bank.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 35)
           : "";
-      a.download = `ELYON${bankSlug}_Relatorio_Conferencia.xlsx`;
+      a.download = onlyDivergences
+        ? `ELYON${bankSlug}_Divergencias.xlsx`
+        : `ELYON${bankSlug}_Relatorio_Conferencia.xlsx`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       window.URL.revokeObjectURL(url);
-      setSuccessMsg("Planilha Excel ELYON (Conferencia + Relatório) baixada com sucesso!");
+      setSuccessMsg(
+        onlyDivergences
+          ? "Planilha enxuta de Divergências + Tarifas/Rendimentos baixada com sucesso!"
+          : "Planilha Excel ELYON (Conferencia + Relatório) baixada com sucesso!"
+      );
     } catch (err: any) {
       setError(err?.message || "Erro ao exportar planilha ELYON.");
     } finally {
@@ -784,7 +828,7 @@ export default function BankReconciliationView({
     setElyonWorkbookFile(null);
     setElyonPagosFile(null);
     setElyonRecebidosFile(null);
-    setElyonExtratoFile(null);
+    setElyonExtratoFiles([]);
     setElyonSearch("");
     setElyonOnlyDiff(false);
     setElyonOriginFilter("ALL");
@@ -872,26 +916,30 @@ export default function BankReconciliationView({
     await runAssocProcess([]);
   };
 
-  const handleExportAssocExcel = async () => {
+  const handleExportAssocExcel = async (onlyDivergences = false) => {
     if (!assocResult) return;
     setAssocExportBusy(true);
     setError("");
     try {
-      const blob = await exportAssociacoesExcel(assocResult);
+      const blob = await exportAssociacoesExcel(assocResult, onlyDivergences);
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = assocResult.has_extrato
-        ? "Associacoes_Condominio_Conferencia_Transformado.xlsx"
-        : "Associacoes_Condominio_Transformado.xlsx";
+      a.download = onlyDivergences
+        ? "Associacoes_Divergencias.xlsx"
+        : assocResult.has_extrato
+          ? "Associacoes_Condominio_Conferencia_Transformado.xlsx"
+          : "Associacoes_Condominio_Transformado.xlsx";
       document.body.appendChild(a);
       a.click();
       a.remove();
       window.URL.revokeObjectURL(url);
       setSuccessMsg(
-        assocResult.has_extrato
-          ? "Planilha Excel (Conferencia + Transformado + Consolidado) baixada com sucesso!"
-          : "Planilha Excel (Transformado + Consolidado) baixada com sucesso!"
+        onlyDivergences
+          ? "Planilha enxuta de Divergências + Tarifas/Rendimentos baixada com sucesso!"
+          : assocResult.has_extrato
+            ? "Planilha Excel (Conferencia + Transformado + Consolidado) baixada com sucesso!"
+            : "Planilha Excel (Transformado + Consolidado) baixada com sucesso!"
       );
     } catch (err: any) {
       setError(err?.message || "Erro ao exportar planilha de Associações e Condomínio.");
@@ -2019,19 +2067,32 @@ export default function BankReconciliationView({
                 </div>
 
                 {elyonResult && !elyonResult.needs_bank_selection && (
-                  <button
-                    type="button"
-                    onClick={handleExportElyonExcel}
-                    disabled={elyonExportBusy}
-                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 transition cursor-pointer"
-                  >
-                    {elyonExportBusy ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Download className="h-4 w-4" />
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(elyonResult.summary.count_extrato || 0) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleExportElyonExcel(true)}
+                        disabled={elyonExportBusy}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs font-bold text-rose-800 hover:bg-rose-100 disabled:opacity-50 transition cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>Só Divergências (.xlsx)</span>
+                      </button>
                     )}
-                    <span>Baixar Excel ELYON (Conferencia + Relatório)</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleExportElyonExcel(false)}
+                      disabled={elyonExportBusy}
+                      className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 transition cursor-pointer"
+                    >
+                      {elyonExportBusy ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Download className="h-4 w-4" />
+                      )}
+                      <span>Baixar Excel ELYON (Conferencia + Relatório)</span>
+                    </button>
+                  </div>
                 )}
               </div>
             </form>
@@ -2143,25 +2204,35 @@ export default function BankReconciliationView({
                 </div>
               )}
 
-              {/* ETAPA 2 (Modo Pagos e Recebidos): Extrato habilitado após selecionar o banco */}
+              {/* ETAPA 2 (Modo Pagos e Recebidos): Extrato(s) habilitado(s) após selecionar o banco */}
               {elyonInputMode === "separate" && (
                 <div
-                  {...makeDropProps("elyon_extrato", (f) => void handleAttachElyonExtrato(f))}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragZone("elyon_extrato");
+                  }}
+                  onDragLeave={() => setDragZone(null)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragZone(null);
+                    const dropped = Array.from(e.dataTransfer.files || []);
+                    if (dropped.length > 0) void handleAddElyonExtratos(dropped);
+                  }}
                   className={`rounded-2xl border-2 border-dashed p-5 transition ${dragZone === "elyon_extrato"
                     ? "border-blue-500 bg-blue-50/80"
-                    : elyonExtratoFile
+                    : elyonExtratoFiles.length > 0
                       ? "border-emerald-300 bg-emerald-50/40"
                       : "border-blue-300 bg-blue-50/30 hover:border-blue-400"
                     }`}
                 >
                   <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-                    <div className="space-y-1">
+                    <div className="space-y-1.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="inline-flex items-center rounded-full bg-blue-600 px-2.5 py-0.5 text-[10px] font-black text-white">
                           Passo 2 • Extrato Bancário
                         </span>
                         <h4 className="text-xs sm:text-sm font-black text-slate-900">
-                          Anexar Extrato de{" "}
+                          Anexar Extrato(s) de{" "}
                           <span className="text-indigo-700">
                             {elyonResult.selected_bank === "ALL"
                               ? "Todos os bancos"
@@ -2170,15 +2241,38 @@ export default function BankReconciliationView({
                         </h4>
                       </div>
                       <p className="text-[11px] text-slate-600">
-                        Arraste o extrato aqui ou clique para selecionar (<code>.xlsx</code>, <code>.xls</code>, <code>.csv</code> ou <code>.pdf</code>). O sistema identifica automaticamente as colunas de Data, Valor (ou Crédito/Débito) e ignora linhas de saldo.
+                        Arraste um ou mais extratos aqui (ex.: vários meses juntos) ou clique para adicionar (<code>.xlsx</code>, <code>.xls</code>, <code>.csv</code> ou <code>.pdf</code>).
                       </p>
-                      {elyonExtratoFile && (
-                        <p className="text-xs font-bold text-emerald-700 flex items-center gap-1.5 pt-1">
-                          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                          <span>
-                            Extrato carregado: {elyonExtratoFile.name} ({elyonResult.summary.count_extrato} lançamento(s) reconhecido(s))
-                          </span>
-                        </p>
+                      {elyonExtratoFiles.length > 0 && (
+                        <div className="space-y-1.5 pt-1">
+                          <p className="text-xs font-bold text-emerald-700 flex items-center gap-1.5">
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              {elyonExtratoFiles.length} extrato(s) carregado(s) ({elyonResult.summary.count_extrato} lançamento(s) reconhecido(s) no total)
+                            </span>
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {elyonExtratoFiles.map((ef, idx) => (
+                              <span
+                                key={`${ef.name}-${idx}`}
+                                className="inline-flex items-center gap-1.5 rounded-full bg-white border border-emerald-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 shadow-2xs"
+                              >
+                                <FileSpreadsheet className="h-3 w-3 text-emerald-600 shrink-0" />
+                                <span className="max-w-[240px] truncate" title={ef.name}>{ef.name}</span>
+                                <button
+                                  type="button"
+                                  disabled={elyonBusy}
+                                  onClick={() => void handleRemoveElyonExtrato(idx)}
+                                  className="rounded-full p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 transition cursor-pointer disabled:opacity-40"
+                                  title={`Remover ${ef.name}`}
+                                  aria-label={`Remover ${ef.name}`}
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
                       )}
                     </div>
 
@@ -2189,29 +2283,30 @@ export default function BankReconciliationView({
                         ) : (
                           <UploadCloud className="h-4 w-4" />
                         )}
-                        <span>{elyonExtratoFile ? "Trocar Extrato" : "Selecionar Extrato"}</span>
+                        <span>{elyonExtratoFiles.length > 0 ? "+ Adicionar Extrato(s)" : "Selecionar Extrato(s)"}</span>
                         <input
                           type="file"
+                          multiple
                           accept=".xlsx,.xls,.xlsm,.csv,.pdf"
                           disabled={elyonBusy}
                           onChange={(e) => {
-                            const f = e.target.files?.[0] || null;
+                            const picked = Array.from(e.target.files || []);
                             e.target.value = "";
-                            if (f) void handleAttachElyonExtrato(f);
+                            if (picked.length > 0) void handleAddElyonExtratos(picked);
                           }}
                           className="hidden"
                         />
                       </label>
 
-                      {elyonExtratoFile && (
+                      {elyonExtratoFiles.length > 0 && (
                         <button
                           type="button"
                           disabled={elyonBusy}
-                          onClick={() => void handleAttachElyonExtrato(null)}
+                          onClick={() => void handleClearElyonExtratos()}
                           className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 transition cursor-pointer disabled:opacity-50"
                         >
                           <X className="h-3.5 w-3.5" />
-                          <span>Remover</span>
+                          <span>Limpar todos</span>
                         </button>
                       )}
                     </div>
@@ -2618,23 +2713,36 @@ export default function BankReconciliationView({
                 </div>
 
                 {assocResult && (
-                  <button
-                    type="button"
-                    onClick={handleExportAssocExcel}
-                    disabled={assocExportBusy}
-                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 transition cursor-pointer"
-                  >
-                    {assocExportBusy ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Download className="h-4 w-4" />
+                  <div className="flex flex-wrap items-center gap-2">
+                    {assocResult.has_extrato && (
+                      <button
+                        type="button"
+                        onClick={() => void handleExportAssocExcel(true)}
+                        disabled={assocExportBusy}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs font-bold text-rose-800 hover:bg-rose-100 disabled:opacity-50 transition cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>Só Divergências (.xlsx)</span>
+                      </button>
                     )}
-                    <span>
-                      {assocResult.has_extrato
-                        ? "Baixar Excel (Conferencia + Transformado + Consolidado)"
-                        : "Baixar Excel (Transformado + Consolidado)"}
-                    </span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleExportAssocExcel(false)}
+                      disabled={assocExportBusy}
+                      className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 transition cursor-pointer"
+                    >
+                      {assocExportBusy ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Download className="h-4 w-4" />
+                      )}
+                      <span>
+                        {assocResult.has_extrato
+                          ? "Baixar Excel (Conferencia + Transformado + Consolidado)"
+                          : "Baixar Excel (Transformado + Consolidado)"}
+                      </span>
+                    </button>
+                  </div>
                 )}
               </div>
             </form>
