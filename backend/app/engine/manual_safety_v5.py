@@ -30,19 +30,19 @@ def strict_money_v5(value):
         raise ValueError("Valor financeiro invalido.")
 
 
-def validate_manual_transaction_v5(transaction):
+def validate_manual_transaction_v5(transaction, allow_flagged=False):
 
     from app.engine.reconciler import v5_has_reversal_marker
 
     t = dict(transaction)
 
-    if t.get("is_duplicate") or t.get("is_reversal"):
+    if not allow_flagged and (t.get("is_duplicate") or t.get("is_reversal")):
 
         raise ValueError(
             "Duplicidade ou estorno exige revisao especifica."
         )
 
-    if v5_has_reversal_marker(t):
+    if not allow_flagged and v5_has_reversal_marker(t):
 
         raise ValueError(
             "Estorno pendente exige revisao especifica."
@@ -103,11 +103,11 @@ def validate_manual_transaction_v5(transaction):
     }
 
 
-def validate_manual_links_v5(conn, job_id, transaction, account_type=None):
+def validate_manual_links_v5(conn, job_id, transaction, account_type=None, allow_flagged=False):
 
     t = dict(transaction)
 
-    financial = validate_manual_transaction_v5(t)
+    financial = validate_manual_transaction_v5(t, allow_flagged=allow_flagged)
 
     tid = t["id"]
 

@@ -1941,7 +1941,11 @@ def manual_match(job_id: str, payload: ManualMatchRequest, authorization: Option
                     400, "Selecione uma provisão a pagar (crédito) e um pagamento (débito)."
                 )
 
-        if any(
+        allow_flagged_manual = (
+            payload.approval_source == "MANUAL" and bool(payload.confirm_review)
+        )
+
+        if not allow_flagged_manual and any(
             t.get("is_reversal") or t.get("is_duplicate")
             for t in (inv, pay)
         ):
@@ -1952,11 +1956,11 @@ def manual_match(job_id: str, payload: ManualMatchRequest, authorization: Option
         try:
 
             invoice_before = validate_manual_links_v5(
-                conn, job_id, inv, account_type=acc_type
+                conn, job_id, inv, account_type=acc_type, allow_flagged=allow_flagged_manual
             )
 
             payment_before = validate_manual_links_v5(
-                conn, job_id, pay, account_type=acc_type
+                conn, job_id, pay, account_type=acc_type, allow_flagged=allow_flagged_manual
             )
 
             composition_before = current_composition(
