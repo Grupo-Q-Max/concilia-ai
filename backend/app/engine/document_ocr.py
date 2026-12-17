@@ -223,6 +223,7 @@ def read_pdf_pages(path, *, bank: bool = False) -> list[DocumentPage]:
 
     pages = []
     scans = 0
+    digital_text_pages = 0
     with pdfplumber.open(path) as pdf:
         for index, page in enumerate(pdf.pages):
             label = f"Página {index + 1}"
@@ -232,7 +233,17 @@ def read_pdf_pages(path, *, bank: bool = False) -> list[DocumentPage]:
                     lines = [{"text": line} for line in text.splitlines() if line.strip()]
                 else:
                     lines = page.extract_text_lines()
-                scanned = _needs_ocr(page, lines, bank)
+                page_has_digital_data = any(
+                    _AMOUNT.search(line["text"]) and (not bank or _DATE.match(line["text"]))
+                    for line in lines
+                )
+                if page_has_digital_data:
+                    digital_text_pages += 1
+                # Avoid triggering heavy OCR on trailing logo/chart/blank pages of an already-digital bank PDF
+                if bank and digital_text_pages > 0 and not page.images:
+                    scanned = False
+                else:
+                    scanned = _needs_ocr(page, lines, bank)
                 if scanned:
                     scans += 1
                     if scans > MAX_SCAN_PAGES:

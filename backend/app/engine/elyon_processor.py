@@ -713,16 +713,20 @@ def _extract_santander_consolidado_pdf(pdf_path: str) -> Optional[List[Dict[str,
 
     full_lines: List[str] = []
     with pdfplumber.open(pdf_path) as pdf:
-        for page in pdf.pages:
+        for page in pdf.pages[:2]:
             txt = page.extract_text() or ""
             full_lines.extend(txt.splitlines())
 
-    full_norm = _norm_key("\n".join(full_lines[:40]))
-    if "extrato consolidado inteligente" not in full_norm and not any(
-        "data" in _norm_key(l) and "movimentos" in _norm_key(l) and "saldo" in _norm_key(l)
-        for l in full_lines[:120]
-    ):
-        return None
+        full_norm = _norm_key("\n".join(full_lines[:40]))
+        if "extrato consolidado inteligente" not in full_norm and not any(
+            "data" in _norm_key(l) and "movimentos" in _norm_key(l) and "saldo" in _norm_key(l)
+            for l in full_lines[:120]
+        ):
+            return None
+
+        for page in pdf.pages[2:]:
+            txt = page.extract_text() or ""
+            full_lines.extend(txt.splitlines())
 
     # Detect reference year (e.g. "outubro/2026" or "01/10/2026")
     ref_year = dt.date.today().year
@@ -847,16 +851,20 @@ def _extract_itau_mensal_pdf(pdf_path: str, include_aplic_aut: bool = False) -> 
 
     full_lines: List[str] = []
     with pdfplumber.open(pdf_path) as pdf:
-        for page in pdf.pages:
+        for page in pdf.pages[:2]:
             txt = page.extract_text() or ""
             full_lines.extend(txt.splitlines())
 
-    head_norm = _norm_key("\n".join(full_lines[:80]))
-    if "extrato mensal" not in head_norm or (
-        "conta corrente | movimentacao" not in head_norm
-        and not ("entradas r$" in head_norm and "saidas r$" in head_norm)
-    ):
-        return None
+        head_norm = _norm_key("\n".join(full_lines[:80]))
+        if "extrato mensal" not in head_norm or (
+            "conta corrente | movimentacao" not in head_norm
+            and not ("entradas r$" in head_norm and "saidas r$" in head_norm)
+        ):
+            return None
+
+        for page in pdf.pages[2:]:
+            txt = page.extract_text() or ""
+            full_lines.extend(txt.splitlines())
 
     pt_short_months = {
         "jan": 1, "fev": 2, "mar": 3, "abr": 4, "mai": 5, "jun": 6,
