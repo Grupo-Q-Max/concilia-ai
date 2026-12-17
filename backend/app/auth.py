@@ -7,10 +7,14 @@ import json
 import os
 import secrets
 import time
+import logging
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from fastapi import Header, HTTPException
+
+logger = logging.getLogger(__name__)
 
 PASSWORD_MIN_LENGTH = 12
 PASSWORD_ITERATIONS = 600_000
@@ -18,17 +22,48 @@ SESSION_DURATION = 8 * 60 * 60
 _LEGACY_ADMIN_IDS = {"user_fernando_sousa_admin", "user_rodrigo_penhalves_admin"}
 
 
+def _load_or_create_persisted_secret() -> bytes:
+    """Persist a randomly generated 256-bit secret in DATA_DIR for Azure App Service when SECRET_KEY is unset."""
+    from app.config import DATA_DIR
+
+    secret_file = Path(DATA_DIR) / ".session_secret"
+    try:
+        if secret_file.exists():
+            existing = secret_file.read_text(encoding="utf-8").strip()
+            if len(existing) >= 32:
+                return existing.encode()
+        generated = secrets.token_hex(32)
+        secret_file.parent.mkdir(parents=True, exist_ok=True)
+        secret_file.write_text(generated, encoding="utf-8")
+        try:
+            os.chmod(secret_file, 0o600)
+        except OSError:
+            pass
+        logger.warning(
+            "SECRET_KEY nao configurado no ambiente Azure; chave aleatoria persistida em %s. "
+            "Recomenda-se definir SECRET_KEY nas Variaveis de Ambiente do App Service.",
+            secret_file,
+        )
+        return generated.encode()
+    except OSError:
+        logger.warning("Nao foi possivel persistir .session_secret; usando chave efemera nesta instancia.")
+        return secrets.token_bytes(32)
+
+
 @lru_cache(maxsize=1)
 def session_secret() -> bytes:
-    """Require an explicit shared key in production and use an ephemeral key locally."""
+    """Require an explicit shared key when ENVIRONMENT=production; auto-persist on Azure App Service if unset."""
     configured = (os.getenv("SECRET_KEY") or os.getenv("CONCILIA_SECRET_KEY") or "").strip()
-    production = os.getenv("ENVIRONMENT", "").lower() == "production" or os.getenv("WEBSITE_SITE_NAME")
+    strict_production = os.getenv("ENVIRONMENT", "").lower() == "production"
+    on_azure = bool(os.getenv("WEBSITE_SITE_NAME"))
     if configured:
         digest = hashlib.sha256(configured.encode()).hexdigest()
         if len(configured) < 32 or digest in _LEGACY_SECRET_DIGESTS:
             raise RuntimeError("Configure SECRET_KEY com uma chave aleatória de pelo menos 32 caracteres.")
         return configured.encode()
-    if production:
+    if on_azure:
+        return _load_or_create_persisted_secret()
+    if strict_production:
         raise RuntimeError("Configure SECRET_KEY antes de iniciar o Concilia AI em produção.")
     return secrets.token_bytes(32)
 

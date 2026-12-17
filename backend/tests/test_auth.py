@@ -58,6 +58,21 @@ class TestAuthSecurity(unittest.TestCase):
             finally:
                 session_secret.cache_clear()
 
+    def test_azure_app_service_persists_generated_secret_when_unset(self):
+        with TemporaryDirectory() as directory, patch("app.config.DATA_DIR", Path(directory)), patch.dict(
+            "os.environ",
+            {"ENVIRONMENT": "", "WEBSITE_SITE_NAME": "conciliaai", "SECRET_KEY": "", "CONCILIA_SECRET_KEY": ""},
+        ):
+            session_secret.cache_clear()
+            try:
+                first = session_secret()
+                self.assertGreaterEqual(len(first), 32)
+                session_secret.cache_clear()
+                second = session_secret()
+                self.assertEqual(first, second)
+            finally:
+                session_secret.cache_clear()
+
     def test_legacy_credentials_need_reset(self):
         from app.auth import account_requires_reset
 

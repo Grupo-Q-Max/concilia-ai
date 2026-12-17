@@ -66,7 +66,10 @@ async def maintain_retention():
 @asynccontextmanager
 async def lifespan(app):
     session_secret()
-    await run_in_threadpool(initialize_database)
+    try:
+        await run_in_threadpool(initialize_database)
+    except Exception:
+        logger.exception("Database initialization failed during startup; continuing in degraded mode.")
     maintenance = asyncio.create_task(maintain_retention())
     try:
         yield
