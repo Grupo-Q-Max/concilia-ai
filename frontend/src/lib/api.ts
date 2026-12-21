@@ -1938,6 +1938,134 @@ export async function uploadDywidagBalanceSheets(
   return res.json();
 }
 
+export interface StagedExportDocument {
+  docKey: string;
+  filename: string;
+  mimeType?: string;
+  loadDataUrl: () => Promise<string | null>;
+}
+
+const EXPORT_BATCH_MAX_FILES = 12;
+const EXPORT_BATCH_MAX_BYTES = 15 * 1024 * 1024; // 15 MB raw binary per request
+
+function dataUrlToBlob(dataUrl: string, fallbackType?: string): Blob {
+  let mime = fallbackType || "application/octet-stream";
+  let b64 = dataUrl.trim();
+  if (b64.includes(",")) {
+    const [header, payload] = b64.split(",", 2);
+    const match = /^data:([^;]+);base64$/i.exec(header.trim());
+    if (match && match[1]) mime = match[1];
+    b64 = payload;
+  }
+  const binaryStr = atob(b64);
+  const len = binaryStr.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+async function readExportErrorDetail(res: Response, fallback: string): Promise<string> {
+  const errText = await res.text().catch(() => "");
+  let detail = errText;
+  try {
+    const parsed = JSON.parse(errText);
+    if (parsed?.detail) detail = parsed.detail;
+  } catch { }
+  return detail || `${fallback} (HTTP ${res.status}).`;
+}
+
+export async function exportBalanceSheetViaSession(
+  projectData: any,
+  documentsToUpload: StagedExportDocument[],
+  format: "excel" | "zip",
+  onProgress?: (statusText: string) => void
+): Promise<{ blob: Blob; uploadedDocsCount: number }> {
+  const formatLabel = format === "zip" ? "pacote ZIP" : "planilha Excel";
+
+  onProgress?.("Iniciando exportação...");
+  const initRes = await authFetch(`${API_BASE}/balance-sheet/export-session/init`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(projectData),
+  });
+  if (!initRes.ok) {
+    throw new Error(await readExportErrorDetail(initRes, `Erro ao iniciar exportação (${formatLabel})`));
+  }
+  const initJson = await initRes.json();
+  const sessionId: string = initJson.session_id;
+  if (!sessionId) {
+    throw new Error("Servidor não retornou identificador da sessão de exportação.");
+  }
+
+  let uploadedDocsCount = 0;
+  let batchEntries: { docKey: string; filename: string; blob: Blob }[] = [];
+  let batchBytes = 0;
+
+  const flushBatch = async () => {
+    if (batchEntries.length === 0) return;
+    const form = new FormData();
+    for (const entry of batchEntries) {
+      form.append("doc_keys", entry.docKey);
+      form.append("files", entry.blob, entry.filename || "documento");
+    }
+    const uploadRes = await authFetch(
+      `${API_BASE}/balance-sheet/export-session/${encodeURIComponent(sessionId)}/documents`,
+      {
+        method: "POST",
+        body: form,
+      }
+    );
+    if (!uploadRes.ok) {
+      throw new Error(await readExportErrorDetail(uploadRes, "Erro ao enviar documentos suporte"));
+    }
+    uploadedDocsCount += batchEntries.length;
+    batchEntries = [];
+    batchBytes = 0;
+  };
+
+  const totalDocs = documentsToUpload.length;
+  for (let i = 0; i < totalDocs; i++) {
+    const doc = documentsToUpload[i];
+    const dataUrl = await doc.loadDataUrl();
+    if (!dataUrl) continue;
+
+    const blob = dataUrlToBlob(dataUrl, doc.mimeType);
+    if (blob.size === 0) continue;
+
+    if (
+      batchEntries.length > 0 &&
+      (batchEntries.length >= EXPORT_BATCH_MAX_FILES || batchBytes + blob.size > EXPORT_BATCH_MAX_BYTES)
+    ) {
+      onProgress?.(`Enviando anexos (${uploadedDocsCount}/${totalDocs})...`);
+      await flushBatch();
+    }
+
+    batchEntries.push({ docKey: doc.docKey, filename: doc.filename, blob });
+    batchBytes += blob.size;
+  }
+
+  if (batchEntries.length > 0) {
+    onProgress?.(`Enviando anexos (${uploadedDocsCount}/${totalDocs})...`);
+    await flushBatch();
+  }
+
+  onProgress?.(format === "zip" ? "Montando pacote ZIP..." : "Montando planilha Excel...");
+  const finalRes = await authFetch(
+    `${API_BASE}/balance-sheet/export-session/${encodeURIComponent(sessionId)}/finalize?format=${format}`,
+    {
+      method: "POST",
+    }
+  );
+  if (!finalRes.ok) {
+    throw new Error(await readExportErrorDetail(finalRes, `Erro ao gerar ${formatLabel}`));
+  }
+
+  const blob = await finalRes.blob();
+  return { blob, uploadedDocsCount };
+}
+
 export async function exportBalanceSheetExcel(projectData: any): Promise<Blob> {
   const res = await authFetch(`${API_BASE}/balance-sheet/export-excel`, {
     method: "POST",

@@ -1,22 +1,24 @@
 """Balance sheet maps and retained snapshots."""
 
+import hashlib
 import json
 import os
 import re
 import shutil
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
 from app.auth import require_authenticated_user
 from app.config import EXPORT_DIR
 from app.database import get_connection
-from app.operations_security_v5 import validate_uploaded_file_v5
+from app.operations_security_v5 import MAX_BATCH_FILES, MAX_UPLOAD_BYTES_V5, validate_uploaded_file_v5
 from app.retention import (
     RETENTION_DAYS as DEFAULT_BALANCE_SHEET_MAP_TTL_DAYS,
     describe_retention as _enrich_retention_fields, format_expiration as _fmt_utc_iso,
@@ -199,6 +201,234 @@ def balance_sheet_export_zip_endpoint(
             media_type="application/zip"
         )
     except Exception as exc:
+        raise HTTPException(500, f"Erro ao gerar pacote ZIP: {str(exc)}")
+    finally:
+        try:
+            if xlsx_path.exists():
+                os.remove(str(xlsx_path))
+        except OSError:
+            pass
+
+
+# ==============================================================================
+# EXPORTAÇÃO EM LOTES (SESSÃO DE UPLOAD PARA MAPAS COM MUITOS ANEXOS)
+# ==============================================================================
+
+EXPORT_SESSION_PREFIX = "bs_export_session_"
+EXPORT_SESSION_TTL_SECONDS = 3600
+
+
+def _doc_key_filename(doc_key: str) -> str:
+    return f"{hashlib.sha256(doc_key.encode('utf-8')).hexdigest()}.bin"
+
+
+def _cleanup_stale_export_sessions() -> None:
+    if not EXPORT_DIR.exists():
+        return
+    cutoff = time.time() - EXPORT_SESSION_TTL_SECONDS
+    for entry in EXPORT_DIR.iterdir():
+        if not entry.is_dir() or not entry.name.startswith(EXPORT_SESSION_PREFIX):
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def _cleanup_export_artifacts(*paths: Path) -> None:
+    for p in paths:
+        try:
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _resolve_export_session_dir(session_id: str, user_id: Any) -> Path:
+    if not re.fullmatch(r"[a-f0-9]{24,32}", session_id or ""):
+        raise HTTPException(400, "Sessão de exportação inválida.")
+    session_dir = (EXPORT_DIR / f"{EXPORT_SESSION_PREFIX}{session_id}").resolve()
+    export_root = EXPORT_DIR.resolve()
+    if not session_dir.is_relative_to(export_root) or not session_dir.is_dir():
+        raise HTTPException(404, "Sessão de exportação não encontrada ou expirada.")
+    meta_path = session_dir / "meta.json"
+    if not meta_path.is_file():
+        raise HTTPException(404, "Sessão de exportação não encontrada ou expirada.")
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        raise HTTPException(404, "Sessão de exportação inválida.")
+    if meta.get("user_id") != user_id:
+        raise HTTPException(403, "Acesso negado à sessão de exportação.")
+    return session_dir
+
+
+@router.post("/balance-sheet/export-session/init")
+def balance_sheet_export_session_init(
+    project_data: Dict[str, Any],
+    auth_u: Dict[str, Any] = Depends(require_authenticated_user),
+):
+    """
+    Inicia uma sessão de exportação para mapas grandes (ex.: centenas de documentos suporte),
+    recebendo apenas a estrutura JSON leve do mapa (sem os binários base64).
+    """
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_export_sessions()
+
+    session_id = uuid.uuid4().hex
+    session_dir = EXPORT_DIR / f"{EXPORT_SESSION_PREFIX}{session_id}"
+    docs_dir = session_dir / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+
+    (session_dir / "meta.json").write_text(
+        json.dumps({"user_id": auth_u["id"], "created_at": time.time()}),
+        encoding="utf-8",
+    )
+    (session_dir / "project.json").write_text(
+        json.dumps(project_data, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return {"session_id": session_id}
+
+
+@router.post("/balance-sheet/export-session/{session_id}/documents")
+def balance_sheet_export_session_upload_documents(
+    session_id: str,
+    doc_keys: List[str] = Form(...),
+    files: List[UploadFile] = File(...),
+    auth_u: Dict[str, Any] = Depends(require_authenticated_user),
+):
+    """
+    Recebe um lote de documentos suporte em binário puro (multipart/form-data),
+    evitando o limite de tamanho de requisição HTTP (413 Content Too Large) e o overhead de base64.
+    """
+    session_dir = _resolve_export_session_dir(session_id, auth_u["id"])
+    docs_dir = session_dir / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+
+    if len(doc_keys) != len(files):
+        raise HTTPException(400, "Quantidade de chaves e arquivos divergente.")
+    if len(files) > MAX_BATCH_FILES:
+        raise HTTPException(413, f"Envie até {MAX_BATCH_FILES} documentos por lote.")
+
+    saved_count = 0
+    for doc_key, upload in zip(doc_keys, files):
+        if not doc_key or len(doc_key) > 512:
+            raise HTTPException(400, "Identificador de documento inválido.")
+        stream = upload.file
+        stream.seek(0, 2)
+        size = stream.tell()
+        stream.seek(0)
+        if size > MAX_UPLOAD_BYTES_V5:
+            raise HTTPException(413, "Documento excede o limite de 50 MB.")
+        if size <= 0:
+            continue
+        target_path = docs_dir / _doc_key_filename(doc_key)
+        with open(target_path, "wb") as out_f:
+            shutil.copyfileobj(stream, out_f)
+        saved_count += 1
+
+    return {"uploaded": saved_count}
+
+
+@router.post("/balance-sheet/export-session/{session_id}/finalize")
+def balance_sheet_export_session_finalize(
+    session_id: str,
+    export_format: str = Query("excel", alias="format"),
+    auth_u: Dict[str, Any] = Depends(require_authenticated_user),
+):
+    """
+    Gera o arquivo Excel (.xlsx) ou pacote ZIP (.zip) usando os documentos enviados
+    em lote na sessão e remove os arquivos temporários após o download.
+    """
+    import base64
+    import zipfile
+    from app.engine.balance_sheet_exporter import export_balance_sheet_map_to_excel
+
+    fmt = (export_format or "excel").strip().lower()
+    if fmt not in ("excel", "zip"):
+        raise HTTPException(400, "Formato de exportação inválido. Use 'excel' ou 'zip'.")
+
+    session_dir = _resolve_export_session_dir(session_id, auth_u["id"])
+    docs_dir = session_dir / "docs"
+    project_path = session_dir / "project.json"
+    if not project_path.is_file():
+        raise HTTPException(404, "Dados do mapa não encontrados na sessão.")
+
+    project_data = json.loads(project_path.read_text(encoding="utf-8"))
+
+    # Attach staged binary file paths to each document entry
+    for f in project_data.get("fichas") or []:
+        c_code = str(f.get("code") or "")
+        for d in f.get("documents") or []:
+            if not isinstance(d, dict):
+                continue
+            d_id = str(d.get("id") or "")
+            if not d_id:
+                continue
+            doc_key = f"{c_code}::{d_id}"
+            staged_path = docs_dir / _doc_key_filename(doc_key)
+            if staged_path.is_file():
+                d["_file_path"] = str(staged_path)
+
+    meta = project_data.get("metadata", {}) or {}
+    comp = str(meta.get("company_name") or "Empresa")[:30]
+    safe_comp = re.sub(r"[^A-Za-z0-9_-]", "_", comp)
+
+    if fmt == "excel":
+        out_filename = f"Mapa_Conciliacao_{safe_comp}_{uuid.uuid4().hex[:6]}.xlsx"
+        out_path = EXPORT_DIR / f"{uuid.uuid4().hex}_{out_filename}"
+        try:
+            export_balance_sheet_map_to_excel(project_data, str(out_path))
+            return FileResponse(
+                path=str(out_path),
+                background=BackgroundTask(_cleanup_export_artifacts, out_path, session_dir),
+                filename=out_filename,
+                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        except Exception as exc:
+            _cleanup_export_artifacts(out_path, session_dir)
+            raise HTTPException(500, f"Erro ao gerar planilha do Mapa de Conciliação: {str(exc)}")
+
+    # fmt == "zip"
+    zip_filename = f"Mapa_Conciliacao_{safe_comp}_{uuid.uuid4().hex[:6]}.zip"
+    zip_path = EXPORT_DIR / f"{uuid.uuid4().hex}_{zip_filename}"
+    xlsx_path = EXPORT_DIR / f"temp_{uuid.uuid4().hex}.xlsx"
+    try:
+        export_balance_sheet_map_to_excel(project_data, str(xlsx_path))
+        with zipfile.ZipFile(str(zip_path), "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.write(str(xlsx_path), arcname=f"Mapa_Conciliacao_{safe_comp}.xlsx")
+            for f in project_data.get("fichas") or []:
+                c_code = f.get("code", "")
+                c_class = f.get("classification", "")
+                folder = f"documentos_suporte/{c_code}_{re.sub(r'[^A-Za-z0-9_.-]', '_', c_class)}"
+                for d in f.get("documents") or []:
+                    d_name = d.get("name", "documento.pdf")
+                    staged_path = d.get("_file_path")
+                    if staged_path and os.path.isfile(staged_path):
+                        zf.write(staged_path, arcname=f"{folder}/{d_name}")
+                        continue
+                    d_b64 = d.get("base64", "")
+                    if d_b64:
+                        try:
+                            if "," in d_b64:
+                                d_b64 = d_b64.split(",", 1)[1]
+                            b_data = base64.b64decode(d_b64)
+                            zf.writestr(f"{folder}/{d_name}", b_data)
+                        except Exception:
+                            pass
+
+        return FileResponse(
+            path=str(zip_path),
+            background=BackgroundTask(_cleanup_export_artifacts, zip_path, session_dir),
+            filename=zip_filename,
+            media_type="application/zip",
+        )
+    except Exception as exc:
+        _cleanup_export_artifacts(zip_path, session_dir)
         raise HTTPException(500, f"Erro ao gerar pacote ZIP: {str(exc)}")
     finally:
         try:

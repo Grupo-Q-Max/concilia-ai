@@ -662,6 +662,136 @@ class TestBalanceSheetEngine(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_chunked_export_session_excel_and_zip(self):
+        """
+        Verifies the staged/chunked export session endpoints:
+        - init accepts lightweight JSON (without base64 documents)
+        - documents accepts multipart binary batches and rejects other users (403)
+        - finalize?format=excel embeds OLE objects inside the generated .xlsx
+        - finalize?format=zip includes both the .xlsx (with OLE) and documentos_suporte/ files
+        """
+        import io
+        import zipfile
+        from fastapi.testclient import TestClient
+        from app.main import app
+        from app.database import init_db, get_connection
+        from app.auth import create_access_token
+
+        init_db()
+        client = TestClient(app)
+
+        conn_seed = get_connection()
+        try:
+            with conn_seed:
+                conn_seed.execute(
+                    "INSERT OR REPLACE INTO users (id, name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+                    ("user_exp_a", "Exp A", "exp_a@test.com", "hash", "ANALYST", "2026-01-01 00:00:00"),
+                )
+                conn_seed.execute(
+                    "INSERT OR REPLACE INTO users (id, name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+                    ("user_exp_b", "Exp B", "exp_b@test.com", "hash", "ANALYST", "2026-01-01 00:00:00"),
+                )
+        finally:
+            conn_seed.close()
+
+        headers_a = {"Authorization": f"Bearer {create_access_token({'id': 'user_exp_a', 'name': 'Exp A', 'email': 'exp_a@test.com', 'role': 'ANALYST', 'password_hash': 'hash'})}"}
+        headers_b = {"Authorization": f"Bearer {create_access_token({'id': 'user_exp_b', 'name': 'Exp B', 'email': 'exp_b@test.com', 'role': 'ANALYST', 'password_hash': 'hash'})}"}
+
+        lean_project = {
+            "metadata": {"company_name": "DYWIDAG LIMITADA", "cnpj": "43.073.873/0001-37", "period": "01/11/2026 - 30/11/2026"},
+            "accounts": [
+                {"code": "10001", "classification": "1.1.1.01.000001", "description": "CAIXA GERAL", "final_balance": 100.0, "indicator": "D", "is_analytical": True, "group": 1}
+            ],
+            "fichas": [
+                {
+                    "code": "10001",
+                    "classification": "1.1.1.01.000001",
+                    "description": "CAIXA GERAL",
+                    "balance_sheet_balance": 100.0,
+                    "indicator": "D",
+                    "items": [{"id": "i1", "date": "30/11/2026", "description": "SALDO", "debit": 100.0, "credit": 0.0}],
+                    "documents": [
+                        {"id": "doc_1", "name": "comprovante_1.pdf", "size": 24, "has_binary": True},
+                        {"id": "doc_2", "name": "planilha_2.txt", "size": 19, "has_binary": True},
+                    ],
+                }
+            ],
+        }
+
+        pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n"
+        txt_bytes = b"Comprovante suporte"
+
+        try:
+            # --- 1. Excel export via staged session ---
+            r_init = client.post("/api/balance-sheet/export-session/init", json=lean_project, headers=headers_a)
+            self.assertEqual(r_init.status_code, 200, r_init.text)
+            sid = r_init.json()["session_id"]
+
+            # User B cannot upload to or finalize User A's session
+            r_forbid = client.post(
+                f"/api/balance-sheet/export-session/{sid}/documents",
+                data={"doc_keys": ["10001::doc_1"]},
+                files=[("files", ("comprovante_1.pdf", pdf_bytes, "application/pdf"))],
+                headers=headers_b,
+            )
+            self.assertEqual(r_forbid.status_code, 403)
+
+            # Upload in two separate batches
+            r_up1 = client.post(
+                f"/api/balance-sheet/export-session/{sid}/documents",
+                data={"doc_keys": ["10001::doc_1"]},
+                files=[("files", ("comprovante_1.pdf", pdf_bytes, "application/pdf"))],
+                headers=headers_a,
+            )
+            self.assertEqual(r_up1.status_code, 200, r_up1.text)
+            self.assertEqual(r_up1.json()["uploaded"], 1)
+
+            r_up2 = client.post(
+                f"/api/balance-sheet/export-session/{sid}/documents",
+                data={"doc_keys": ["10001::doc_2"]},
+                files=[("files", ("planilha_2.txt", txt_bytes, "text/plain"))],
+                headers=headers_a,
+            )
+            self.assertEqual(r_up2.status_code, 200, r_up2.text)
+
+            r_fin = client.post(f"/api/balance-sheet/export-session/{sid}/finalize?format=excel", headers=headers_a)
+            self.assertEqual(r_fin.status_code, 200, r_fin.text)
+            with zipfile.ZipFile(io.BytesIO(r_fin.content)) as zf:
+                names = zf.namelist()
+                ole_bins = [n for n in names if n.startswith("xl/embeddings/oleObject") and n.endswith(".bin")]
+                self.assertEqual(len(ole_bins), 2)
+
+            # --- 2. ZIP export via staged session ---
+            r_init2 = client.post("/api/balance-sheet/export-session/init", json=lean_project, headers=headers_a)
+            self.assertEqual(r_init2.status_code, 200, r_init2.text)
+            sid2 = r_init2.json()["session_id"]
+
+            r_up_all = client.post(
+                f"/api/balance-sheet/export-session/{sid2}/documents",
+                data={"doc_keys": ["10001::doc_1", "10001::doc_2"]},
+                files=[
+                    ("files", ("comprovante_1.pdf", pdf_bytes, "application/pdf")),
+                    ("files", ("planilha_2.txt", txt_bytes, "text/plain")),
+                ],
+                headers=headers_a,
+            )
+            self.assertEqual(r_up_all.status_code, 200, r_up_all.text)
+
+            r_zip = client.post(f"/api/balance-sheet/export-session/{sid2}/finalize?format=zip", headers=headers_a)
+            self.assertEqual(r_zip.status_code, 200, r_zip.text)
+            with zipfile.ZipFile(io.BytesIO(r_zip.content)) as zf:
+                names = zf.namelist()
+                self.assertTrue(any(n.endswith(".xlsx") for n in names))
+                self.assertTrue(any(n.endswith("comprovante_1.pdf") for n in names))
+                self.assertTrue(any(n.endswith("planilha_2.txt") for n in names))
+        finally:
+            conn = get_connection()
+            try:
+                with conn:
+                    conn.execute("DELETE FROM users WHERE id IN ('user_exp_a', 'user_exp_b')")
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

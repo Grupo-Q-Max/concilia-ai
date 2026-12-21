@@ -197,8 +197,12 @@ def export_balance_sheet_map_to_excel(
             if not isinstance(d, dict):
                 continue
             d_name = str(d.get("name") or "Documento").strip()
-            raw_bytes = decode_base64_payload(d.get("base64") or "")
-            decoded_docs.append({"name": d_name, "bytes": raw_bytes})
+            file_path = d.get("_file_path")
+            if file_path and isinstance(file_path, str) and os.path.isfile(file_path) and os.path.getsize(file_path) > 0:
+                decoded_docs.append({"name": d_name, "bytes": b"", "file_path": file_path})
+            else:
+                raw_bytes = decode_base64_payload(d.get("base64") or "")
+                decoded_docs.append({"name": d_name, "bytes": raw_bytes, "file_path": None})
         f["_decoded_docs"] = decoded_docs
         items_count = len(f.get("items") or [])
         item_slots = max(11, items_count)  # Padrão: 11 linhas (12..22), expande automaticamente se usuário incluir mais
@@ -208,7 +212,7 @@ def export_balance_sheet_map_to_excel(
         bal_sheet_row = conc_row + 1       # 25 (padrão)
         conf_row = bal_sheet_row + 1       # 26 (padrão)
         doc_row = conf_row + 2             # 28 (padrão)
-        binary_count = sum(1 for d in decoded_docs if d["bytes"])
+        binary_count = sum(1 for d in decoded_docs if d["bytes"] or d.get("file_path"))
         icon_rows = max(1, (binary_count + 4) // 5)
         obj_start_row = doc_row + 1        # 29 (padrão)
         obj_end_row = obj_start_row + icon_rows * 4  # 33 (padrão)
@@ -905,12 +909,13 @@ def export_balance_sheet_map_to_excel(
         # Register real OLE Package Objects to be embedded inside C{obj_start_row}:E{obj_end_row}
         slot_idx = 0
         for d_info in decoded_docs:
-            if d_info.get("bytes"):
+            if d_info.get("bytes") or d_info.get("file_path"):
                 ole_specs.append(
                     EmbeddedDocumentSpec(
                         sheet_name=sh_title,
                         filename=d_info["name"],
-                        data=d_info["bytes"],
+                        data=d_info.get("bytes") or b"",
+                        file_path=d_info.get("file_path"),
                         start_row_0=obj_start_row - 1,  # 0-based (row 29 -> 28)
                         start_col_0=2,                  # 0-based (col C -> 2)
                         slot_index=slot_idx,

@@ -32,7 +32,8 @@ import {
   uploadBalanceSheet,
   uploadDywidagBalanceSheets,
   exportBalanceSheetExcel,
-  exportBalanceSheetZip,
+  exportBalanceSheetViaSession,
+  StagedExportDocument,
   listSavedBalanceSheetMaps,
   getSavedBalanceSheetMap,
   saveBalanceSheetMap,
@@ -168,6 +169,7 @@ export default function BalanceSheetReconciliationView() {
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportingZip, setExportingZip] = useState(false);
+  const [exportProgress, setExportProgress] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [uploadedFilename, setUploadedFilename] = useState<string>("");
@@ -1103,48 +1105,48 @@ export default function BalanceSheetReconciliationView() {
     handleStartNewMap();
   };
 
-  // Hydrate binary payloads from IndexedDB into projectData before Excel/ZIP export
-  const buildHydratedExportPayload = async () => {
-    let embeddedDocsCount = 0;
-    const orderedFichas = await Promise.all(
-      analyticalAccounts.map(async (acc) => {
-        const existing = fichas[acc.code];
-        const baseFicha: BalanceSheetFicha = existing || {
-          code: acc.code,
-          classification: acc.classification,
-          description: acc.description,
-          balance_sheet_balance: acc.final_balance,
-          indicator: acc.indicator,
-          items: [],
-          documents: [],
-          observations: "",
-          support_doc_note: "",
-        };
+  // Build lightweight JSON payload + lazy binary upload queue (avoids HTTP 413 Content Too Large on maps with many attachments)
+  const buildStagedExportPayload = () => {
+    const documentsToUpload: StagedExportDocument[] = [];
+    const orderedFichas = analyticalAccounts.map((acc) => {
+      const existing = fichas[acc.code];
+      const baseFicha: BalanceSheetFicha = existing || {
+        code: acc.code,
+        classification: acc.classification,
+        description: acc.description,
+        balance_sheet_balance: acc.final_balance,
+        indicator: acc.indicator,
+        items: [],
+        documents: [],
+        observations: "",
+        support_doc_note: "",
+      };
 
-        const hydratedDocs = await Promise.all(
-          (baseFicha.documents || []).map(async (doc) => {
-            if (doc.base64) {
-              embeddedDocsCount += 1;
-              return doc;
-            }
-            const stored = await getFichaDocData(`${storageKey}::${doc.id}`);
-            if (stored) {
-              embeddedDocsCount += 1;
-              return { ...doc, base64: stored };
-            }
-            return doc;
-          })
-        );
+      const leanDocs = (baseFicha.documents || []).map((doc, idx) => {
+        const docId = doc.id || `doc_idx_${idx}`;
+        const inlineBase64 = doc.base64;
+        documentsToUpload.push({
+          docKey: `${baseFicha.code}::${docId}`,
+          filename: doc.name || "documento",
+          mimeType: doc.type,
+          loadDataUrl: async () => {
+            if (inlineBase64) return inlineBase64;
+            return await getFichaDocData(`${storageKey}::${docId}`);
+          },
+        });
+        // Strip inline base64 from the JSON payload; binary goes via chunked multipart upload
+        const { base64: _stripped, ...restDoc } = doc;
+        return { ...restDoc, id: docId };
+      });
 
-        return {
-          ...baseFicha,
-          documents: hydratedDocs,
-        };
-      })
-    );
+      return {
+        ...baseFicha,
+        documents: leanDocs,
+      };
+    });
 
     return {
-      embeddedDocsCount,
+      documentsToUpload,
       orderedFichas,
       projectData: {
         metadata: {
@@ -1165,11 +1167,26 @@ export default function BalanceSheetReconciliationView() {
     }
 
     setExporting(true);
+    setExportProgress(null);
     setError(null);
     try {
-      const { projectData, orderedFichas, embeddedDocsCount } = await buildHydratedExportPayload();
+      const { projectData, orderedFichas, documentsToUpload } = buildStagedExportPayload();
 
-      const blob = await exportBalanceSheetExcel(projectData);
+      let blob: Blob;
+      let embeddedDocsCount = 0;
+      if (documentsToUpload.length > 0) {
+        const res = await exportBalanceSheetViaSession(
+          projectData,
+          documentsToUpload,
+          "excel",
+          (status) => setExportProgress(status)
+        );
+        blob = res.blob;
+        embeddedDocsCount = res.uploadedDocsCount;
+      } else {
+        blob = await exportBalanceSheetExcel(projectData);
+      }
+
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -1189,6 +1206,7 @@ export default function BalanceSheetReconciliationView() {
       setError(err.message || "Erro ao exportar o Mapa de Conciliação em Excel.");
     } finally {
       setExporting(false);
+      setExportProgress(null);
     }
   };
 
@@ -1200,11 +1218,17 @@ export default function BalanceSheetReconciliationView() {
     }
 
     setExportingZip(true);
+    setExportProgress(null);
     setError(null);
     try {
-      const { projectData, embeddedDocsCount } = await buildHydratedExportPayload();
+      const { projectData, documentsToUpload } = buildStagedExportPayload();
 
-      const blob = await exportBalanceSheetZip(projectData);
+      const { blob, uploadedDocsCount: embeddedDocsCount } = await exportBalanceSheetViaSession(
+        projectData,
+        documentsToUpload,
+        "zip",
+        (status) => setExportProgress(status)
+      );
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -1222,6 +1246,7 @@ export default function BalanceSheetReconciliationView() {
       setError(err.message || "Erro ao exportar pacote ZIP.");
     } finally {
       setExportingZip(false);
+      setExportProgress(null);
     }
   };
 
@@ -2044,8 +2069,11 @@ export default function BalanceSheetReconciliationView() {
                 >
                   {exporting ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Download className="w-4 h-4 shrink-0" />}
                   <span>
-                    Exportar Mapa Excel ({analyticalAccounts.length} abas
-                    {summaryMetrics.totalAttachedDocs > 0 ? ` • ${summaryMetrics.totalAttachedDocs} obj.` : ""})
+                    {exporting && exportProgress
+                      ? exportProgress
+                      : `Exportar Mapa Excel (${analyticalAccounts.length} abas${
+                          summaryMetrics.totalAttachedDocs > 0 ? ` • ${summaryMetrics.totalAttachedDocs} obj.` : ""
+                        })`}
                   </span>
                 </button>
 
@@ -2057,7 +2085,7 @@ export default function BalanceSheetReconciliationView() {
                     className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-slate-800 text-white hover:bg-slate-900 transition shadow-sm disabled:opacity-50 whitespace-nowrap"
                   >
                     {exportingZip ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <FolderArchive className="w-3.5 h-3.5 shrink-0" />}
-                    <span>ZIP + Docs</span>
+                    <span>{exportingZip && exportProgress ? exportProgress : "ZIP + Docs"}</span>
                   </button>
                 )}
 

@@ -69,11 +69,27 @@ class EmbeddedDocumentSpec:
     """Represents one supporting document to embed as an OLE object on a sheet."""
     sheet_name: str
     filename: str
-    data: bytes
+    data: bytes = b""
     start_row_0: int = 28      # 0-based Excel row (28 = row 29)
     start_col_0: int = 2       # 0-based Excel col (2 = col C)
     slot_index: int = 0        # Horizontal/grid slot inside the drop zone
     max_per_row: int = 5       # Icons per horizontal row inside C..E box
+    file_path: Optional[str] = None
+
+
+def _spec_has_content(sp: EmbeddedDocumentSpec) -> bool:
+    if sp.data:
+        return True
+    return bool(sp.file_path and os.path.isfile(sp.file_path) and os.path.getsize(sp.file_path) > 0)
+
+
+def _read_spec_bytes(sp: EmbeddedDocumentSpec) -> bytes:
+    if sp.data:
+        return sp.data
+    if sp.file_path and os.path.isfile(sp.file_path):
+        with open(sp.file_path, "rb") as fh:
+            return fh.read()
+    return b""
 
 
 # ==============================================================================
@@ -893,7 +909,7 @@ def embed_ole_objects_in_xlsx(
     # Group specs by sheet name
     by_sheet: Dict[str, List[EmbeddedDocumentSpec]] = {}
     for sp in specs:
-        if sp.data:
+        if _spec_has_content(sp):
             by_sheet.setdefault(sp.sheet_name, []).append(sp)
 
     if not by_sheet:
@@ -915,6 +931,8 @@ def embed_ole_objects_in_xlsx(
     pad_left_px = 10
     pad_top_px = 8
     row_height_px = 27  # 20pt ≈ 26.67px
+
+    ole_write_queue: List[Tuple[str, EmbeddedDocumentSpec]] = []
 
     for sheet_name, sheet_specs in by_sheet.items():
         sheet_xml_path = sheet_targets.get(sheet_name)
@@ -954,11 +972,10 @@ def embed_ole_objects_in_xlsx(
             ole_filename = f"oleObject{ole_counter}.bin"
             img_filename = f"image{img_counter}.png"
 
-            # 1. Build MS-CFB OLE Package binary and icon PNG
-            ole_bytes = build_ole_package_bin(sp.filename, sp.data)
+            # 1. Queue MS-CFB OLE Package binary (streamed directly to zip to keep RAM low) and build icon PNG
+            ole_write_queue.append((f"xl/embeddings/{ole_filename}", sp))
             img_bytes = render_ole_icon_png(sp.filename, width=icon_w_px, height=icon_h_px)
 
-            new_entries[f"xl/embeddings/{ole_filename}"] = ole_bytes
             new_entries[f"xl/media/{img_filename}"] = img_bytes
 
             # 2. Register relationships on the worksheet
@@ -1049,6 +1066,11 @@ def embed_ole_objects_in_xlsx(
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
             for arcname, content in new_entries.items():
                 zout.writestr(arcname, content)
+            for arcname, sp in ole_write_queue:
+                raw_data = _read_spec_bytes(sp)
+                if raw_data:
+                    ole_bytes = build_ole_package_bin(sp.filename, raw_data)
+                    zout.writestr(arcname, ole_bytes)
         os.replace(tmp_path, xlsx_path)
     finally:
         if os.path.exists(tmp_path):
