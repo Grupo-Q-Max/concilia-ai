@@ -8,7 +8,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from app.admin import save_admin
-from app.database import database_engine
+from app.database import database_engine, get_connection
 from app.main import app
 
 
@@ -91,4 +91,31 @@ if __name__ == "__main__":
         })
         assert undone.status_code == 200, undone.text
         assert Decimal(undone.json()["composition_total"]) == Decimal("-90.00"), undone.json()
+
+        # Fill the pool so reads and writes use different connections, as with concurrent users.
+        pooled = [get_connection() for _ in range(9)]
+        for conn in pooled:
+            conn.close()
+        base = f"/api/reconciliation/{previous_job}"
+        pair = summary["reconciled"][0]
+        invoice = next(row for row in client.get(f"{base}/open", headers=headers).json()
+                       if row["id"] == pair["invoice_trans_id"])
+        payment = next(row for row in client.get(f"{base}/divergences", headers=headers).json()["unmapped_debits"]
+                       if row["id"] == pair["payment_trans_id"])
+        for _ in range(10):
+            suggestions = client.get(f"{base}/opening-suggestions", headers=headers)
+            assert suggestions.status_code == 200, suggestions.text
+        matched = client.post(f"{base}/manual-match", headers=headers, json={
+            "invoice_trans_id": invoice["id"],
+            "payment_trans_id": payment["id"],
+            "expected_invoice_remaining": invoice["remaining_amount"],
+            "expected_payment_remaining": payment["remaining_amount"],
+            "confirm_review": True,
+        })
+        assert matched.status_code == 200, matched.text
+        expected = Decimal(matched.json()["invoice_remaining"])
+        for _ in range(20):
+            rows = client.get(f"{base}/open", headers=headers).json()
+            remaining = next((Decimal(row["remaining_amount"]) for row in rows if row["id"] == invoice["id"]), Decimal(0))
+            assert remaining == expected, f"Nota conciliada voltou com saldo {remaining}; esperado {expected}."
     print(f"{database_engine()}: importação, conciliação, exportação, saldo anterior e desfazimento validados.")

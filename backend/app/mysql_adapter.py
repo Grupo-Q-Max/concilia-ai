@@ -167,6 +167,16 @@ class MySQLPool:
         if not getattr(conn, "open", True):
             return
         try:
+            # A read left inside BEGIN keeps its InnoDB snapshot. Without this, the next
+            # request on this connection would see balances from before later approvals.
+            conn.rollback()
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        try:
             self._pool.put_nowait(conn)
         except queue.Full:
             try:
